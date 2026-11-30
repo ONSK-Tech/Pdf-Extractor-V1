@@ -42,6 +42,7 @@ from fastapi.responses import JSONResponse
 # Reuse existing OCR processing functions — no second implementation
 from pipeline import (
     create_ocr_pipeline,
+    stop_managed_llama_server,
     process_pdf,
     to_builtin,
     format_extracted_text,
@@ -81,6 +82,7 @@ async def lifespan(app: FastAPI):
         print("Shutting down PaddleOCR API server...")
         if hasattr(app.state, "ocr_pipeline"):
             app.state.ocr_pipeline = None
+        stop_managed_llama_server()
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +401,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8000):
         nonlocal shutting_down
         if shutting_down:
             print("\nForce exiting immediately...")
+            stop_managed_llama_server()
             os._exit(0)
         shutting_down = True
         print("\nCtrl+C received — stopping server...")
@@ -407,6 +410,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8000):
 
         def _watchdog():
             time.sleep(1.5)
+            stop_managed_llama_server()
             os._exit(0)
 
         threading.Thread(target=_watchdog, daemon=True).start()

@@ -5,6 +5,7 @@ Structured PDF extraction with PaddleOCR-VL 1.5.
 from __future__ import annotations
 
 import argparse
+import atexit
 import getpass
 import glob
 import html
@@ -13,10 +14,14 @@ import logging
 import math
 import os
 import re
+import socket
+import subprocess
 import sys
 import time
 import tempfile
 import traceback
+import urllib.error
+import urllib.request
 import warnings
 from datetime import datetime
 from html.parser import HTMLParser
@@ -923,8 +928,156 @@ def _optimal_cpu_threads() -> int:
     return min(6, logical // 2)
 
 
-def create_ocr_pipeline():
-    """Initialize PaddleOCR-VL 1.5 tuned for CPU efficiency without reducing accuracy."""
+_BASE_DIR = Path(__file__).resolve().parent
+_DEFAULT_LLAMA_SERVER_EXE = _BASE_DIR / "tools" / "llama_cpp" / "llama-server.exe"
+_DEFAULT_LLAMA_MODEL = _BASE_DIR / "models" / "PaddleOCR-VL-1.5-GGUF" / "PaddleOCR-VL-1.5.gguf"
+_DEFAULT_LLAMA_MMPROJ = _BASE_DIR / "models" / "PaddleOCR-VL-1.5-GGUF" / "PaddleOCR-VL-1.5-mmproj.gguf"
+_MANAGED_LLAMA_PROC: subprocess.Popen | None = None
+_MANAGED_LLAMA_URL: str | None = None
+_MANAGED_LLAMA_LOG_PATH: Path | None = None
+
+
+def _llama_assets_available() -> bool:
+    return (
+        _DEFAULT_LLAMA_SERVER_EXE.is_file()
+        and _DEFAULT_LLAMA_MODEL.is_file()
+        and _DEFAULT_LLAMA_MMPROJ.is_file()
+    )
+
+
+def _is_llama_server_ready(base_url: str, timeout: float = 1.5) -> bool:
+    """Return True if an OpenAI-compatible llama-server endpoint is responding."""
+    url = base_url.rstrip("/")
+    if not url.endswith("/v1"):
+        url = f"{url}/v1"
+    try:
+        req = urllib.request.Request(f"{url}/models", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return bool(data.get("data") or data.get("models"))
+    except Exception:
+        return False
+
+
+def _pick_llama_port(preferred_port: int = 8080) -> int:
+    for port in (preferred_port, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return int(sock.getsockname()[1])
+            except OSError:
+                continue
+    raise RuntimeError("Could not bind a local port for llama-server.")
+
+
+def stop_managed_llama_server() -> None:
+    """Terminate the managed llama-server subprocess if this process started one."""
+    global _MANAGED_LLAMA_PROC, _MANAGED_LLAMA_URL, _MANAGED_LLAMA_LOG_PATH
+    proc = _MANAGED_LLAMA_PROC
+    _MANAGED_LLAMA_PROC = None
+    _MANAGED_LLAMA_URL = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    if _MANAGED_LLAMA_LOG_PATH is not None:
+        try:
+            _MANAGED_LLAMA_LOG_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
+        _MANAGED_LLAMA_LOG_PATH = None
+
+
+def start_managed_llama_server(
+    concurrency: int = 2,
+    gpu_layers: int | None = None,
+    startup_timeout: float = 60.0,
+) -> str:
+    """Start local llama-server (Vulkan iGPU + CPU) if not already running and return /v1 URL."""
+    global _MANAGED_LLAMA_PROC, _MANAGED_LLAMA_URL, _MANAGED_LLAMA_LOG_PATH
+
+    if _MANAGED_LLAMA_PROC is not None and _MANAGED_LLAMA_PROC.poll() is None and _MANAGED_LLAMA_URL:
+        if _is_llama_server_ready(_MANAGED_LLAMA_URL):
+            return _MANAGED_LLAMA_URL
+
+    preferred_url = f"http://127.0.0.1:{os.environ.get('PADDLEOCR_LLAMA_PORT', '8080')}/v1"
+    if _is_llama_server_ready(preferred_url):
+        return preferred_url
+
+    if not _llama_assets_available():
+        raise FileNotFoundError(
+            "Local llama-server executable or PaddleOCR-VL-1.5 GGUF/mmproj weights not found."
+        )
+
+    preferred_port = int(os.environ.get("PADDLEOCR_LLAMA_PORT", "8080"))
+    port = _pick_llama_port(preferred_port)
+    ngl = str(gpu_layers if gpu_layers is not None else os.environ.get("PADDLEOCR_LLAMA_NGL", "99"))
+    n_slots = max(1, int(concurrency))
+    ctx_size = max(4096, 4096 * n_slots)
+    threads = _optimal_cpu_threads()
+
+    log_fd, log_name = tempfile.mkstemp(prefix="llama_server_", suffix=".log")
+    os.close(log_fd)
+    log_path = Path(log_name)
+    _MANAGED_LLAMA_LOG_PATH = log_path
+
+    cmd = [
+        str(_DEFAULT_LLAMA_SERVER_EXE),
+        "-m", str(_DEFAULT_LLAMA_MODEL),
+        "--mmproj", str(_DEFAULT_LLAMA_MMPROJ),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--temp", "0",
+        "-ngl", ngl,
+        "-c", str(ctx_size),
+        "-np", str(n_slots),
+        "-t", str(threads),
+    ]
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with open(log_path, "wb") as log_file:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            creationflags=creationflags,
+        )
+
+    _MANAGED_LLAMA_PROC = proc
+    server_url = f"http://127.0.0.1:{port}/v1"
+    _MANAGED_LLAMA_URL = server_url
+    atexit.register(stop_managed_llama_server)
+
+    deadline = time.perf_counter() + startup_timeout
+    while time.perf_counter() < deadline:
+        if proc.poll() is not None:
+            tail = ""
+            try:
+                tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:])
+            except Exception:
+                pass
+            stop_managed_llama_server()
+            raise RuntimeError(f"llama-server exited early (code {proc.returncode}):\n{tail}")
+        if _is_llama_server_ready(server_url, timeout=1.0):
+            return server_url
+        time.sleep(0.5)
+
+    stop_managed_llama_server()
+    raise RuntimeError(f"llama-server did not become ready within {startup_timeout:.0f}s.")
+
+
+def create_ocr_pipeline(
+    vl_backend: str | None = None,
+    vl_server_url: str | None = None,
+    vl_max_concurrency: int | None = None,
+):
+    """Initialize PaddleOCR-VL 1.5, preferring local llama-cpp-server (Vulkan/CPU) when available."""
     cpu_threads = _optimal_cpu_threads()
     os.environ["OMP_NUM_THREADS"] = str(cpu_threads)
     os.environ["MKL_NUM_THREADS"] = str(cpu_threads)
@@ -936,8 +1089,30 @@ def create_ocr_pipeline():
     except Exception:
         pass
 
+    backend = (vl_backend or os.environ.get("PADDLEOCR_VL_BACKEND", "auto")).strip().lower()
+    server_url = (vl_server_url or os.environ.get("PADDLEOCR_VL_SERVER_URL", "")).strip() or None
+    conc_env = os.environ.get("PADDLEOCR_VL_CONCURRENCY", "2").strip()
+    concurrency = vl_max_concurrency if vl_max_concurrency is not None else (int(conc_env) if conc_env.isdigit() else 2)
+
+    active_server_url = None
+    if backend == "llama-cpp-server" or (backend == "auto" and (server_url or _llama_assets_available())):
+        if server_url:
+            if not _is_llama_server_ready(server_url):
+                if backend == "llama-cpp-server":
+                    raise RuntimeError(f"Configured llama-cpp-server is not reachable at {server_url}")
+                print(f"  [Backend] Server {server_url} unreachable; falling back to native Paddle CPU.")
+            else:
+                active_server_url = server_url
+        else:
+            try:
+                active_server_url = start_managed_llama_server(concurrency=concurrency)
+            except Exception as exc:
+                if backend == "llama-cpp-server":
+                    raise
+                print(f"  [Backend] Could not start llama-server ({exc}); falling back to native Paddle CPU.")
+
     from paddleocr import PaddleOCRVL
-    return PaddleOCRVL(
+    kwargs = dict(
         pipeline_version="v1.5",
         device="cpu",
         use_layout_detection=True,
@@ -947,6 +1122,17 @@ def create_ocr_pipeline():
         mkldnn_cache_capacity=200,
         cpu_threads=cpu_threads,
     )
+    if active_server_url:
+        print(f"  [Backend] Using llama-cpp-server at {active_server_url} (concurrency={concurrency})")
+        kwargs.update({
+            "vl_rec_backend": "llama-cpp-server",
+            "vl_rec_server_url": active_server_url,
+            "vl_rec_max_concurrency": concurrency,
+        })
+    else:
+        print("  [Backend] Using native PaddlePaddle CPU engine")
+
+    return PaddleOCRVL(**kwargs)
 
 
 _GROUPABLE_TEXT_LABELS = frozenset({"text", "paragraph", "content"})
@@ -1594,6 +1780,10 @@ def main():
                         help="Before/after reading-order comparison text output")
     parser.add_argument("--no-excel", action="store_true",
                         help="Disable automatic multi-sheet Excel export for tables")
+    parser.add_argument("--vl-backend", choices=["auto", "llama-cpp-server", "native"], default=None,
+                        help="VLM recognition backend (default: auto, uses llama-cpp-server if available)")
+    parser.add_argument("--vl-server-url", type=str, default=None,
+                        help="URL of a running llama-cpp-server OpenAI endpoint (e.g. http://127.0.0.1:8080/v1)")
     args = parser.parse_args()
 
     pdf_paths = []
@@ -1620,7 +1810,10 @@ def main():
     print("Initializing PaddleOCR-VL 1.5 (CPU unless configured otherwise)...")
     init_start = time.perf_counter()
     try:
-        global_pipeline = create_ocr_pipeline()
+        global_pipeline = create_ocr_pipeline(
+            vl_backend=args.vl_backend,
+            vl_server_url=args.vl_server_url,
+        )
     except Exception as exc:
         print(f"\nCould not initialize PaddleOCR-VL 1.5: {exc}", file=sys.stderr)
         return 2
