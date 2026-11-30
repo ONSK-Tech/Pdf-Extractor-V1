@@ -1,0 +1,15 @@
+[2026-11-25 14:48:10] [ERROR] corrupt_sample.pdf - Failed to open PDF (corrupt or invalid format): Failed to open file 'outputs\\test_suite_temp\\corrupt_sample.pdf' as type pdf.
+[2026-11-25 14:48:10] [WARNING] zero_page_sample.pdf - PDF contains zero pages: zero_page_sample.pdf
+[2026-11-25 14:48:10] [WARNING] encrypted_sample.pdf - Password required for encrypted PDF: encrypted_sample.pdf
+[2026-11-27 12:19:49] [ERROR] corrupt_sample.pdf - Failed to open PDF (corrupt or invalid format): Failed to open file 'outputs\\test_suite_temp\\corrupt_sample.pdf' as type pdf.
+[2026-11-27 12:19:49] [WARNING] zero_page_sample.pdf - PDF contains zero pages: zero_page_sample.pdf
+[2026-11-27 12:19:49] [WARNING] encrypted_sample.pdf - Password required for encrypted PDF: encrypted_sample.pdf
+[2026-11-27 16:43:58] [ERROR] corrupt_sample.pdf - Failed to open PDF (corrupt or invalid format): Failed to open file 'outputs\\test_suite_temp\\corrupt_sample.pdf' as type pdf.
+[2026-11-27 16:43:58] [WARNING] zero_page_sample.pdf - PDF contains zero pages: zero_page_sample.pdf
+[2026-11-27 16:43:58] [WARNING] encrypted_sample.pdf - Password required for encrypted PDF: encrypted_sample.pdf
+[2026-11-27 16:48:10] [ERROR] corrupt_sample.pdf - Failed to open PDF (corrupt or invalid format): Failed to open file 'outputs\\test_suite_temp\\corrupt_sample.pdf' as type pdf.
+[2026-11-27 16:48:10] [WARNING] zero_page_sample.pdf - PDF contains zero pages: zero_page_sample.pdf
+[2026-11-27 16:48:10] [WARNING] encrypted_sample.pdf - Password required for encrypted PDF: encrypted_sample.pdf
+[2026-11-27 17:13:43] [ERROR] corrupt_sample.pdf - Failed to open PDF (corrupt or invalid format): Failed to open file 'outputs\\test_suite_temp\\corrupt_sample.pdf' as type pdf.
+[2026-11-27 17:13:43] [WARNING] zero_page_sample.pdf - PDF contains zero pages: zero_page_sample.pdf
+[2026-11-27 17:13:43] [WARNING] encrypted_sample.pdf - Password required for encrypted PDF: encrypted_sample.pdf

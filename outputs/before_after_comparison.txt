@@ -1,0 +1,55 @@
+PADDLEOCR-VL READING-ORDER COMPARISON
+Before = original region sequence returned by the model.
+After  = column-aware sequence written to extracted_text.txt.
+Note: this compares ordering, not OCR character accuracy.
+
+
+########## protected.pdf ##########
+
+--- PAGE 1 | columns detected: 1 ---
+
+[BEFORE: MODEL REGION ORDER]
+
+[TITLE] ## Quarterly Operations Review
+[TEXT] During the last quarter, the company focused on improving response time, reducing manual work, and creating a more reliable customer experience.
+[TEXT] The operations team reviewed the full workflow from incoming requests to final delivery and identified several small delays that affected overall efficiency.
+[TEXT] By introducing clearer task ownership and weekly progress checks, the team was able to reduce confusion between departments.
+[TEXT] The improvement in response time had a direct effect on customer satisfaction, especially for clients who submit urgent requests.
+[FIGURE] <div style="text-align: center;"><img src="imgs/img_in_image_box_83_783_441_1034.jpg" alt="Image" width="30%" /></div>
+[TEXT] Productivity over time
+
+The simple trend sketch below shows how
+
+monthly productivity increased during the
+
+quarter.
+[TEXT] The table below summarizes three key business metrics that were monitored during the review period.
+[TABLE]
+Metric | Previous Quarter | Current Quarter
+Avg. Response time | 8 hours | 8 hours
+Completed requests | 1240 | 1480
+Customer satisfaction | 82% | 89%
+[TEXT] Although the results are positive, the company still needs to improve reporting accuracy and reduce repeated data entry.
+
+[AFTER: COLUMN-AWARE READING ORDER]
+
+[TITLE] ## Quarterly Operations Review
+[TEXT] During the last quarter, the company focused on improving response time, reducing manual work, and creating a more reliable customer experience.
+[TEXT] The operations team reviewed the full workflow from incoming requests to final delivery and identified several small delays that affected overall efficiency.
+[TEXT] By introducing clearer task ownership and weekly progress checks, the team was able to reduce confusion between departments.
+[TEXT] The improvement in response time had a direct effect on customer satisfaction, especially for clients who submit urgent requests.
+[FIGURE] <div style="text-align: center;"><img src="imgs/img_in_image_box_83_783_441_1034.jpg" alt="Image" width="30%" /></div>
+[TEXT] The table below summarizes three key business metrics that were monitored during the review period.
+[TEXT] Productivity over time
+
+The simple trend sketch below shows how
+
+monthly productivity increased during the
+
+quarter.
+[TABLE]
+Metric | Previous Quarter | Current Quarter
+Avg. Response time | 8 hours | 8 hours
+Completed requests | 1240 | 1480
+Customer satisfaction | 82% | 89%
+[TEXT] Although the results are positive, the company still needs to improve reporting accuracy and reduce repeated data entry.
