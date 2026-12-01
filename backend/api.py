@@ -42,6 +42,7 @@ from fastapi.responses import JSONResponse
 # Reuse existing OCR processing functions — no second implementation
 from pipeline import (
     create_ocr_pipeline,
+    get_active_vl_backend,
     stop_managed_llama_server,
     process_pdf,
     to_builtin,
@@ -63,15 +64,15 @@ LOG_PATH = OUT_DIR / "ocr_errors.log"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("=" * 55)
-    print("Initializing PaddleOCR-VL 1.5 (CPU) ...")
-    print("This takes ~2-3 minutes on first run. Please wait.")
+    print("Initializing PaddleOCR-VL 1.5 ...")
     print("=" * 55)
     try:
         app.state.ocr_pipeline = create_ocr_pipeline()
+        app.state.vl_backend = get_active_vl_backend()
         # Serialise concurrent requests — OCR model is not thread-safe
         app.state.ocr_lock = Lock()
         print("=" * 55)
-        print("PaddleOCR-VL 1.5 ready. API is live.")
+        print(f"PaddleOCR-VL 1.5 ready (backend: {app.state.vl_backend}). API is live.")
         print("Docs: http://127.0.0.1:8000/docs")
         print("=" * 55)
         yield
@@ -231,6 +232,7 @@ def _process_and_build_response(filename: str, document: dict, request_start: Op
     print("PERFORMANCE TIMINGS (API)")
     print("=" * 58)
     print(f"File           : {filename}")
+    print(f"VL Backend     : {get_active_vl_backend()}")
     print(f"Total Request  : {total_api_seconds:.2f}s")
     print(f"PDF Loading    : {doc_timings.get('pdf_loading_seconds', 0):.2f}s")
     print(f"Preprocessing  : {doc_timings.get('total_preprocessing_seconds', 0):.2f}s")
@@ -244,6 +246,7 @@ def _process_and_build_response(filename: str, document: dict, request_start: Op
         "status": "success",
         "filename": filename,
         "model": "PaddleOCR-VL 1.5",
+        "vl_backend": get_active_vl_backend(),
         "summary": {
             "page_count": document.get("page_count", len(document.get("pages", []))),
             "region_count": sum(len(page.get("regions", [])) for page in document.get("pages", [])),
@@ -272,6 +275,7 @@ def home():
     return {
         "status": "running",
         "model": "PaddleOCR-VL 1.5",
+        "vl_backend": getattr(app.state, "vl_backend", get_active_vl_backend()),
         "usage": "POST /extract with a PDF file and optional password",
         "docs": "http://127.0.0.1:8000/docs",
     }

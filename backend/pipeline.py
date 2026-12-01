@@ -567,6 +567,7 @@ def build_structured_result(
     return {
         "run": {
             "model": "PaddleOCR-VL 1.5",
+            "vl_backend": get_active_vl_backend(),
             "layout_detection": True,
             "reading_order_correction": "bbox_column_clustering_with_spanning_regions",
             "started_at": datetime.now().isoformat(timespec="seconds"),
@@ -935,6 +936,12 @@ _DEFAULT_LLAMA_MMPROJ = _BASE_DIR / "models" / "PaddleOCR-VL-1.5-GGUF" / "Paddle
 _MANAGED_LLAMA_PROC: subprocess.Popen | None = None
 _MANAGED_LLAMA_URL: str | None = None
 _MANAGED_LLAMA_LOG_PATH: Path | None = None
+_ACTIVE_VL_BACKEND: str = "native"
+
+
+def get_active_vl_backend() -> str:
+    """Return the active VLM recognition backend ('llama-cpp-server' or 'native')."""
+    return _ACTIVE_VL_BACKEND
 
 
 def _llama_assets_available() -> bool:
@@ -998,7 +1005,7 @@ def stop_managed_llama_server() -> None:
 def start_managed_llama_server(
     concurrency: int = 2,
     gpu_layers: int | None = None,
-    startup_timeout: float = 60.0,
+    startup_timeout: float = 180.0,
 ) -> str:
     """Start local llama-server (Vulkan iGPU + CPU) if not already running and return /v1 URL."""
     global _MANAGED_LLAMA_PROC, _MANAGED_LLAMA_URL, _MANAGED_LLAMA_LOG_PATH
@@ -1077,7 +1084,8 @@ def create_ocr_pipeline(
     vl_server_url: str | None = None,
     vl_max_concurrency: int | None = None,
 ):
-    """Initialize PaddleOCR-VL 1.5, preferring local llama-cpp-server (Vulkan/CPU) when available."""
+    """Initialize PaddleOCR-VL 1.5 using llama-cpp-server (Vulkan/CPU) by default."""
+    global _ACTIVE_VL_BACKEND
     cpu_threads = _optimal_cpu_threads()
     os.environ["OMP_NUM_THREADS"] = str(cpu_threads)
     os.environ["MKL_NUM_THREADS"] = str(cpu_threads)
@@ -1089,7 +1097,7 @@ def create_ocr_pipeline(
     except Exception:
         pass
 
-    backend = (vl_backend or os.environ.get("PADDLEOCR_VL_BACKEND", "auto")).strip().lower()
+    backend = (vl_backend or os.environ.get("PADDLEOCR_VL_BACKEND", "llama-cpp-server")).strip().lower()
     server_url = (vl_server_url or os.environ.get("PADDLEOCR_VL_SERVER_URL", "")).strip() or None
     conc_env = os.environ.get("PADDLEOCR_VL_CONCURRENCY", "2").strip()
     concurrency = vl_max_concurrency if vl_max_concurrency is not None else (int(conc_env) if conc_env.isdigit() else 2)
@@ -1109,7 +1117,10 @@ def create_ocr_pipeline(
             except Exception as exc:
                 if backend == "llama-cpp-server":
                     raise
-                print(f"  [Backend] Could not start llama-server ({exc}); falling back to native Paddle CPU.")
+                print(
+                    f"  [WARNING] Could not start llama-server ({exc}); "
+                    "falling back to slow native Paddle CPU."
+                )
 
     from paddleocr import PaddleOCRVL
     kwargs = dict(
@@ -1123,6 +1134,7 @@ def create_ocr_pipeline(
         cpu_threads=cpu_threads,
     )
     if active_server_url:
+        _ACTIVE_VL_BACKEND = "llama-cpp-server"
         print(f"  [Backend] Using llama-cpp-server at {active_server_url} (concurrency={concurrency})")
         kwargs.update({
             "vl_rec_backend": "llama-cpp-server",
@@ -1130,6 +1142,7 @@ def create_ocr_pipeline(
             "vl_rec_max_concurrency": concurrency,
         })
     else:
+        _ACTIVE_VL_BACKEND = "native"
         print("  [Backend] Using native PaddlePaddle CPU engine")
 
     return PaddleOCRVL(**kwargs)
@@ -1214,7 +1227,7 @@ def group_adjacent_text_boxes(
     boxes: list[dict],
     page_width: float,
     page_height: float,
-    max_group_pixels: int = 450000,
+    max_group_pixels: int = 850000,
 ) -> list[dict]:
     """Group vertically adjacent same-column body-text boxes to reduce VLM calls.
 
@@ -1328,7 +1341,7 @@ def _predict_with_grouped_text(pipeline, batch_paths: list[str], vlm_extra_args:
             orig_boxes,
             page_width=float(w),
             page_height=float(h),
-            max_group_pixels=min(int(vlm_extra_args.get("ocr_max_pixels", 501760)), 480000),
+            max_group_pixels=min(int(vlm_extra_args.get("ocr_max_pixels", 850000)), 850000),
         )
         if len(grouped_boxes) < len(orig_boxes):
             print(f"  [Speed] Grouped text regions: {len(orig_boxes)} -> {len(grouped_boxes)} layout blocks")
@@ -1505,10 +1518,11 @@ def process_pdf(pdf_path, pipeline, output_dir, pages=None, password=None, inter
         total_inf_time = 0.0
 
         # Accuracy-first VLM pixel bounds: avoid 2x-5x upscaling of tiny text blocks
-        # while keeping full high-resolution pixel budget for tables.
+        # while keeping full high-resolution pixel budget (<= mmproj 1,003,520 px)
+        # for merged text blocks and tables.
         vlm_extra_args = {
             "ocr_min_pixels": 25088,
-            "ocr_max_pixels": 501760,
+            "ocr_max_pixels": 850000,
             "table_min_pixels": 112896,
             "table_max_pixels": 1003520,
         }
@@ -1780,8 +1794,8 @@ def main():
                         help="Before/after reading-order comparison text output")
     parser.add_argument("--no-excel", action="store_true",
                         help="Disable automatic multi-sheet Excel export for tables")
-    parser.add_argument("--vl-backend", choices=["auto", "llama-cpp-server", "native"], default=None,
-                        help="VLM recognition backend (default: auto, uses llama-cpp-server if available)")
+    parser.add_argument("--vl-backend", choices=["llama-cpp-server", "auto", "native"], default=None,
+                        help="VLM recognition backend (default: llama-cpp-server; never falls back unless set to auto/native)")
     parser.add_argument("--vl-server-url", type=str, default=None,
                         help="URL of a running llama-cpp-server OpenAI endpoint (e.g. http://127.0.0.1:8080/v1)")
     args = parser.parse_args()

@@ -212,7 +212,7 @@ python pipeline.py paper.pdf --out outputs\my_output.json --no-excel
 ### Environment Variables
 | Variable | Default | Purpose |
 |---|---|---|
-| `PADDLEOCR_VL_BACKEND` | `auto` | `auto`, `llama-cpp-server`, or `native` |
+| `PADDLEOCR_VL_BACKEND` | `llama-cpp-server` | `llama-cpp-server` (default, strict), `auto`, or `native` |
 | `PADDLEOCR_VL_SERVER_URL` | unset | External OpenAI-compatible `llama-server` `/v1` URL |
 | `PADDLEOCR_VL_CONCURRENCY` | `2` | Concurrent slots (`-np`) & `vl_rec_max_concurrency` |
 | `PADDLEOCR_LLAMA_PORT` | `8080` | Preferred local port for managed `llama-server.exe` |
