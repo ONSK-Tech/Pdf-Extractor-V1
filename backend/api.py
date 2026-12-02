@@ -281,7 +281,7 @@ def home():
     }
 
 
-@app.post("/extract", summary="Extract text, tables & Excel from a PDF")
+@app.post("/extract", summary="Extract text, tables from a PDF")
 def extract_pdf(
     file: UploadFile = File(..., description="PDF file to process"),
     password: Optional[str] = Form(default=None, description="Password if PDF is protected (leave blank to skip)"),
