@@ -3,10 +3,11 @@ echo ================================================
 echo  PaddleOCR API Server
 echo ================================================
 cd /d "%~dp0"
-call venv\Scripts\activate.bat
+set "VIRTUAL_ENV=%~dp0venv"
+set "PATH=%VIRTUAL_ENV%\Scripts;%PATH%"
 echo Starting server at http://127.0.0.1:8000
 echo Docs available at http://127.0.0.1:8000/docs
 echo Press Ctrl+C to stop the server.
 echo ================================================
-python api.py
+"%~dp0venv\Scripts\python.exe" api.py
 if errorlevel 1 pause

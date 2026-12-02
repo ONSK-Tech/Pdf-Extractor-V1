@@ -1070,6 +1070,13 @@ def start_managed_llama_server(
             except Exception:
                 pass
             stop_managed_llama_server()
+            if proc.returncode == 3236495362 and not tail:
+                tail = (
+                    "Blocked by Windows Smart App Control / Code Integrity "
+                    "(0xC0E90002 / STATUS_SYSTEM_INTEGRITY_POLICY_VIOLATION). "
+                    "Retry once after Windows security/OneDrive finishes syncing, "
+                    "or check Windows Security -> App & browser control -> Smart App Control."
+                )
             raise RuntimeError(f"llama-server exited early (code {proc.returncode}):\n{tail}")
         if _is_llama_server_ready(server_url, timeout=1.0):
             return server_url

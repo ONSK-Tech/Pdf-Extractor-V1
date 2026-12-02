@@ -4,9 +4,6 @@ paddleocr==3.7.0
 paddlex==3.7.2
 chardet==5.2.0
 
-# Web Application (app.py)
-streamlit==1.67.0
-
 # Word Document Export (.docx)
 python-docx==1.2.0
 
@@ -34,4 +31,11 @@ greenlet==3.5.6
 fastapi==0.165.0
 uvicorn==0.54.0
 python-multipart==0.0.33
+
+# VLM Server Client (llama-cpp-server / GenAIClient)
+openai==3.46.0
+
+# Progress & API Testing Utilities
+tqdm==4.70.1
+requests==2.34.2
 
