@@ -110,7 +110,7 @@ def run_tests() -> None:
             api.app.state.ocr_pipeline = _DummyPipeline()
             print("[PASS] GET /health returns 503 degraded when model is unloaded")
 
-            # 2. Successful digital extraction + per-job isolation
+            # 2. Sequential extraction_NNN directories (no overwriting)
             pdf_ok = tmp_dir / "sample_ok.pdf"
             _make_digital_pdf(pdf_ok)
             r_ext = api.extract_pdf(
@@ -121,10 +121,35 @@ def run_tests() -> None:
             assert r_ext.status_code == 200
             body = json.loads(r_ext.body)
             assert body["request_id"] == "req-good-001"
+            assert body["diagnostics"]["extraction_id"] == "extraction_001"
             assert body["diagnostics"]["pymupdf_pages"] == 1
-            assert Path(body["outputs"]["structured_json"]).parent == tmp_dir / "jobs" / "req-good-001"
-            assert (tmp_dir / "jobs" / "req-good-001" / "extracted_text.txt").is_file()
-            print("[PASS] extract_pdf isolates artifacts under outputs/jobs/<request_id>/")
+            dir1 = tmp_dir / "extraction_001"
+            assert Path(body["outputs"]["structured_json"]) == dir1 / "structured_output.json"
+            assert (dir1 / "structured_output.json").is_file()
+            assert (dir1 / "extracted_text.txt").is_file()
+            assert (dir1 / "excel").is_dir()
+            assert (dir1 / "table_html").is_dir()
+            assert not (tmp_dir / "structured_output.json").exists()
+
+            r_ext2 = api.extract_pdf(
+                request=_fake_request("req-good-002"),
+                file=_make_upload("sample_ok.pdf", pdf_ok.read_bytes()),
+                password=None,
+            )
+            assert r_ext2.status_code == 200
+            body2 = json.loads(r_ext2.body)
+            assert body2["diagnostics"]["extraction_id"] == "extraction_002"
+            dir2 = tmp_dir / "extraction_002"
+            assert (dir2 / "structured_output.json").is_file()
+            assert (dir1 / "structured_output.json").is_file()
+            assert (tmp_dir / "extracted_text.txt").is_file()
+            assert (tmp_dir / "extracted_text.txt").read_text(encoding="utf-8") == (dir2 / "extracted_text.txt").read_text(encoding="utf-8")
+            assert (dir1 / "extracted_text.txt").is_file()
+
+            # Shared CLI/API allocator continues sequentially (extraction_003)
+            dir3 = diagnostics.create_extraction_output_dir(tmp_dir)
+            assert dir3.name == "extraction_003"
+            print("[PASS] Sequential outputs/extraction_001, extraction_002, extraction_003 isolated")
 
             # 3. Corrupt PDF rejection + quarantine
             r_bad = api.extract_pdf(
@@ -184,7 +209,7 @@ def run_tests() -> None:
                 request=_fake_request("fb-001"),
             )
             assert fb_res["status"] == "recorded"
-            assert (tmp_dir / "jobs" / "req-good-001" / "feedback.json").is_file()
+            assert (tmp_dir / "extraction_001" / "feedback.json").is_file()
 
             logs_data = api.get_diagnostics_logs(limit=20, level="ERROR")
             assert logs_data["stats"]["failed"] >= 2

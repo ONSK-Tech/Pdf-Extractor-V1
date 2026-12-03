@@ -60,6 +60,7 @@ from exporters import (
     export_documents_tables_to_excel,
 )
 from diagnostics import (
+    create_extraction_output_dir,
     inspect_extraction_quality,
     new_request_id,
     quarantine_failed_pdf,
@@ -190,8 +191,7 @@ def _process_and_build_response(
     documents = [document]
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = (OUT_DIR / "jobs" / request_id) if request_id else OUT_DIR
-    job_dir.mkdir(parents=True, exist_ok=True)
+    job_dir = create_extraction_output_dir(OUT_DIR)
 
     # 1. Write HTML gallery (index.html + one HTML file per table)
     html_start = time.perf_counter()
@@ -254,7 +254,7 @@ def _process_and_build_response(
         "Total Request": total_api_seconds,
     }
 
-    # 4. Write extracted_text.txt into job folder (and mirror latest to OUT_DIR)
+    # 4. Write extracted_text.txt into this extraction's folder and mirror latest to OUT_DIR
     extracted_text = format_extracted_text(documents, extra_timings=extra_timings)
     extracted_text_path = job_dir / "extracted_text.txt"
     extracted_text_path.write_text(extracted_text, encoding="utf-8")
@@ -289,8 +289,6 @@ def _process_and_build_response(
     structured_result["performance"]["json_generation_seconds"] = round(json_seconds, 2)
     serialized_json = json.dumps(to_builtin(structured_result), ensure_ascii=False, indent=2)
     structured_json_path.write_text(serialized_json, encoding="utf-8")
-    if job_dir != OUT_DIR:
-        (OUT_DIR / "structured_output.json").write_text(serialized_json, encoding="utf-8")
 
     doc_timings = dict(document.get("timings", {}))
     doc_timings.update({
@@ -337,7 +335,8 @@ def _process_and_build_response(
         },
         "diagnostics": {
             "request_id": request_id,
-            "job_dir": str(job_dir),
+            "extraction_id": job_dir.name,
+            "extraction_dir": str(job_dir),
             **quality,
         },
         "outputs": {
@@ -604,6 +603,8 @@ def extract_pdf(
 
             record_api_event(OUT_DIR, {
                 "request_id": request_id,
+                "extraction_id": quality.get("extraction_id"),
+                "extraction_dir": quality.get("extraction_dir"),
                 "filename": filename,
                 "level": "WARNING" if quality.get("warnings") else "INFO",
                 "stage": "completed",

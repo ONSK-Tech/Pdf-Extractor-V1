@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 import traceback
@@ -12,7 +13,32 @@ from pathlib import Path
 from typing import Any
 
 _LOG_LOCK = threading.Lock()
+_EXTRACTION_DIR_LOCK = threading.Lock()
 _MAX_EVENT_LOG_BYTES = 10 * 1024 * 1024
+
+
+def create_extraction_output_dir(base_out_dir: Path, prefix: str = "extraction_") -> Path:
+    """Atomically allocate the next sequential output folder, e.g. outputs/extraction_001/."""
+    base_out_dir.mkdir(parents=True, exist_ok=True)
+    pattern = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+
+    with _EXTRACTION_DIR_LOCK:
+        max_num = 0
+        for entry in base_out_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            match = pattern.match(entry.name)
+            if match:
+                max_num = max(max_num, int(match.group(1)))
+
+        next_num = max_num + 1
+        while True:
+            candidate = base_out_dir / f"{prefix}{next_num:03d}"
+            try:
+                candidate.mkdir(parents=False, exist_ok=False)
+                return candidate
+            except FileExistsError:
+                next_num += 1
 
 
 def new_request_id() -> str:
@@ -174,6 +200,26 @@ def quarantine_failed_pdf(
         return {"quarantine_dir": None, "saved_pdf": None, "replay_command": None}
 
 
+def _find_extraction_dir_for_request(out_dir: Path, request_id: str) -> Path | None:
+    """Resolve the extraction_NNN folder recorded for `request_id` in api_events.jsonl."""
+    events_path = out_dir / "logs" / "api_events.jsonl"
+    if events_path.is_file():
+        for raw_line in reversed(events_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                ev = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("request_id") == request_id and ev.get("extraction_dir"):
+                candidate = Path(ev["extraction_dir"])
+                if candidate.is_dir():
+                    return candidate
+    legacy_dir = out_dir / "jobs" / request_id
+    return legacy_dir if legacy_dir.is_dir() else None
+
+
 def save_user_feedback(
     out_dir: Path,
     request_id: str,
@@ -191,10 +237,10 @@ def save_user_feedback(
     }
     append_jsonl(out_dir / "logs" / "feedback.jsonl", entry)
 
-    job_dir = out_dir / "jobs" / request_id
-    if job_dir.is_dir():
+    target_dir = _find_extraction_dir_for_request(out_dir, request_id)
+    if target_dir is not None and target_dir.is_dir():
         try:
-            fb_path = job_dir / "feedback.json"
+            fb_path = target_dir / "feedback.json"
             existing = json.loads(fb_path.read_text(encoding="utf-8")) if fb_path.is_file() else []
             if not isinstance(existing, list):
                 existing = [existing]

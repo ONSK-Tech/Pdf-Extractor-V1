@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from diagnostics import create_extraction_output_dir
 from exporters import (
     build_structured_result,
     export_documents_tables_to_excel,
@@ -27,16 +28,16 @@ def main():
         description="Structured PDF extraction using PaddleOCR-VL 1.5 with layout analysis."
     )
     parser.add_argument("pdfs", nargs="+", help="One or more PDF files")
-    parser.add_argument("--out", default="outputs/structured_output.json",
-                        help="Structured JSON output path")
+    parser.add_argument("--out", default=None,
+                        help="Structured JSON output path (defaults to outputs/extraction_NNN/structured_output.json)")
     parser.add_argument("--pages", type=str, default=None,
                         help="Page range to process (e.g. '1-10', '5', or '1,3,5-8')")
     parser.add_argument("--password", type=str, default=None,
                         help="Optional password for encrypted PDFs (will prompt interactively if omitted)")
     parser.add_argument("--screenshot", action="store_true",
                         help="Render table HTML in Chromium and save a screenshot")
-    parser.add_argument("--comparison-out", default="outputs/before_after_comparison.txt",
-                        help="Before/after reading-order comparison text output")
+    parser.add_argument("--comparison-out", default=None,
+                        help="Before/after reading-order comparison text output (defaults inside extraction folder)")
     parser.add_argument("--no-excel", action="store_true",
                         help="Disable automatic multi-sheet Excel export for tables")
     parser.add_argument("--vl-backend", choices=["llama-cpp-server", "auto", "native"], default=None,
@@ -58,10 +59,19 @@ def main():
         print("No valid PDFs found matching the input. Please check your folder.", file=sys.stderr)
         return 1
 
-    out_path = Path(args.out)
-    out_dir = out_path.parent
-    out_dir.mkdir(parents=True, exist_ok=True)
-    error_log_path = out_dir / "ocr_errors.log"
+    if args.out:
+        base_out_dir = None
+        out_path = Path(args.out)
+        out_dir = out_path.parent
+        out_dir.mkdir(parents=True, exist_ok=True)
+        error_log_path = out_dir / "ocr_errors.log"
+    else:
+        base_out_dir = Path("outputs")
+        out_dir = create_extraction_output_dir(base_out_dir)
+        out_path = out_dir / "structured_output.json"
+        error_log_path = base_out_dir / "ocr_errors.log"
+
+    print(f"Output folder: {out_dir}")
 
     print(f"Found {len(pdf_paths)} PDFs for processing.")
     if args.pages:
@@ -152,7 +162,7 @@ def main():
                 comparison_lines.append(comparison.get("before", ""))
                 comparison_lines.append("\n[AFTER: COLUMN-AWARE READING ORDER]\n")
                 comparison_lines.append(comparison.get("after", ""))
-        comparison_path = Path(args.comparison_out)
+        comparison_path = Path(args.comparison_out) if args.comparison_out else (out_dir / "before_after_comparison.txt")
         comparison_path.parent.mkdir(parents=True, exist_ok=True)
         comparison_path.write_text("\n".join(comparison_lines), encoding="utf-8")
 
@@ -172,13 +182,13 @@ def main():
             excel_files = export_documents_tables_to_excel(documents, out_dir)
         excel_seconds = time.perf_counter() - excel_start
 
-        (out_dir / "extracted_text.txt").write_text(
-            format_extracted_text(
-                documents,
-                extra_timings={"HTML": html_seconds, "Excel": excel_seconds},
-            ),
-            encoding="utf-8",
+        extracted_text = format_extracted_text(
+            documents,
+            extra_timings={"HTML": html_seconds, "Excel": excel_seconds},
         )
+        (out_dir / "extracted_text.txt").write_text(extracted_text, encoding="utf-8")
+        if base_out_dir is not None and out_dir != base_out_dir:
+            (base_out_dir / "extracted_text.txt").write_text(extracted_text, encoding="utf-8")
 
         json_start = time.perf_counter()
         out_path.write_text(json.dumps(to_builtin(result), ensure_ascii=False, indent=2), encoding="utf-8")
