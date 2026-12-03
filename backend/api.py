@@ -1,16 +1,15 @@
 """
 api.py — FastAPI wrapper around the PaddleOCR-VL 1.5 pipeline.
 
-Single, simple endpoint:
-    GET  /          → health check
-    POST /extract   → upload a PDF file with an optional password.
-                      - If unprotected: processes immediately.
-                      - If protected + valid password: processes immediately.
-                      - If protected + no password (or unknown): skips the file cleanly without crashing.
+Endpoints:
+    GET  /                  → basic server status
+    GET  /health            → deep VLM + storage health check (optional ?recover=true)
+    POST /extract           → upload a PDF file with an optional password
+    GET  /diagnostics/logs  → recent events, error logs, llama-server log tail & failed jobs
+    POST /feedback          → report wrong extraction linked to a request_id
 
 Usage:
     venv\\Scripts\\python api.py
-    (or: venv\\Scripts\\python -m uvicorn api:app --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 1 --timeout-keep-alive 2)
 """
 
 from contextlib import asynccontextmanager
@@ -26,6 +25,7 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 
 # FastAPI's responses module only catches ModuleNotFoundError (not ImportError)
 # when optional ujson/orjson DLLs are blocked by Windows Application Control.
@@ -35,27 +35,56 @@ for _opt_json in ("ujson", "orjson"):
     except ImportError:
         sys.modules[_opt_json] = None
 
-import fitz
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+import pymupdf as fitz
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 # Reuse existing OCR processing functions — no second implementation
-from pipeline import (
+from vlm_server import (
     create_ocr_pipeline,
+    ensure_vlm_healthy,
     get_active_vl_backend,
+    get_llama_log_tail,
+    get_managed_llama_status,
     stop_managed_llama_server,
-    process_pdf,
-    to_builtin,
+)
+from pdf_extractor import process_pdf
+from layout_sort import to_builtin
+from exporters import (
     format_extracted_text,
     build_structured_result,
     write_html_outputs,
     save_browser_screenshots,
     export_documents_tables_to_excel,
 )
+from diagnostics import (
+    inspect_extraction_quality,
+    new_request_id,
+    quarantine_failed_pdf,
+    read_diagnostics_summary,
+    record_api_event,
+    save_user_feedback,
+)
 
 # Permanent output directory (same as CLI mode)
 OUT_DIR = Path("outputs")
 LOG_PATH = OUT_DIR / "ocr_errors.log"
+
+
+class FeedbackRequest(BaseModel):
+    request_id: str = Field(..., min_length=1, description="Correlation ID from /extract response or X-Request-ID header")
+    issue_type: str = Field(..., min_length=1, description="Short category, e.g. wrong_text, missed_table, layout_order, handwriting_error")
+    page_number: Optional[int] = Field(default=None, ge=1, description="1-based page number where the issue occurred")
+    notes: str = Field(default="", description="Operator or user notes describing the mistake")
+
+
+def _parse_cors_origins() -> list[str]:
+    raw = os.environ.get("PADDLEOCR_CORS_ORIGINS", "*").strip()
+    if not raw or raw == "*":
+        return ["*"]
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
 # ---------------------------------------------------------------------------
@@ -71,12 +100,30 @@ async def lifespan(app: FastAPI):
         app.state.vl_backend = get_active_vl_backend()
         # Serialise concurrent requests — OCR model is not thread-safe
         app.state.ocr_lock = Lock()
+        record_api_event(OUT_DIR, {
+            "request_id": "startup",
+            "level": "INFO",
+            "stage": "startup",
+            "status": "ready",
+            "vl_backend": app.state.vl_backend,
+            "message": f"PaddleOCR-VL 1.5 ready ({app.state.vl_backend})",
+        })
         print("=" * 55)
         print(f"PaddleOCR-VL 1.5 ready (backend: {app.state.vl_backend}). API is live.")
         print("Docs: http://127.0.0.1:8000/docs")
         print("=" * 55)
         yield
     except Exception as exc:
+        _log_status("STARTUP", "ERROR", f"OCR initialization failed: {exc}")
+        record_api_event(OUT_DIR, {
+            "request_id": "startup",
+            "level": "ERROR",
+            "stage": "startup",
+            "status": "failed",
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+            "llama_log_tail": get_llama_log_tail(15),
+        })
         print(f"OCR initialization failed: {exc}")
         raise
     finally:
@@ -95,9 +142,28 @@ app = FastAPI(
         "Extract structured text, layout regions, tables (HTML + PNG), and "
         "multi-sheet Excel files (.xlsx) from PDF files using PaddleOCR-VL 1.5."
     ),
-    version="1.2.0",
+    version="1.3.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_parse_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
+)
+
+
+@app.middleware("http")
+async def attach_request_id(request: Request, call_next):
+    incoming = (request.headers.get("X-Request-ID") or "").strip()
+    request_id = incoming[:64] if incoming else new_request_id()
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 
 def _log_status(filename: str, level: str, message: str):
@@ -112,23 +178,30 @@ def _log_status(filename: str, level: str, message: str):
         pass
 
 
-def _process_and_build_response(filename: str, document: dict, request_start: Optional[float] = None) -> dict:
+def _process_and_build_response(
+    filename: str,
+    document: dict,
+    request_start: Optional[float] = None,
+    request_id: Optional[str] = None,
+) -> dict:
     """Write text, HTML gallery, table PNGs, Excel workbooks, JSON, and format API response."""
     document["filename"] = filename
     pdf_stem = Path(filename).stem
     documents = [document]
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = (OUT_DIR / "jobs" / request_id) if request_id else OUT_DIR
+    job_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Write HTML gallery (index.html + one HTML file per table)
     html_start = time.perf_counter()
-    _, table_dir, table_count = write_html_outputs(documents, OUT_DIR)
+    _, table_dir, table_count = write_html_outputs(documents, job_dir)
     html_seconds = time.perf_counter() - html_start
     print(f"HTML gallery written. Tables found: {table_count}")
 
     # 2. Write Excel workbook (one sheet per distinct table, multi-page merged)
     excel_start = time.perf_counter()
-    excel_files = export_documents_tables_to_excel(documents, OUT_DIR)
+    excel_files = export_documents_tables_to_excel(documents, job_dir)
     excel_seconds = time.perf_counter() - excel_start
     excel_paths = [str(p) for p in excel_files]
 
@@ -181,12 +254,12 @@ def _process_and_build_response(filename: str, document: dict, request_start: Op
         "Total Request": total_api_seconds,
     }
 
-    # 4. Write extracted_text.txt with document & per-page OCR timings
-    extracted_text_path = OUT_DIR / "extracted_text.txt"
-    extracted_text_path.write_text(
-        format_extracted_text(documents, extra_timings=extra_timings),
-        encoding="utf-8",
-    )
+    # 4. Write extracted_text.txt into job folder (and mirror latest to OUT_DIR)
+    extracted_text = format_extracted_text(documents, extra_timings=extra_timings)
+    extracted_text_path = job_dir / "extracted_text.txt"
+    extracted_text_path.write_text(extracted_text, encoding="utf-8")
+    if job_dir != OUT_DIR:
+        (OUT_DIR / "extracted_text.txt").write_text(extracted_text, encoding="utf-8")
     print(f"Saved: {extracted_text_path}")
 
     # 5. Write structured_output.json matching CLI schema (clean copy without _comparison)
@@ -195,7 +268,7 @@ def _process_and_build_response(filename: str, document: dict, request_start: Op
         for p in d.get("pages", []):
             p.pop("_comparison", None)
 
-    structured_json_path = OUT_DIR / "structured_output.json"
+    structured_json_path = job_dir / "structured_output.json"
     json_start = time.perf_counter()
     performance_info = {
         "html_generation_seconds": round(html_seconds, 2),
@@ -214,10 +287,10 @@ def _process_and_build_response(filename: str, document: dict, request_start: Op
     )
     json_seconds = time.perf_counter() - json_start
     structured_result["performance"]["json_generation_seconds"] = round(json_seconds, 2)
-    structured_json_path.write_text(
-        json.dumps(to_builtin(structured_result), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    serialized_json = json.dumps(to_builtin(structured_result), ensure_ascii=False, indent=2)
+    structured_json_path.write_text(serialized_json, encoding="utf-8")
+    if job_dir != OUT_DIR:
+        (OUT_DIR / "structured_output.json").write_text(serialized_json, encoding="utf-8")
 
     doc_timings = dict(document.get("timings", {}))
     doc_timings.update({
@@ -227,10 +300,17 @@ def _process_and_build_response(filename: str, document: dict, request_start: Op
         "total_api_seconds": round(total_api_seconds, 2),
     })
 
+    quality = inspect_extraction_quality(document, screenshot_errors=screenshot_errors)
+    if quality["warnings"]:
+        summary_msgs = "; ".join(w["message"] for w in quality["warnings"][:5])
+        _log_status(filename, "WARNING", f"[{request_id or '-'}] Quality alerts: {summary_msgs}")
+
     # 6. Print timing breakdown to API terminal
     print("\n" + "=" * 58)
     print("PERFORMANCE TIMINGS (API)")
     print("=" * 58)
+    if request_id:
+        print(f"Request ID     : {request_id}")
     print(f"File           : {filename}")
     print(f"VL Backend     : {get_active_vl_backend()}")
     print(f"Total Request  : {total_api_seconds:.2f}s")
@@ -244,6 +324,7 @@ def _process_and_build_response(filename: str, document: dict, request_start: Op
     # 7. Build response dict
     response_data = {
         "status": "success",
+        "request_id": request_id,
         "filename": filename,
         "model": "PaddleOCR-VL 1.5",
         "vl_backend": get_active_vl_backend(),
@@ -253,6 +334,11 @@ def _process_and_build_response(filename: str, document: dict, request_start: Op
             "table_count": table_count,
             "excel_workbook_count": len(excel_files),
             "timings": doc_timings,
+        },
+        "diagnostics": {
+            "request_id": request_id,
+            "job_dir": str(job_dir),
+            **quality,
         },
         "outputs": {
             "extracted_text": str(extracted_text_path),
@@ -270,30 +356,107 @@ def _process_and_build_response(filename: str, document: dict, request_start: Op
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
-@app.get("/", summary="Health check")
+@app.get("/", summary="Basic status check")
 def home():
     return {
         "status": "running",
         "model": "PaddleOCR-VL 1.5",
         "vl_backend": getattr(app.state, "vl_backend", get_active_vl_backend()),
+        "health_url": "/health",
         "usage": "POST /extract with a PDF file and optional password",
         "docs": "http://127.0.0.1:8000/docs",
     }
 
 
+@app.get("/health", summary="Deep health check for VLM server, model state, and storage")
+def health_check(
+    recover: bool = Query(default=False, description="Attempt to restart managed llama-server if it crashed"),
+):
+    model_loaded = getattr(app.state, "ocr_pipeline", None) is not None
+    vlm_status = ensure_vlm_healthy(auto_restart=recover) if recover else get_managed_llama_status()
+    if vlm_status.get("port_changed") and hasattr(app.state, "ocr_lock"):
+        with app.state.ocr_lock:
+            app.state.ocr_pipeline = create_ocr_pipeline()
+            model_loaded = app.state.ocr_pipeline is not None
+
+    output_writable = True
+    storage_error = None
+    try:
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        probe = OUT_DIR / ".health_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+    except Exception as exc:
+        output_writable = False
+        storage_error = str(exc)
+
+    healthy = bool(model_loaded and vlm_status.get("ready", False) and output_writable)
+    payload = {
+        "status": "healthy" if healthy else "degraded",
+        "model": "PaddleOCR-VL 1.5",
+        "model_loaded": model_loaded,
+        "output_dir_writable": output_writable,
+        "storage_error": storage_error,
+        "vlm": vlm_status,
+    }
+    return JSONResponse(status_code=200 if healthy else 503, content=payload)
+
+
+@app.get("/diagnostics/logs", summary="Inspect recent extraction events, errors, VLM logs & failed jobs")
+def get_diagnostics_logs(
+    limit: int = Query(default=50, ge=1, le=500, description="Maximum items to return per section"),
+    level: Optional[str] = Query(default=None, description="Optional event level filter (INFO, WARNING, ERROR)"),
+):
+    summary = read_diagnostics_summary(OUT_DIR, limit=limit, level=level)
+    summary["vlm_status"] = get_managed_llama_status()
+    return summary
+
+
+@app.post("/feedback", summary="Report an extraction or accuracy issue for a processed request_id")
+def submit_feedback(payload: FeedbackRequest, request: Request):
+    entry = save_user_feedback(
+        OUT_DIR,
+        request_id=payload.request_id,
+        issue_type=payload.issue_type,
+        page_number=payload.page_number,
+        notes=payload.notes,
+    )
+    _log_status(payload.request_id, "WARNING", f"User feedback ({payload.issue_type}, page={payload.page_number}): {payload.notes}")
+    return {
+        "status": "recorded",
+        "feedback": entry,
+    }
+
+
 @app.post("/extract", summary="Extract text, tables from a PDF")
 def extract_pdf(
+    request: Request,
     file: UploadFile = File(..., description="PDF file to process"),
     password: Optional[str] = Form(default=None, description="Password if PDF is protected (leave blank to skip)"),
 ):
-    """Single, simple endpoint to extract a PDF.
-    
-    - Normal PDFs: extracted immediately.
-    - Protected PDFs with valid password: authenticated and extracted.
-    - Protected PDFs without password (or unknown): skipped cleanly without crashing.
-    """
+    """Single, simple endpoint to extract a PDF with request-level tracing and diagnostics."""
+    request_id = getattr(request.state, "request_id", None) or new_request_id()
+    filename = file.filename or "uploaded.pdf"
+    stage = "upload_validation"
+
     if not file.filename or Path(file.filename).suffix.lower() != ".pdf":
-        raise HTTPException(status_code=400, detail="Please upload a valid .pdf file.")
+        _log_status(filename, "WARNING", f"[{request_id}] Rejected non-PDF upload")
+        record_api_event(OUT_DIR, {
+            "request_id": request_id,
+            "filename": filename,
+            "level": "WARNING",
+            "stage": stage,
+            "status": "failed",
+            "message": "Invalid file extension (expected .pdf)",
+        })
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": "Please upload a valid .pdf file.",
+                "request_id": request_id,
+                "stage": stage,
+            },
+        )
 
     request_start = time.perf_counter()
 
@@ -304,6 +467,7 @@ def extract_pdf(
         if val and val.lower() != "string":
             clean_password = val
 
+    pdf_path: Optional[Path] = None
     try:
         with TemporaryDirectory(prefix="paddleocr_api_") as temp_dir:
             temp_path = Path(temp_dir)
@@ -321,51 +485,93 @@ def extract_pdf(
                     raise HTTPException(status_code=400, detail="File does not have a valid PDF signature.")
 
             # 2. Inspect encryption with PyMuPDF
+            stage = "encryption_check"
             try:
                 doc = fitz.open(str(pdf_path))
                 is_encrypted = bool(getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False))
             except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Corrupt or unreadable PDF: {exc}")
+                quarantine = quarantine_failed_pdf(
+                    OUT_DIR, request_id, filename, pdf_path, stage, exc,
+                )
+                _log_status(filename, "ERROR", f"[{request_id}] Corrupt PDF at {stage}: {exc}")
+                record_api_event(OUT_DIR, {
+                    "request_id": request_id,
+                    "filename": filename,
+                    "level": "ERROR",
+                    "stage": stage,
+                    "status": "failed",
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                    "quarantine_dir": quarantine.get("quarantine_dir"),
+                })
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "detail": f"Corrupt or unreadable PDF: {exc}",
+                        "request_id": request_id,
+                        "stage": stage,
+                        "quarantine": quarantine,
+                    },
+                )
 
             # 3. Handle protected PDF
             if is_encrypted:
                 if clean_password:
-                    # User provided a password -> verify it
                     authenticated = bool(doc.authenticate(clean_password))
                     doc.close()
                     if not authenticated:
-                        # Incorrect password -> skip file cleanly as requested
-                        _log_status(file.filename, "WARNING", "Incorrect password provided; file skipped")
-                        print(f"[API] Incorrect password for protected PDF '{file.filename}'. Skipping file.")
+                        _log_status(filename, "WARNING", f"[{request_id}] Incorrect password provided; file skipped")
+                        record_api_event(OUT_DIR, {
+                            "request_id": request_id,
+                            "filename": filename,
+                            "level": "WARNING",
+                            "stage": stage,
+                            "status": "skipped",
+                            "reason": "incorrect_password",
+                        })
+                        print(f"[API] Incorrect password for protected PDF '{filename}'. Skipping file.")
                         return JSONResponse(
                             status_code=200,
                             content={
                                 "status": "skipped",
-                                "filename": file.filename,
+                                "request_id": request_id,
+                                "filename": filename,
                                 "reason": "incorrect_password",
-                                "message": f"Password was incorrect for '{file.filename}'. Skipped from processing."
-                            }
+                                "message": f"Password was incorrect for '{filename}'. Skipped from processing.",
+                            },
                         )
                 else:
-                    # User doesn't know password / left it blank -> skip file cleanly!
                     doc.close()
-                    _log_status(file.filename, "WARNING", "Password-protected PDF skipped (no password provided)")
-                    print(f"[API] Protected PDF '{file.filename}' skipped because no password was provided.")
+                    _log_status(filename, "WARNING", f"[{request_id}] Password-protected PDF skipped (no password provided)")
+                    record_api_event(OUT_DIR, {
+                        "request_id": request_id,
+                        "filename": filename,
+                        "level": "WARNING",
+                        "stage": stage,
+                        "status": "skipped",
+                        "reason": "password_protected",
+                    })
+                    print(f"[API] Protected PDF '{filename}' skipped because no password was provided.")
                     return JSONResponse(
                         status_code=200,
                         content={
                             "status": "skipped",
-                            "filename": file.filename,
+                            "request_id": request_id,
+                            "filename": filename,
                             "reason": "password_protected",
-                            "message": f"PDF '{file.filename}' is password-protected. Skipped from processing because no password was provided."
-                        }
+                            "message": f"PDF '{filename}' is password-protected. Skipped from processing because no password was provided.",
+                        },
                     )
             else:
                 doc.close()
 
-            # 4. Run OCR pipeline (unprotected or unlocked)
-            print(f"\nProcessing: {file.filename}")
+            # 4. Verify VLM health + run OCR pipeline
+            stage = "ocr_extraction"
+            print(f"\n[{request_id}] Processing: {filename}")
             with app.state.ocr_lock:
+                vlm_health = ensure_vlm_healthy(auto_restart=True)
+                if vlm_health.get("port_changed") or getattr(app.state, "ocr_pipeline", None) is None:
+                    app.state.ocr_pipeline = create_ocr_pipeline()
                 document = process_pdf(
                     pdf_path,
                     app.state.ocr_pipeline,
@@ -375,14 +581,96 @@ def extract_pdf(
                 )
 
             # 5. Build and return structured response
-            response_data = _process_and_build_response(file.filename, document, request_start=request_start)
+            stage = "export_formatting"
+            response_data = _process_and_build_response(
+                filename,
+                document,
+                request_start=request_start,
+                request_id=request_id,
+            )
+
+            quality = response_data.get("diagnostics", {})
+            if quality.get("empty_pages") and len(quality["empty_pages"]) == response_data["summary"]["page_count"]:
+                quarantine_failed_pdf(
+                    OUT_DIR,
+                    request_id,
+                    filename,
+                    pdf_path,
+                    "empty_extraction",
+                    "All pages returned 0 regions",
+                    traceback_lines=[],
+                    llama_log_tail=get_llama_log_tail(15),
+                )
+
+            record_api_event(OUT_DIR, {
+                "request_id": request_id,
+                "filename": filename,
+                "level": "WARNING" if quality.get("warnings") else "INFO",
+                "stage": "completed",
+                "status": "success",
+                "page_count": response_data["summary"]["page_count"],
+                "region_count": response_data["summary"]["region_count"],
+                "table_count": response_data["summary"]["table_count"],
+                "pymupdf_pages": quality.get("pymupdf_pages", 0),
+                "vlm_pages": quality.get("vlm_pages", 0),
+                "warning_count": len(quality.get("warnings", [])),
+                "total_seconds": round(time.perf_counter() - request_start, 2),
+            })
             return JSONResponse(content=to_builtin(response_data))
 
-    except HTTPException:
-        raise
+    except HTTPException as exc:
+        _log_status(filename, "WARNING", f"[{request_id}] {stage}: {exc.detail}")
+        record_api_event(OUT_DIR, {
+            "request_id": request_id,
+            "filename": filename,
+            "level": "WARNING",
+            "stage": stage,
+            "status": "failed",
+            "message": str(exc.detail),
+        })
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": exc.detail,
+                "request_id": request_id,
+                "stage": stage,
+            },
+        )
     except Exception as exc:
-        print(f"OCR processing failed: {exc}")
-        raise HTTPException(status_code=500, detail=f"PDF processing failed: {str(exc)}")
+        tb_lines = traceback.format_exc().splitlines()[-12:]
+        llama_tail = get_llama_log_tail(15)
+        quarantine = quarantine_failed_pdf(
+            OUT_DIR,
+            request_id,
+            filename,
+            pdf_path,
+            stage,
+            exc,
+            traceback_lines=tb_lines,
+            llama_log_tail=llama_tail,
+        )
+        _log_status(filename, "ERROR", f"[{request_id}] Failed at {stage}: {exc}")
+        record_api_event(OUT_DIR, {
+            "request_id": request_id,
+            "filename": filename,
+            "level": "ERROR",
+            "stage": stage,
+            "status": "failed",
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+            "quarantine_dir": quarantine.get("quarantine_dir"),
+            "replay_command": quarantine.get("replay_command"),
+        })
+        print(f"[{request_id}] OCR processing failed at {stage}: {exc}")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": f"PDF processing failed at '{stage}': {exc}",
+                "request_id": request_id,
+                "stage": stage,
+                "quarantine": quarantine,
+            },
+        )
     finally:
         file.file.close()
 

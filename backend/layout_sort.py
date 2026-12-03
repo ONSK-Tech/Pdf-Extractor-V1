@@ -1,0 +1,532 @@
+"""Region normalization, table parsing, text-box grouping, and column-aware reading-order sorting."""
+from __future__ import annotations
+
+import html
+import math
+import re
+from html.parser import HTMLParser
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    from table_export import parse_html_tables
+    _TABLE_EXPORT_AVAILABLE = True
+except ImportError:
+    _TABLE_EXPORT_AVAILABLE = False
+
+
+def package_version(name):
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
+def plain_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "\n".join(plain_text(x) for x in value)
+    return str(value).strip()
+
+
+def to_builtin(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): to_builtin(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_builtin(v) for v in value]
+    if hasattr(value, "tolist"):
+        try:
+            return to_builtin(value.tolist())
+        except Exception:
+            pass
+    if hasattr(value, "item"):
+        try:
+            return to_builtin(value.item())
+        except Exception:
+            pass
+    return str(value)
+
+
+class TableHTMLParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.row = None
+        self.cell = None
+        self.in_cell = False
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag == "tr":
+            self.row = []
+        elif tag in ("td", "th"):
+            self.cell = []
+            self.in_cell = True
+
+    def handle_data(self, data):
+        if self.in_cell and self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in ("td", "th") and self.in_cell:
+            self.row.append("".join(self.cell).strip())
+            self.cell = None
+            self.in_cell = False
+        elif tag == "tr" and self.row is not None:
+            if self.row:
+                self.rows.append(self.row)
+            self.row = None
+
+
+def markdown_table_to_rows(content):
+    rows = []
+    for line in content.splitlines():
+        line = line.strip()
+        if not line.startswith("|") or "|" not in line[1:]:
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if cells and all(re.fullmatch(r":?-{3,}:?", c.replace(" ", "")) for c in cells):
+            continue
+        rows.append(cells)
+    return rows
+
+
+def rows_to_html(rows):
+    if not rows:
+        return ""
+    out = ['<table class="ocr-table"><tbody>']
+    for ridx, row in enumerate(rows):
+        out.append("<tr>")
+        for cell in row:
+            tag = "th" if ridx == 0 else "td"
+            out.append(f"<{tag}>{html.escape(str(cell))}</{tag}>")
+        out.append("</tr>")
+    out.append("</tbody></table>")
+    return "\n".join(out)
+
+
+def table_representation(content):
+    content = plain_text(content)
+    if not content:
+        return "", []
+
+    if re.search(r"<table\b", content, flags=re.I):
+        if _TABLE_EXPORT_AVAILABLE:
+            try:
+                extracted = parse_html_tables(content)
+                if extracted and extracted[0].grid:
+                    return content, extracted[0].grid
+            except Exception:
+                pass
+        parser = TableHTMLParser()
+        try:
+            parser.feed(content)
+        except Exception:
+            pass
+        rows = parser.rows
+        if rows:
+            return content, rows
+
+    rows = markdown_table_to_rows(content)
+    if rows:
+        return rows_to_html(rows), rows
+
+    rows = [[content]]
+    return rows_to_html(rows), rows
+
+
+def normalize_label(label):
+    raw = str(label or "text").strip().lower().replace("-", "_").replace(" ", "_")
+    if raw in {"doc_title", "title", "paragraph_title", "section_title", "heading"}:
+        return "title"
+    if raw in {"table", "table_body", "table_caption"}:
+        return "table"
+    if raw in {"image", "figure", "chart", "illustration", "graph"}:
+        return "figure"
+    if raw in {"header", "page_header", "running_header"}:
+        return "header"
+    if raw in {"footer", "page_footer", "running_footer", "vision_footnote"}:
+        return "footer"
+    if raw in {"text", "paragraph", "list", "list_item", "caption", "footnote"}:
+        return "text"
+    return raw or "text"
+
+
+def get_result_payload(result):
+    data = None
+    try:
+        data = result.json
+        if callable(data):
+            data = data()
+    except Exception:
+        pass
+    if not isinstance(data, dict):
+        try:
+            data = dict(result)
+        except Exception:
+            data = {}
+    if isinstance(data, dict) and isinstance(data.get("res"), dict):
+        data = data["res"]
+    return data if isinstance(data, dict) else {}
+
+
+def build_regions(payload):
+    regions = []
+    parsing = payload.get("parsing_res_list") or []
+    for idx, block in enumerate(parsing):
+        if not isinstance(block, dict):
+            continue
+        label = normalize_label(block.get("block_label") or block.get("label"))
+        content = plain_text(block.get("block_content") or block.get("content"))
+        bbox = to_builtin(block.get("block_bbox") or block.get("bbox"))
+        region = {
+            "region_id": block.get("block_id", idx),
+            "order": block.get("block_order", idx),
+            "type": label,
+            "bbox": bbox,
+            "content": content,
+        }
+        if label == "table":
+            table_html, table_data = table_representation(content)
+            region["table_html"] = table_html
+            region["table_data"] = table_data
+        regions.append(region)
+
+    if not regions:
+        layout = payload.get("layout_det_res") or {}
+        boxes = layout.get("boxes") or []
+        for idx, box in enumerate(boxes):
+            if not isinstance(box, dict):
+                continue
+            regions.append({
+                "region_id": idx,
+                "order": idx,
+                "type": normalize_label(box.get("label")),
+                "bbox": to_builtin(box.get("coordinate") or box.get("bbox")),
+                "content": "",
+            })
+    return regions
+
+
+def bbox_to_xyxy(bbox):
+    """Convert common PaddleOCR bbox formats into (x1, y1, x2, y2)."""
+    if isinstance(bbox, dict):
+        key_sets = (
+            ("x1", "y1", "x2", "y2"),
+            ("left", "top", "right", "bottom"),
+        )
+        for keys in key_sets:
+            if all(k in bbox for k in keys):
+                try:
+                    values = tuple(float(bbox[k]) for k in keys)
+                    return values if values[2] >= values[0] and values[3] >= values[1] else None
+                except (TypeError, ValueError):
+                    return None
+        bbox = bbox.get("coordinate") or bbox.get("bbox")
+
+    if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+        return None
+    try:
+        values = [float(v) for v in bbox[:4]]
+    except (TypeError, ValueError):
+        return None
+
+    x1, y1, x2, y2 = values
+    x1, x2 = min(x1, x2), max(x1, x2)
+    y1, y2 = min(y1, y2), max(y1, y2)
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        return None
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def detect_columns(regions, page_width, page_height=None):
+    """Infer 1-3 text columns from region bounding-box x-centres."""
+    if not page_width or page_width <= 0:
+        return {"column_count": 1, "column_centers": [], "column_boundaries": []}
+
+    candidates = []
+    widths = []
+    excluded_types = {"figure", "table", "header", "footer"}
+    for region in regions:
+        box = bbox_to_xyxy(region.get("bbox"))
+        if not box:
+            continue
+        x1, y1, x2, y2 = box
+        width = x2 - x1
+        if region.get("type") in excluded_types:
+            continue
+        if width >= page_width * 0.90:
+            continue
+        candidates.append((x1 + x2) / 2.0)
+        widths.append(width)
+
+    if len(candidates) < 2:
+        return {"column_count": 1, "column_centers": candidates, "column_boundaries": []}
+
+    sorted_centers = sorted(candidates)
+    median_width = sorted(widths)[len(widths) // 2]
+    gap_threshold = max(page_width * 0.085, median_width * 0.38)
+
+    clusters = [[sorted_centers[0]]]
+    for center in sorted_centers[1:]:
+        if center - clusters[-1][-1] > gap_threshold:
+            clusters.append([center])
+        else:
+            clusters[-1].append(center)
+
+    while len(clusters) > 3:
+        gaps = [clusters[i + 1][0] - clusters[i][-1] for i in range(len(clusters) - 1)]
+        merge_at = min(range(len(gaps)), key=gaps.__getitem__)
+        clusters[merge_at].extend(clusters.pop(merge_at + 1))
+
+    if len(clusters) < 2:
+        return {"column_count": 1, "column_centers": [sum(sorted_centers) / len(sorted_centers)], "column_boundaries": []}
+
+    centers = [sum(group) / len(group) for group in clusters]
+    boundaries = [(centers[i] + centers[i + 1]) / 2.0 for i in range(len(centers) - 1)]
+    return {
+        "column_count": len(centers),
+        "column_centers": centers,
+        "column_boundaries": boundaries,
+    }
+
+
+def assign_columns(regions, page_width, layout):
+    """Add a 1-based column to each region; column 0 means full-width/spanning."""
+    centers = layout.get("column_centers") or []
+    column_count = layout.get("column_count", 1)
+
+    for region in regions:
+        box = bbox_to_xyxy(region.get("bbox"))
+        region["column"] = 1
+        region["_bbox_xyxy"] = box
+        if not box:
+            continue
+
+        x1, y1, x2, y2 = box
+        width = x2 - x1
+        is_spanning = width >= page_width * 0.90 if page_width else False
+
+        if centers and column_count > 1 and not is_spanning:
+            crossed = sum(1 for boundary in layout.get("column_boundaries", []) if x1 < boundary < x2)
+            if crossed:
+                is_spanning = True
+
+        if is_spanning:
+            region["column"] = 0
+        elif centers:
+            x_center = (x1 + x2) / 2.0
+            nearest = min(range(len(centers)), key=lambda i: abs(x_center - centers[i]))
+            region["column"] = nearest + 1
+        else:
+            region["column"] = 1
+
+    return regions
+
+
+def sort_reading_order(regions, page_width, page_height=None):
+    """Sort regions column-wise, while keeping spanning blocks as section anchors."""
+    layout = detect_columns(regions, page_width, page_height)
+    assign_columns(regions, page_width, layout)
+
+    anchors = []
+    for index, region in enumerate(regions):
+        box = region.get("_bbox_xyxy")
+        if region.get("column") == 0 and box:
+            anchors.append((box[1], box[3], index))
+    anchors.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    def sort_key(item):
+        region, original_index = item
+        box = region.get("_bbox_xyxy")
+        if box:
+            x1, y1, x2, y2 = box
+        else:
+            x1 = y1 = 0.0
+
+        if region.get("column") == 0 and box:
+            anchor_position = next(
+                (i for i, anchor in enumerate(anchors) if anchor[2] == original_index),
+                len(anchors),
+            )
+            return (anchor_position, 1, 0, y1, x1, original_index)
+
+        section = sum(1 for anchor_y, _anchor_bottom, _idx in anchors if anchor_y < y1)
+        column = int(region.get("column", 1) or 1)
+        if layout["column_count"] <= 1:
+            return (section, 0, 1, y1, x1, original_index)
+        return (section, 0, column, y1, x1, original_index)
+
+    indexed = list(enumerate(regions))
+    indexed.sort(key=lambda pair: sort_key((pair[1], pair[0])))
+    ordered = [region for _index, region in indexed]
+
+    for index, region in enumerate(ordered, start=1):
+        region["reading_order"] = index
+        region.pop("_bbox_xyxy", None)
+
+    layout.pop("column_centers", None)
+    return ordered, layout
+
+
+def regions_to_text(regions):
+    """Render region content as plain text for exports and order comparison."""
+    lines = []
+    for region in regions:
+        content = region.get("content") or ""
+        if region.get("type") == "table":
+            lines.append("[TABLE]")
+            for row in region.get("table_data", []):
+                lines.append(" | ".join(str(cell) for cell in row))
+        elif content:
+            lines.append(f"[{region.get('type', 'TEXT').upper()}] {content}")
+    return "\n".join(lines)
+
+
+_GROUPABLE_TEXT_LABELS = frozenset({"text", "paragraph", "content"})
+
+
+def _boxes_intersect(a_xyxy, b_xyxy, pad: float = 2.0) -> bool:
+    """Return True if two (x1, y1, x2, y2) boxes overlap (within optional padding)."""
+    return (
+        min(a_xyxy[2], b_xyxy[2] + pad) > max(a_xyxy[0], b_xyxy[0] - pad)
+        and min(a_xyxy[3], b_xyxy[3] + pad) > max(a_xyxy[1], b_xyxy[1] - pad)
+    )
+
+
+def _can_merge_text_pair(
+    a_box: dict,
+    b_box: dict,
+    all_items: list[tuple[int, dict, tuple[float, float, float, float]]],
+    skip_ids: set[int],
+    page_width: float,
+    page_height: float,
+    max_group_pixels: int,
+) -> tuple[bool, tuple[float, float, float, float] | None]:
+    """Check whether text box B directly below A can be safely merged into one VLM crop."""
+    a_xyxy = bbox_to_xyxy(a_box.get("coordinate") or a_box.get("bbox"))
+    b_xyxy = bbox_to_xyxy(b_box.get("coordinate") or b_box.get("bbox"))
+    if not a_xyxy or not b_xyxy:
+        return False, None
+
+    ax1, ay1, ax2, ay2 = a_xyxy
+    bx1, by1, bx2, by2 = b_xyxy
+    if by1 < ay1:
+        return False, None
+
+    x_overlap = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    min_w = max(1.0, min(ax2 - ax1, bx2 - bx1))
+    if (x_overlap / min_w) < 0.50:
+        return False, None
+
+    x_tol = max(page_width * 0.08, 60.0) if page_width else 60.0
+    a_center = (ax1 + ax2) * 0.5
+    b_center = (bx1 + bx2) * 0.5
+    if abs(ax1 - bx1) > x_tol and abs(a_center - b_center) > x_tol:
+        return False, None
+
+    v_gap = by1 - ay2
+    max_v_gap = max(90.0, (page_height * 0.06) if page_height else 0.0, max(ay2 - ay1, by2 - by1) * 0.9)
+    if v_gap < -15.0 or v_gap > max_v_gap:
+        return False, None
+
+    ux1, uy1 = min(ax1, bx1), min(ay1, by1)
+    ux2, uy2 = max(ax2, bx2), max(ay2, by2)
+    uw, uh = ux2 - ux1, uy2 - uy1
+    if uw * uh > max_group_pixels or (uh / max(1.0, uw)) > 2.5:
+        return False, None
+
+    union_xyxy = (ux1, uy1, ux2, uy2)
+    for item_id, other_box, other_xyxy in all_items:
+        if item_id in skip_ids:
+            continue
+        other_label = str(other_box.get("label", "")).strip().lower()
+        if other_label in _GROUPABLE_TEXT_LABELS:
+            if other_xyxy[1] >= by2 - 15.0 or other_xyxy[3] <= ay1 + 15.0:
+                continue
+            pad = -1.0
+        else:
+            pad = 2.0
+        if _boxes_intersect(union_xyxy, other_xyxy, pad=pad):
+            return False, None
+
+    return True, union_xyxy
+
+
+def group_adjacent_text_boxes(
+    boxes: list[dict],
+    page_width: float,
+    page_height: float,
+    max_group_pixels: int = 850000,
+) -> list[dict]:
+    """Group vertically adjacent same-column body-text boxes to reduce VLM calls."""
+    if not boxes or len(boxes) < 2:
+        return list(boxes)
+
+    working = [dict(b) for b in boxes]
+    removed_indices: set[int] = set()
+
+    changed = True
+    while changed:
+        changed = False
+        active = []
+        for idx, box in enumerate(working):
+            if idx in removed_indices:
+                continue
+            xyxy = bbox_to_xyxy(box.get("coordinate") or box.get("bbox"))
+            if xyxy:
+                active.append((idx, box, xyxy))
+
+        text_candidates = [
+            item for item in active
+            if str(item[1].get("label", "")).strip().lower() in _GROUPABLE_TEXT_LABELS
+        ]
+        text_candidates.sort(key=lambda it: (it[2][1], it[2][0]))
+
+        for pos, (idx_a, box_a, _xyxy_a) in enumerate(text_candidates):
+            if idx_a in removed_indices:
+                continue
+            for idx_b, box_b, _xyxy_b in text_candidates[pos + 1 :]:
+                if idx_b in removed_indices:
+                    continue
+                ok, union_xyxy = _can_merge_text_pair(
+                    box_a,
+                    box_b,
+                    active,
+                    {idx_a, idx_b},
+                    page_width,
+                    page_height,
+                    max_group_pixels,
+                )
+                if not ok or union_xyxy is None:
+                    continue
+
+                ux1, uy1, ux2, uy2 = [round(v, 2) for v in union_xyxy]
+                merged = dict(box_a)
+                merged["coordinate"] = [ux1, uy1, ux2, uy2]
+                if "polygon_points" in merged and merged["polygon_points"] is not None:
+                    merged["polygon_points"] = [
+                        [ux1, uy1],
+                        [ux2, uy1],
+                        [ux2, uy2],
+                        [ux1, uy2],
+                    ]
+                if "score" in box_a and "score" in box_b:
+                    try:
+                        merged["score"] = min(float(box_a["score"]), float(box_b["score"]))
+                    except (TypeError, ValueError):
+                        pass
+
+                working[idx_a] = merged
+                removed_indices.add(idx_b)
+                changed = True
+                break
+            if changed:
+                break
+
+    return [box for idx, box in enumerate(working) if idx not in removed_indices]

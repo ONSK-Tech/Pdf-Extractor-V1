@@ -24,7 +24,7 @@ flowchart TD
     end
 
     subgraph DIGITAL["Digital Fast-Path"]
-        D1["_extract_page_via_pymupdf()<br/>Direct text & image blocks (0s VLM)"]
+        D1["_extract_page_via_pymupdf()<br/>Direct text, table &amp; image blocks (0s VLM)"]
     end
 
     subgraph SCANNED["Scanned / Handwritten Path"]
@@ -75,7 +75,7 @@ flowchart TD
 | Step | What Happens | Tech / Library |
 |------|-------------|---------------|
 | **1. PDF Loading & Guard** | Opens PDF, validates magic bytes (API), handles corrupt/0-page PDFs, authenticates passwords (or skips cleanly) | `PyMuPDF` (`fitz`) — `pymupdf==2.1` |
-| **1b. Digital vs. Scanned Routing** | Pages with `>= 50` selectable characters bypass OCR via `_extract_page_via_pymupdf()`; scanned pages enter the VLM path | `PyMuPDF` (`fitz`) |
+| **1b. Digital vs. Scanned Routing** | Pages with `>= 50` selectable characters bypass VLM via `_extract_page_via_pymupdf()` (extracting text, images, and tables with `find_tables()`); scanned pages enter the VLM path | `PyMuPDF` (`fitz`) |
 | **1c. Rasterization** | Scanned pages rendered at `2.0×` zoom (with embedded images) or `1.5×` zoom (text-only scans) | `PyMuPDF` `page.get_pixmap(Matrix(...))` |
 | **1d. Image Preprocessing** | Grayscale → `fastNlMeansDenoising` → CLAHE contrast boost → row-projection deskew (`±5°`) | `OpenCV` (`cv2`) + `NumPy` via `pdf_to_images.py` |
 | **2a. Layout Detection** | Detects text, titles, tables, figures, headers, footers (`PP-DocLayoutV3`) and merges adjacent same-column text boxes | `PaddleX 3.7.2` + `PaddlePaddle 3.2.1` (CPU + MKLDNN) + `group_adjacent_text_boxes()` |
@@ -142,8 +142,14 @@ flowchart TD
 Pdf-Extractor-V1/
 ├── frontend/                          ← Frontend workspace directory
 └── backend/
-    ├── pipeline.py                    ← Core OCR pipeline, llama-server manager & CLI
-    ├── api.py                         ← FastAPI server (GET /, POST /extract)
+    ├── pipeline.py                    ← Backwards-compatible facade & CLI wrapper
+    ├── vlm_server.py                  ← Managed llama.cpp Vulkan server lifecycle & VL pipeline factory
+    ├── layout_sort.py                 ← Geometry normalization, reading-order sort & text box grouping
+    ├── exporters.py                   ← Structured JSON, HTML gallery, PNG previews & Excel export
+    ├── pdf_extractor.py               ← PDF validation, PyMuPDF digital bypass & OCR orchestration
+    ├── diagnostics.py                 ← Request correlation IDs, JSONL telemetry, quality alerts & quarantine
+    ├── cli.py                         ← CLI entrypoint (`python cli.py` / `python pipeline.py`)
+    ├── api.py                         ← FastAPI server (/, /health, /extract, /diagnostics/logs, /feedback)
     ├── pdf_to_images.py               ← Image preprocessing (grayscale, denoise, CLAHE, deskew)
     ├── start_server.bat               ← One-click Windows API server launcher
     ├── requirements.txt               ← Pinned Python dependencies
@@ -218,6 +224,8 @@ python pipeline.py paper.pdf --out outputs\my_output.json --no-excel
 | `PADDLEOCR_LLAMA_PORT` | `8080` | Preferred local port for managed `llama-server.exe` |
 | `PADDLEOCR_LLAMA_NGL` | `99` | GPU layers offloaded via Vulkan (`0` = CPU-only in `llama.cpp`) |
 | `PADDLEOCR_CPU_THREADS` | auto (`4`–`6`) | CPU thread count for PaddlePaddle / `llama-server` |
+| `PADDLEOCR_SAVE_FAILED_PDFS` | `1` | Copy failing PDFs into `outputs/failed_jobs/<request_id>/` for replay |
+| `PADDLEOCR_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins for deployed frontend |
 
 ### API Mode (from `backend/`)
 ```powershell
@@ -231,8 +239,11 @@ python api.py
 
 | Method | URL | Description |
 |---|---|---|
-| `GET` | `http://127.0.0.1:8000/` | Health check |
-| `POST` | `http://127.0.0.1:8000/extract` | Upload PDF + optional `password` form field (skips locked/wrong-password PDFs cleanly) |
+| `GET` | `http://127.0.0.1:8000/` | Basic status check |
+| `GET` | `http://127.0.0.1:8000/health` | Deep health check (VLM server readiness, model loaded, storage writable; `?recover=true` restarts dead `llama-server`) |
+| `POST` | `http://127.0.0.1:8000/extract` | Upload PDF + optional `password` form field (returns `request_id` & `diagnostics`) |
+| `GET` | `http://127.0.0.1:8000/diagnostics/logs` | View structured API events, `ocr_errors.log`, `llama_server.log` tail, feedback & quarantined jobs |
+| `POST` | `http://127.0.0.1:8000/feedback` | Submit frontend user issue reports tied to a `request_id` |
 | `GET` | `http://127.0.0.1:8000/docs` | Swagger UI |
 
 ### Tests & Utilities (from `backend/`)

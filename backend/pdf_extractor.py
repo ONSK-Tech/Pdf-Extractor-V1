@@ -1,0 +1,737 @@
+"""PDF validation, digital fast-path (with table detection), and scanned VLM extraction."""
+from __future__ import annotations
+
+import html
+import os
+import sys
+import tempfile
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+from layout_sort import (
+    build_regions,
+    get_result_payload,
+    group_adjacent_text_boxes,
+    regions_to_text,
+    sort_reading_order,
+    table_representation,
+)
+
+try:
+    from tqdm import tqdm
+except ImportError:
+    print("Please install tqdm: pip install tqdm", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    import cv2
+    import numpy as np
+    from pdf_to_images import preprocess as _preprocess_image, save_png as _save_png
+    _PREPROCESSING_AVAILABLE = True
+except ImportError:
+    _PREPROCESSING_AVAILABLE = False
+
+
+class PDFError(Exception):
+    """Base exception for PDF processing."""
+
+
+class PDFCorruptError(PDFError):
+    """Raised when a PDF file is corrupt, unreadable, or not a valid document."""
+
+
+class PDFPasswordProtectedError(PDFError):
+    """Raised when an encrypted PDF requires password authentication."""
+
+
+class PDFZeroPagesError(PDFError):
+    """Raised when a PDF contains zero pages."""
+
+
+def parse_page_range(pages_str: str | None, total_pages: int) -> list[int]:
+    """Parse and validate 1-based page numbers from a string like '1-10', '5', or '1,3,5-8'."""
+    if total_pages <= 0:
+        return []
+    if not pages_str or not str(pages_str).strip():
+        return list(range(1, total_pages + 1))
+
+    selected = set()
+    parts = [p.strip() for p in str(pages_str).split(",") if p.strip()]
+    if not parts:
+        return list(range(1, total_pages + 1))
+
+    for part in parts:
+        if "-" in part:
+            sub = [s.strip() for s in part.split("-")]
+            if len(sub) != 2 or not sub[0].isdigit() or not sub[1].isdigit():
+                raise ValueError(f"Invalid page range format: '{part}'. Expected format like '1-10'.")
+            start, end = int(sub[0]), int(sub[1])
+            if start < 1:
+                raise ValueError(f"Page numbers must start from 1, got start={start} in '{part}'.")
+            if start > end:
+                raise ValueError(f"Start page cannot be greater than end page: '{part}'.")
+            if end > total_pages:
+                raise ValueError(f"Page range '{part}' exceeds total pages ({total_pages}).")
+            selected.update(range(start, end + 1))
+        else:
+            if not part.isdigit():
+                raise ValueError(f"Invalid page number: '{part}'. Must be an integer.")
+            page_no = int(part)
+            if page_no < 1:
+                raise ValueError(f"Page numbers must start from 1, got '{page_no}'.")
+            if page_no > total_pages:
+                raise ValueError(f"Requested page {page_no} exceeds total pages ({total_pages}).")
+            selected.add(page_no)
+
+    return sorted(selected)
+
+
+def masked_password_input(prompt="Password: "):
+    """Read a password from the terminal, echoing '*' for each character typed."""
+    if os.name != "nt" or not (sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty()):
+        import getpass as _gp
+        return _gp.getpass(prompt)
+
+    try:
+        import msvcrt
+    except ImportError:
+        import getpass as _gp
+        return _gp.getpass(prompt)
+
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+
+    chars = []
+    while True:
+        ch = msvcrt.getwch()
+
+        if ch in ("\r", "\n"):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            break
+
+        if ch in ("\x03", "\x1a", "\x1b"):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            return ""
+
+        if ch in ("\x08", "\x7f"):
+            if chars:
+                chars.pop()
+                sys.stdout.write("\b \b")
+                sys.stdout.flush()
+            continue
+
+        if ch in ("\x00", "\xe0"):
+            msvcrt.getwch()
+            continue
+
+        chars.append(ch)
+        sys.stdout.write("*")
+        sys.stdout.flush()
+
+    return "".join(chars)
+
+
+def _predict_with_grouped_text(pipeline, batch_paths: list[str], vlm_extra_args: dict, max_new_tokens: int = 1024):
+    """Run PaddleOCR-VL with safe adjacent text-region grouping to reduce VLM calls."""
+    paddlex_pipe = getattr(pipeline, "paddlex_pipeline", None)
+    required_attrs = ("img_reader", "layout_det_model", "get_layout_parsing_results", "get_model_settings")
+    if paddlex_pipe is None or not all(hasattr(paddlex_pipe, attr) for attr in required_attrs):
+        predict_input = batch_paths[0] if len(batch_paths) == 1 else batch_paths
+        return list(pipeline.predict(
+            input=predict_input,
+            use_layout_detection=True,
+            format_block_content=True,
+            use_queues=len(batch_paths) > 1,
+            max_new_tokens=max_new_tokens,
+            vlm_extra_args=vlm_extra_args,
+        ))
+
+    from paddlex.inference.pipelines.layout_parsing.utils import gather_imgs
+    from paddlex.inference.pipelines.paddleocr_vl.result import PaddleOCRVLResult
+    from paddlex.inference.pipelines.paddleocr_vl.uilts import filter_overlap_boxes
+
+    image_arrays = paddlex_pipe.img_reader(batch_paths)
+    layout_det_results = list(
+        paddlex_pipe.layout_det_model(image_arrays, filter_overlap_boxes=False)
+    )
+
+    grouped_layout_results = []
+    imgs_in_doc = []
+    for img_arr, det_res in zip(image_arrays, layout_det_results):
+        filtered = filter_overlap_boxes(det_res, "auto")
+        orig_boxes = filtered.get("boxes") or []
+        h, w = img_arr.shape[:2]
+        grouped_boxes = group_adjacent_text_boxes(
+            orig_boxes,
+            page_width=float(w),
+            page_height=float(h),
+            max_group_pixels=min(int(vlm_extra_args.get("ocr_max_pixels", 850000)), 850000),
+        )
+        if len(grouped_boxes) < len(orig_boxes):
+            print(f"  [Speed] Grouped text regions: {len(orig_boxes)} -> {len(grouped_boxes)} layout blocks")
+        filtered["boxes"] = grouped_boxes
+        grouped_layout_results.append(filtered)
+        imgs_in_doc.append(gather_imgs(img_arr, grouped_boxes))
+
+    model_settings = paddlex_pipe.get_model_settings(
+        use_doc_orientation_classify=False,
+        use_doc_unwarping=False,
+        use_layout_detection=True,
+        use_chart_recognition=None,
+        use_seal_recognition=None,
+        use_ocr_for_image_block=None,
+        format_block_content=True,
+        merge_layout_blocks=False,
+        markdown_ignore_labels=None,
+    )
+    model_settings["return_layout_polygon_points"] = True
+
+    parsing_res_lists, table_res_lists, spotting_res_list, imgs_in_doc = paddlex_pipe.get_layout_parsing_results(
+        images=image_arrays,
+        layout_det_results=grouped_layout_results,
+        imgs_in_doc=imgs_in_doc,
+        use_chart_recognition=model_settings["use_chart_recognition"],
+        use_seal_recognition=model_settings["use_seal_recognition"],
+        use_ocr_for_image_block=model_settings["use_ocr_for_image_block"],
+        vlm_kwargs={"max_new_tokens": max_new_tokens, **vlm_extra_args},
+        merge_layout_blocks=model_settings["merge_layout_blocks"],
+        layout_shape_mode="auto",
+    )
+
+    results = []
+    for idx, (path, img_arr, det_res, table_res, parsing_res, spotting_res, doc_imgs) in enumerate(
+        zip(batch_paths, image_arrays, grouped_layout_results, table_res_lists, parsing_res_lists, spotting_res_list, imgs_in_doc)
+    ):
+        results.append(PaddleOCRVLResult({
+            "input_path": path,
+            "page_index": idx if len(batch_paths) > 1 else None,
+            "page_count": len(batch_paths) if len(batch_paths) > 1 else None,
+            "width": img_arr.shape[1],
+            "height": img_arr.shape[0],
+            "doc_preprocessor_res": {"output_img": img_arr},
+            "layout_det_res": det_res,
+            "table_res_list": table_res,
+            "parsing_res_list": parsing_res,
+            "spotting_res": spotting_res,
+            "imgs_in_doc": doc_imgs,
+            "model_settings": model_settings,
+        }))
+    return results
+
+
+def _page_has_extractable_text(fitz_page, min_chars: int = 50) -> bool:
+    """Return True if the page contains enough selectable text to skip VLM OCR."""
+    try:
+        text = fitz_page.get_text("text").strip()
+        return len(text) >= min_chars
+    except Exception:
+        return False
+
+
+def _rect_overlap_ratio(inner_xyxy, outer_xyxy) -> float:
+    """Return fraction of `inner_xyxy` area covered by `outer_xyxy`."""
+    ix1, iy1, ix2, iy2 = inner_xyxy
+    ox1, oy1, ox2, oy2 = outer_xyxy
+    area = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if area <= 0.0:
+        return 0.0
+    inter_w = max(0.0, min(ix2, ox2) - max(ix1, ox1))
+    inter_h = max(0.0, min(iy2, oy2) - max(iy1, oy1))
+    return (inter_w * inter_h) / area
+
+
+def _pymupdf_table_to_html(fitz_page, table_obj) -> tuple[str, list[list[str]]]:
+    """Build HTML <table> (preserving spans) and 2D rows from a PyMuPDF Table."""
+    rows_obj = getattr(table_obj, "rows", None) or []
+    if not rows_obj:
+        return "", []
+
+    grid_rects = [list(r.cells) for r in rows_obj]
+    n_rows = len(grid_rects)
+    n_cols = max((len(r) for r in grid_rects), default=0)
+    if n_rows < 2 or n_cols < 2:
+        return "", []
+
+    for r in grid_rects:
+        while len(r) < n_cols:
+            r.append(None)
+
+    seen_rects: dict[tuple[float, float, float, float], tuple[int, int]] = {}
+    span_bounds: dict[tuple[int, int], list[int]] = {}
+    cell_texts: dict[tuple[int, int], str] = {}
+
+    for r_idx in range(n_rows):
+        for c_idx in range(n_cols):
+            rect = grid_rects[r_idx][c_idx]
+            if rect is None:
+                continue
+            key = tuple(round(float(v), 2) for v in rect)
+            if key in seen_rects:
+                orig_pos = seen_rects[key]
+                bounds = span_bounds[orig_pos]
+                bounds[0] = max(bounds[0], r_idx)
+                bounds[1] = max(bounds[1], c_idx)
+            else:
+                seen_rects[key] = (r_idx, c_idx)
+                span_bounds[(r_idx, c_idx)] = [r_idx, c_idx]
+                try:
+                    import pymupdf as fitz
+                    raw_text = fitz_page.get_text("text", clip=fitz.Rect(rect))
+                except Exception:
+                    raw_text = ""
+                cell_texts[(r_idx, c_idx)] = " ".join(str(raw_text or "").split())
+
+    non_empty_cells = sum(1 for v in cell_texts.values() if v)
+    if non_empty_cells < 2:
+        return "", []
+
+    keep_cols: list[int] = []
+    for c_idx in range(n_cols):
+        col_widths = [
+            float(grid_rects[r_idx][c_idx][2]) - float(grid_rects[r_idx][c_idx][0])
+            for r_idx in range(n_rows)
+            if grid_rects[r_idx][c_idx] is not None
+        ]
+        max_w = max(col_widths, default=0.0)
+        has_content_or_span = any(
+            cell_texts.get((r_idx, c_idx), "")
+            or any(
+                orig_r <= r_idx <= bounds[0] and orig_c <= c_idx <= bounds[1]
+                for (orig_r, orig_c), bounds in span_bounds.items()
+                if (orig_r, orig_c) != (r_idx, c_idx) and bounds[1] > orig_c
+            )
+            for r_idx in range(n_rows)
+        )
+        if has_content_or_span or max_w > 12.0:
+            keep_cols.append(c_idx)
+
+    if len(keep_cols) < 2:
+        return "", []
+
+    col_remap = {old_c: new_c for new_c, old_c in enumerate(keep_cols)}
+    remap_span_bounds = {
+        (r, col_remap[c]): [max_r, col_remap[max_c]]
+        for (r, c), (max_r, max_c) in span_bounds.items()
+        if c in col_remap and max_c in col_remap
+    }
+    remap_texts = {
+        (r, col_remap[c]): txt
+        for (r, c), txt in cell_texts.items()
+        if c in col_remap
+    }
+    n_cols = len(keep_cols)
+
+    covered: set[tuple[int, int]] = set()
+    html_parts = ['<table class="ocr-table"><tbody>']
+    for r_idx in range(n_rows):
+        html_parts.append("<tr>")
+        tag = "th" if r_idx == 0 else "td"
+        for c_idx in range(n_cols):
+            if (r_idx, c_idx) in covered:
+                continue
+            if (r_idx, c_idx) in remap_span_bounds:
+                max_r, max_c = remap_span_bounds[(r_idx, c_idx)]
+                rowspan = max_r - r_idx + 1
+                colspan = max_c - c_idx + 1
+                for dr in range(rowspan):
+                    for dc in range(colspan):
+                        if dr != 0 or dc != 0:
+                            covered.add((r_idx + dr, c_idx + dc))
+                attrs = []
+                if colspan > 1:
+                    attrs.append(f'colspan="{colspan}"')
+                if rowspan > 1:
+                    attrs.append(f'rowspan="{rowspan}"')
+                attr_str = (" " + " ".join(attrs)) if attrs else ""
+                text = remap_texts.get((r_idx, c_idx), "")
+                html_parts.append(f"<{tag}{attr_str}>{html.escape(text)}</{tag}>")
+            else:
+                html_parts.append(f"<{tag}></{tag}>")
+        html_parts.append("</tr>")
+    html_parts.append("</tbody></table>")
+    table_html = "\n".join(html_parts)
+    _, table_data = table_representation(table_html)
+    return table_html, table_data
+
+
+def _extract_page_via_pymupdf(fitz_page, page_no: int, prep_start: float) -> dict:
+    """Fast digital-PDF extraction using PyMuPDF — no VLM needed."""
+    table_regions = []
+    table_bboxes: list[tuple[float, float, float, float]] = []
+    if hasattr(fitz_page, "find_tables"):
+        try:
+            found = fitz_page.find_tables()
+            for tab in getattr(found, "tables", None) or []:
+                tab_bbox = getattr(tab, "bbox", None)
+                if not tab_bbox or len(tab_bbox) < 4:
+                    continue
+                table_html, table_data = _pymupdf_table_to_html(fitz_page, tab)
+                if not table_html or not table_data:
+                    continue
+                bbox_list = [round(float(v), 2) for v in tab_bbox[:4]]
+                table_bboxes.append((bbox_list[0], bbox_list[1], bbox_list[2], bbox_list[3]))
+                table_regions.append({
+                    "type": "table",
+                    "bbox": bbox_list,
+                    "content": table_html,
+                    "table_html": table_html,
+                    "table_data": table_data,
+                })
+        except Exception:
+            pass
+
+    page_dict = fitz_page.get_text("dict", flags=11)
+    pw = page_dict.get("width", fitz_page.rect.width)
+    ph = page_dict.get("height", fitz_page.rect.height)
+
+    regions = []
+    next_id = 0
+    for block in page_dict.get("blocks", []):
+        btype = block.get("type", 0)
+        bbox_raw = block.get("bbox")
+        if bbox_raw and len(bbox_raw) == 4:
+            bbox = [round(float(v), 2) for v in bbox_raw]
+        else:
+            bbox = None
+
+        if btype == 0:
+            lines_text = []
+            kept_boxes = []
+            for line in block.get("lines", []):
+                line_bbox = line.get("bbox")
+                if table_bboxes and line_bbox and len(line_bbox) == 4:
+                    if any(_rect_overlap_ratio(line_bbox, tb) >= 0.5 for tb in table_bboxes):
+                        continue
+                span_texts = [s.get("text", "") for s in line.get("spans", [])]
+                line_str = "".join(span_texts).strip()
+                if line_str:
+                    lines_text.append(line_str)
+                    if line_bbox and len(line_bbox) == 4:
+                        kept_boxes.append(line_bbox)
+            content = "\n".join(lines_text).strip()
+            if not content:
+                continue
+            if kept_boxes and len(lines_text) < len(block.get("lines", [])):
+                bbox = [
+                    round(min(b[0] for b in kept_boxes), 2),
+                    round(min(b[1] for b in kept_boxes), 2),
+                    round(max(b[2] for b in kept_boxes), 2),
+                    round(max(b[3] for b in kept_boxes), 2),
+                ]
+            regions.append({
+                "region_id": next_id,
+                "order": next_id,
+                "type": "text",
+                "bbox": bbox,
+                "content": content,
+            })
+            next_id += 1
+        elif btype == 1:
+            if table_bboxes and bbox and any(_rect_overlap_ratio(bbox, tb) >= 0.8 for tb in table_bboxes):
+                continue
+            regions.append({
+                "region_id": next_id,
+                "order": next_id,
+                "type": "figure",
+                "bbox": bbox,
+                "content": "[IMAGE]",
+            })
+            next_id += 1
+
+    for treg in table_regions:
+        regions.append({
+            "region_id": next_id,
+            "order": next_id,
+            **treg,
+        })
+        next_id += 1
+
+    prep_time = time.perf_counter() - prep_start
+    return {
+        "regions": regions,
+        "width": pw,
+        "height": ph,
+        "prep_time": prep_time,
+        "extraction_method": "pymupdf",
+    }
+
+
+def process_pdf(pdf_path, pipeline, output_dir, pages=None, password=None, interactive=True):
+    try:
+        import pymupdf as fitz
+    except ImportError as exc:
+        raise RuntimeError("PyMuPDF is required. Install with: python -m pip install pymupdf") from exc
+
+    pdf_path = Path(pdf_path)
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF not found: {pdf_path}")
+
+    pdf_load_start = time.perf_counter()
+    try:
+        doc = fitz.open(str(pdf_path))
+    except Exception as exc:
+        raise PDFCorruptError(f"Failed to open PDF (corrupt or invalid format): {exc}") from exc
+
+    if getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False):
+        authenticated = False
+        if password is not None:
+            authenticated = bool(doc.authenticate(password))
+        elif interactive and sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+            try:
+                entered_pwd = masked_password_input(f"\n[PASSWORD REQUIRED] Enter password for '{pdf_path.name}' (or press Enter to skip): ").strip()
+                if entered_pwd:
+                    authenticated = bool(doc.authenticate(entered_pwd))
+            except (EOFError, KeyboardInterrupt):
+                authenticated = False
+
+        if not authenticated:
+            doc.close()
+            raise PDFPasswordProtectedError(f"Password required for encrypted PDF: {pdf_path.name}")
+
+    page_count = len(doc)
+    if page_count == 0:
+        doc.close()
+        raise PDFZeroPagesError(f"PDF contains zero pages: {pdf_path.name}")
+
+    pdf_load_time = time.perf_counter() - pdf_load_start
+
+    try:
+        target_pages = parse_page_range(pages, page_count)
+
+        doc_start = time.perf_counter()
+
+        pages_data = []
+        total_prep_time = 0.0
+        total_inf_time = 0.0
+
+        vlm_extra_args = {
+            "ocr_min_pixels": 25088,
+            "ocr_max_pixels": 850000,
+            "table_min_pixels": 112896,
+            "table_max_pixels": 1003520,
+        }
+        page_batch_size = 2
+
+        digital_pages = set()
+        for page_no in target_pages:
+            if _page_has_extractable_text(doc[page_no - 1]):
+                digital_pages.add(page_no)
+
+        scanned_pages = [p for p in target_pages if p not in digital_pages]
+        if digital_pages:
+            method_summary = (
+                f"Fast-path (PyMuPDF): {len(digital_pages)} page(s), "
+                f"VLM (PaddleOCR-VL): {len(scanned_pages)} page(s)"
+            )
+            print(f"  [Speed] {method_summary}")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with tqdm(total=len(target_pages), desc="Extracting pages", unit="page", leave=True) as pbar:
+
+                digital_results: dict[int, dict] = {}
+                for page_no in target_pages:
+                    if page_no not in digital_pages:
+                        continue
+                    prep_start = time.perf_counter()
+                    page_obj = doc[page_no - 1]
+                    result = _extract_page_via_pymupdf(page_obj, page_no, prep_start)
+                    digital_results[page_no] = result
+                    total_prep_time += result["prep_time"]
+
+                for start_idx in range(0, len(scanned_pages), page_batch_size):
+                    batch_page_nos = scanned_pages[start_idx : start_idx + page_batch_size]
+                    batch_meta = []
+                    batch_paths = []
+
+                    for page_no in batch_page_nos:
+                        prep_start = time.perf_counter()
+                        page = doc[page_no - 1]
+
+                        page_images = page.get_images(full=False)
+                        zoom = 2.0 if page_images else 1.5
+                        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+
+                        img_path = Path(temp_dir) / f"page_{page_no}.png"
+                        if _PREPROCESSING_AVAILABLE:
+                            raw = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                            if pix.n == 3:
+                                raw = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
+                            elif pix.n == 4:
+                                raw = cv2.cvtColor(raw, cv2.COLOR_RGBA2BGR)
+                            processed, _ = _preprocess_image(raw, binarize=False)
+                            _save_png(img_path, processed)
+                        else:
+                            pix.save(str(img_path))
+                        prep_time = time.perf_counter() - prep_start
+                        total_prep_time += prep_time
+                        batch_meta.append({
+                            "page_no": page_no,
+                            "width": pix.width,
+                            "height": pix.height,
+                            "prep_time": prep_time,
+                            "img_path": img_path,
+                        })
+                        batch_paths.append(str(img_path))
+
+                    inf_start = time.perf_counter()
+                    predictions = _predict_with_grouped_text(
+                        pipeline,
+                        batch_paths,
+                        vlm_extra_args=vlm_extra_args,
+                        max_new_tokens=1024,
+                    )
+                    inf_time = time.perf_counter() - inf_start
+                    total_inf_time += inf_time
+                    per_page_inf = inf_time / len(batch_meta)
+
+                    for idx, meta in enumerate(batch_meta):
+                        pred = predictions[idx] if idx < len(predictions) else None
+                        if pred is not None:
+                            payload = get_result_payload(pred)
+                            original_regions = build_regions(payload)
+                        else:
+                            original_regions = []
+
+                        before_text = regions_to_text(original_regions)
+                        regions, page_layout = sort_reading_order(
+                            original_regions, page_width=meta["width"], page_height=meta["height"]
+                        )
+                        after_text = regions_to_text(regions)
+
+                        pages_data.append({
+                            "page_number": meta["page_no"],
+                            "extraction_method": "paddleocr_vl",
+                            "status": "ok" if regions else "empty",
+                            "layout": {
+                                "column_count": page_layout["column_count"],
+                                "column_boundaries": [round(v, 2) for v in page_layout.get("column_boundaries", [])],
+                                "coordinate_space": "rendered_page_pixels",
+                            },
+                            "timings": {
+                                "preprocessing_seconds": round(meta["prep_time"], 2),
+                                "inference_seconds": round(per_page_inf, 2),
+                            },
+                            "regions": regions,
+                            "_comparison": {
+                                "before": before_text,
+                                "after": after_text,
+                            },
+                        })
+
+                        pbar.set_postfix({"inf_time": f"{per_page_inf:.1f}s", "regions": len(regions)})
+                        pbar.update(1)
+
+                        try:
+                            meta["img_path"].unlink(missing_ok=True)
+                        except Exception:
+                            pass
+
+                for page_no, result in digital_results.items():
+                    original_regions = result["regions"]
+                    before_text = regions_to_text(original_regions)
+                    regions, page_layout = sort_reading_order(
+                        original_regions,
+                        page_width=result["width"],
+                        page_height=result["height"],
+                    )
+                    after_text = regions_to_text(regions)
+                    pages_data.append({
+                        "page_number": page_no,
+                        "extraction_method": result["extraction_method"],
+                        "status": "ok" if regions else "empty",
+                        "layout": {
+                            "column_count": page_layout["column_count"],
+                            "column_boundaries": [round(v, 2) for v in page_layout.get("column_boundaries", [])],
+                            "coordinate_space": "document_points",
+                        },
+                        "timings": {
+                            "preprocessing_seconds": round(result["prep_time"], 2),
+                            "inference_seconds": 0.0,
+                        },
+                        "regions": regions,
+                        "_comparison": {
+                            "before": before_text,
+                            "after": after_text,
+                        },
+                    })
+                    pbar.set_postfix({"method": "pymupdf", "regions": len(regions)})
+                    pbar.update(1)
+
+        pages_data.sort(key=lambda p: p["page_number"])
+
+        elapsed = time.perf_counter() - doc_start
+
+        return {
+            "filename": pdf_path.name,
+            "source_path": str(pdf_path.resolve()),
+            "page_count": len(pages_data),
+            "total_document_pages": page_count,
+            "selected_pages": target_pages,
+            "timings": {
+                "pdf_loading_seconds": round(pdf_load_time, 2),
+                "total_preprocessing_seconds": round(total_prep_time, 2),
+                "total_inference_seconds": round(total_inf_time, 2),
+                "processing_seconds": round(elapsed, 2),
+            },
+            "pages": pages_data,
+        }
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+
+
+def process_pdf_safe(pdf, pipeline, out_dir, pages=None, password=None):
+    try:
+        return process_pdf(pdf, pipeline, out_dir, pages=pages, password=password), None
+    except PDFPasswordProtectedError as exc:
+        return None, {
+            "file": str(pdf),
+            "status": "skipped",
+            "reason": "password_protected",
+            "type": type(exc).__name__,
+            "message": str(exc),
+        }
+    except PDFZeroPagesError as exc:
+        return None, {
+            "file": str(pdf),
+            "status": "skipped",
+            "reason": "zero_pages",
+            "type": type(exc).__name__,
+            "message": str(exc),
+        }
+    except PDFCorruptError as exc:
+        return None, {
+            "file": str(pdf),
+            "status": "failed",
+            "reason": "corrupt_pdf",
+            "type": type(exc).__name__,
+            "message": str(exc),
+            "traceback": traceback.format_exc().splitlines()[-6:],
+        }
+    except Exception as exc:
+        err = {
+            "file": str(pdf),
+            "status": "failed",
+            "reason": "unhandled_exception",
+            "type": type(exc).__name__,
+            "message": str(exc),
+            "traceback": traceback.format_exc().splitlines()[-8:],
+        }
+        return None, err
+
+
+def log_ocr_event(log_path: Path, level: str, filename: str, message: str):
+    """Append a structured log entry to the OCR errors/events log file."""
+    try:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        entry = f"[{timestamp}] [{level.upper()}] {filename} - {message}\n"
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(entry)
+    except Exception:
+        pass

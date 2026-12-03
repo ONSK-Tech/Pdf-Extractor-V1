@@ -12,7 +12,7 @@ Tests:
 import os
 import shutil
 import tempfile
-import fitz
+import pymupdf as fitz
 from pathlib import Path
 from pipeline import (
     process_pdf_safe,
