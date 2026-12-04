@@ -228,7 +228,7 @@ python pipeline.py paper.pdf --out outputs\my_output.json --no-excel
 |---|---|---|
 | `PADDLEOCR_VL_BACKEND` | `llama-cpp-server` | `llama-cpp-server` (default, strict), `auto`, or `native` |
 | `PADDLEOCR_VL_SERVER_URL` | unset | External OpenAI-compatible `llama-server` `/v1` URL |
-| `PADDLEOCR_VL_CONCURRENCY` | `2` | Concurrent slots (`-np`) & `vl_rec_max_concurrency` |
+| `PADDLEOCR_VL_CONCURRENCY` | `1` | Concurrent slots (`-np`) & `vl_rec_max_concurrency` (`1` avoids Vulkan iGPU TDR resets) |
 | `PADDLEOCR_LLAMA_PORT` | `8080` | Preferred local port for managed `llama-server.exe` |
 | `PADDLEOCR_LLAMA_NGL` | `99` | GPU layers offloaded via Vulkan (`0` = CPU-only in `llama.cpp`) |
 | `PADDLEOCR_CPU_THREADS` | auto (`4`–`6`) | CPU thread count for PaddlePaddle / `llama-server` |
@@ -248,8 +248,10 @@ python api.py
 | Method | URL | Description |
 |---|---|---|
 | `GET` | `http://127.0.0.1:8000/` | Basic status check |
+| `GET` | `http://127.0.0.1:8000/workspace` | Bundled React/Vite UI (when built in `frontend/dist`) |
 | `GET` | `http://127.0.0.1:8000/health` | Deep health check (VLM server readiness, model loaded, storage writable; `?recover=true` restarts dead `llama-server`) |
-| `POST` | `http://127.0.0.1:8000/extract` | Upload PDF + optional `password` form field (returns `request_id` & `diagnostics`) |
+| `POST` | `http://127.0.0.1:8000/extract` | Upload PDF + optional `password` form field (returns `request_id`, `diagnostics`, and `downloads`) |
+| `GET` | `http://127.0.0.1:8000/downloads/{path}` | Download generated TXT, JSON, Excel, PNG, or HTML gallery ZIP exports |
 | `GET` | `http://127.0.0.1:8000/diagnostics/logs` | View structured API events, `ocr_errors.log`, `llama_server.log` tail, feedback & quarantined jobs |
 | `POST` | `http://127.0.0.1:8000/feedback` | Submit frontend user issue reports tied to a `request_id` |
 | `GET` | `http://127.0.0.1:8000/docs` | Swagger UI |

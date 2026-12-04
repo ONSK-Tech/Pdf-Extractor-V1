@@ -4,16 +4,19 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import zipfile
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
+from urllib.parse import unquote
 
 import pymupdf as fitz
-from fastapi import Response, UploadFile
+from fastapi import HTTPException, Response, UploadFile
 from starlette.datastructures import Headers
 
 import api
 import diagnostics
+import pdf_extractor
 import vlm_server
 
 
@@ -27,6 +30,21 @@ def _make_digital_pdf(
     doc = fitz.open()
     page = doc.new_page(width=595, height=842)
     page.insert_text((72, 90), text, fontsize=12)
+    doc.save(str(path))
+    doc.close()
+
+
+def _make_digital_table_pdf(path: Path) -> None:
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((60, 48), "Quarterly Summary Report for Acme Industrial Corp", fontsize=12)
+    rows = [["Item", "Qty", "Total"], ["Bolt", "10", "$50"], ["Nut", "20", "$30"]]
+    x0, y0, col_w, row_h = 60, 80, 140, 28
+    for r_idx, row in enumerate(rows):
+        for c_idx, val in enumerate(row):
+            rect = fitz.Rect(x0 + c_idx * col_w, y0 + r_idx * row_h, x0 + (c_idx + 1) * col_w, y0 + (r_idx + 1) * row_h)
+            page.draw_rect(rect)
+            page.insert_text((rect.x0 + 8, rect.y0 + 18), val, fontsize=11)
     doc.save(str(path))
     doc.close()
 
@@ -217,7 +235,133 @@ def run_tests() -> None:
             assert len(logs_data["recent_feedback"]) == 1
             print("[PASS] POST /feedback & GET /diagnostics/logs return correlated telemetry")
 
-            print("\nALL 6 OBSERVABILITY TESTS PASSED!")
+            # 7. Frontend exports (downloads list + GET /downloads/... + HTML gallery ZIP + /workspace)
+            orig_shots = api.save_browser_screenshots
+            orig_dist = api._FRONTEND_DIST_DIR
+            try:
+                api.save_browser_screenshots = lambda pairs: [dst.write_bytes(b"PNG") for _, dst in pairs if not dst.is_file()]
+                pdf_tbl = tmp_dir / "table doc.pdf"
+                _make_digital_table_pdf(pdf_tbl)
+                r_tbl = api.extract_pdf(
+                    request=_fake_request("req-tbl-004"),
+                    file=_make_upload("table doc.pdf", pdf_tbl.read_bytes()),
+                    password=None,
+                )
+                assert r_tbl.status_code == 200
+                tbl_body = json.loads(r_tbl.body)
+                kinds = {d["kind"] for d in tbl_body["downloads"]}
+                assert {"Text", "JSON", "Excel", "HTML gallery", "Image"} <= kinds, kinds
+
+                for item in tbl_body["downloads"]:
+                    rel = unquote(item["path"].removeprefix("/downloads/"))
+                    resp_dl = api.download_output_file(rel)
+                    assert Path(resp_dl.path).is_file()
+                    if item["kind"] == "HTML gallery":
+                        with zipfile.ZipFile(resp_dl.path, "r") as zf:
+                            assert "index.html" in zf.namelist()
+
+                # Block path traversal and restricted logs via /downloads
+                for forbidden in ("../api.py", "logs/llama_server.log"):
+                    try:
+                        api.download_output_file(forbidden)
+                        raise AssertionError(f"Expected 403 for {forbidden}")
+                    except HTTPException as exc:
+                        assert exc.status_code == 403
+
+                # /workspace when dist not built -> 503 help HTML; when built -> FileResponse
+                missing_dist = tmp_dir / "no_dist"
+                api._FRONTEND_DIST_DIR = missing_dist
+                ws_503 = api.serve_workspace("")
+                assert ws_503.status_code == 503
+
+                mock_dist = tmp_dir / "dist"
+                (mock_dist / "assets").mkdir(parents=True)
+                (mock_dist / "index.html").write_text("<html><body>Workspace UI</body></html>", encoding="utf-8")
+                (mock_dist / "assets" / "bundle.js").write_text("console.log('ok');", encoding="utf-8")
+                api._FRONTEND_DIST_DIR = mock_dist
+                ws_ok = api.serve_workspace("")
+                assert Path(ws_ok.path) == (mock_dist / "index.html").resolve()
+                asset_ok = api.serve_root_assets("bundle.js")
+                assert Path(asset_ok.path) == (mock_dist / "assets" / "bundle.js").resolve()
+                assert api.home()["frontend_built"] is True
+                print("[PASS] Frontend downloads, HTML ZIP, security checks, and /workspace serving work")
+            finally:
+                api.save_browser_screenshots = orig_shots
+                api._FRONTEND_DIST_DIR = orig_dist
+
+            # 8. Vulkan ErrorDeviceLost detection + mid-PDF recovery with CPU fallback
+            orig_proc = vlm_server._MANAGED_LLAMA_PROC
+            orig_port = vlm_server._MANAGED_LLAMA_PORT
+            orig_url = vlm_server._MANAGED_LLAMA_URL
+            orig_cfg_url = vlm_server._CONFIGURED_VL_SERVER_URL
+            orig_ready_fn = vlm_server._is_llama_server_ready
+            orig_pred_fn = pdf_extractor._predict_with_grouped_text
+            orig_rec_fn = pdf_extractor.recover_managed_llama_server
+            orig_log_path = vlm_server._MANAGED_LLAMA_LOG_PATH
+            try:
+                fake_proc = SimpleNamespace(pid=99999, poll=lambda: None)
+                vlm_server._MANAGED_LLAMA_PROC = fake_proc
+                vlm_server._MANAGED_LLAMA_PORT = 8080
+                vlm_server._MANAGED_LLAMA_URL = "http://127.0.0.1:8080/v1"
+                vlm_server._CONFIGURED_VL_SERVER_URL = None
+                vlm_server._ACTIVE_VL_BACKEND = "llama-cpp-server"
+                vlm_server._MANAGED_LLAMA_LOG_PATH = vlm_server._LLAMA_LOG_FILE
+                vlm_server._is_llama_server_ready = lambda url, timeout=1.0: True
+
+                # Active run logged ErrorDeviceLost -> status must mark vulkan_device_lost & ready=False
+                vlm_server._LLAMA_LOG_FILE.write_text(
+                    "=== starting llama-server on port 8080 ===\n"
+                    "ggml_vulkan: device lost on Vulkan0\n"
+                    "vk::Queue::submit: ErrorDeviceLost\n",
+                    encoding="utf-8",
+                )
+                st_lost = vlm_server.get_managed_llama_status()
+                assert st_lost["vulkan_device_lost"] is True
+                assert st_lost["ready"] is False
+
+                # Subsequent clean startup banner clears previous ErrorDeviceLost
+                vlm_server._LLAMA_LOG_FILE.write_text(
+                    "ggml_vulkan: device lost on Vulkan0\n"
+                    "=== starting llama-server on port 8080 ===\n"
+                    "srv server_on_li: listening on http://127.0.0.1:8080\n",
+                    encoding="utf-8",
+                )
+                st_clean = vlm_server.get_managed_llama_status()
+                assert st_clean["vulkan_device_lost"] is False
+                assert st_clean["ready"] is True
+
+                # Mid-PDF recovery: fails twice on GPU (Connection error), restarts on GPU then CPU fallback
+                attempts = []
+                recovers = []
+
+                def _flaky_predict(pipeline, batch_paths, vlm_extra_args, max_new_tokens=1024, max_group_pixels=450000):
+                    attempts.append(max_group_pixels)
+                    if len(attempts) <= 2:
+                        raise ConnectionError("Connection error.")
+                    return [{"res": {"parsing_res_list": []}}]
+
+                def _fake_recover(force_cpu=False):
+                    recovers.append(force_cpu)
+                    return {"restarted": True, "port_changed": False, "server_url": "http://127.0.0.1:8080/v1", "cpu_fallback": force_cpu}
+
+                pdf_extractor._predict_with_grouped_text = _flaky_predict
+                pdf_extractor.recover_managed_llama_server = _fake_recover
+                preds, _ = pdf_extractor._predict_batch_with_recovery(_DummyPipeline(), ["page_1.png"], {})
+                assert len(preds) == 1
+                assert recovers == [False, True], recovers
+                assert attempts == [450000, 300000, 300000], attempts
+                print("[PASS] Vulkan ErrorDeviceLost detection and mid-PDF GPU->CPU recovery work")
+            finally:
+                vlm_server._MANAGED_LLAMA_PROC = orig_proc
+                vlm_server._MANAGED_LLAMA_PORT = orig_port
+                vlm_server._MANAGED_LLAMA_URL = orig_url
+                vlm_server._CONFIGURED_VL_SERVER_URL = orig_cfg_url
+                vlm_server._is_llama_server_ready = orig_ready_fn
+                vlm_server._MANAGED_LLAMA_LOG_PATH = orig_log_path
+                pdf_extractor._predict_with_grouped_text = orig_pred_fn
+                pdf_extractor.recover_managed_llama_server = orig_rec_fn
+
+            print("\nALL 8 OBSERVABILITY & RECOVERY TESTS PASSED!")
         finally:
             api.OUT_DIR = orig_out
             api.LOG_PATH = orig_log

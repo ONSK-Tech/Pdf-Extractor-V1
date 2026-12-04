@@ -2,11 +2,13 @@
 api.py — FastAPI wrapper around the PaddleOCR-VL 1.5 pipeline.
 
 Endpoints:
-    GET  /                  → basic server status
-    GET  /health            → deep VLM + storage health check (optional ?recover=true)
-    POST /extract           → upload a PDF file with an optional password
-    GET  /diagnostics/logs  → recent events, error logs, llama-server log tail & failed jobs
-    POST /feedback          → report wrong extraction linked to a request_id
+    GET  /                       → basic server status
+    GET  /workspace              → bundled React/Vite frontend (when built)
+    GET  /health                 → deep VLM + storage health check (optional ?recover=true)
+    POST /extract                → upload a PDF file with an optional password
+    GET  /downloads/{file_path}  → download generated TXT/JSON/Excel/PNG/ZIP exports
+    GET  /diagnostics/logs       → recent events, error logs, llama-server log tail & failed jobs
+    POST /feedback               → report wrong extraction linked to a request_id
 
 Usage:
     venv\\Scripts\\python api.py
@@ -26,6 +28,8 @@ import sys
 import threading
 import time
 import traceback
+from urllib.parse import quote
+import zipfile
 
 # FastAPI's responses module only catches ModuleNotFoundError (not ImportError)
 # when optional ujson/orjson DLLs are blocked by Windows Application Control.
@@ -38,7 +42,7 @@ for _opt_json in ("ujson", "orjson"):
 import pymupdf as fitz
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 # Reuse existing OCR processing functions — no second implementation
@@ -72,6 +76,8 @@ from diagnostics import (
 # Permanent output directory (same as CLI mode)
 OUT_DIR = Path("outputs")
 LOG_PATH = OUT_DIR / "ocr_errors.log"
+_FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+_BLOCKED_DOWNLOAD_ROOTS = {"logs", "failed_jobs"}
 
 
 class FeedbackRequest(BaseModel):
@@ -111,7 +117,8 @@ async def lifespan(app: FastAPI):
         })
         print("=" * 55)
         print(f"PaddleOCR-VL 1.5 ready (backend: {app.state.vl_backend}). API is live.")
-        print("Docs: http://127.0.0.1:8000/docs")
+        print("Frontend UI : http://127.0.0.1:8000/workspace")
+        print("Swagger Docs: http://127.0.0.1:8000/docs")
         print("=" * 55)
         yield
     except Exception as exc:
@@ -303,7 +310,52 @@ def _process_and_build_response(
         summary_msgs = "; ".join(w["message"] for w in quality["warnings"][:5])
         _log_status(filename, "WARNING", f"[{request_id or '-'}] Quality alerts: {summary_msgs}")
 
-    # 6. Print timing breakdown to API terminal
+    # 6. Build HTML gallery ZIP (when tables exist) + frontend download descriptors
+    gallery_zip_path: Optional[Path] = None
+    if table_count > 0 and table_dir.is_dir():
+        zip_name = f"{pdf_stem}_table_html.zip"
+        candidate_zip = job_dir / zip_name
+        with zipfile.ZipFile(candidate_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(table_dir.iterdir()):
+                if item.is_file():
+                    zf.write(item, arcname=item.name)
+        gallery_zip_path = candidate_zip
+
+    job_slug = quote(job_dir.name)
+    downloads = [
+        {
+            "kind": "Text",
+            "filename": extracted_text_path.name,
+            "path": f"/downloads/{job_slug}/{quote(extracted_text_path.name)}",
+        },
+        {
+            "kind": "JSON",
+            "filename": structured_json_path.name,
+            "path": f"/downloads/{job_slug}/{quote(structured_json_path.name)}",
+        },
+    ]
+    for excel_path in excel_files:
+        ep = Path(excel_path)
+        downloads.append({
+            "kind": "Excel",
+            "filename": ep.name,
+            "path": f"/downloads/{job_slug}/excel/{quote(ep.name)}",
+        })
+    if gallery_zip_path is not None and gallery_zip_path.is_file():
+        downloads.append({
+            "kind": "HTML gallery",
+            "filename": gallery_zip_path.name,
+            "path": f"/downloads/{job_slug}/{quote(gallery_zip_path.name)}",
+        })
+    for shot in screenshots:
+        sp = Path(shot)
+        downloads.append({
+            "kind": "Image",
+            "filename": sp.name,
+            "path": f"/downloads/{job_slug}/table_html/{quote(sp.name)}",
+        })
+
+    # 7. Print timing breakdown to API terminal
     print("\n" + "=" * 58)
     print("PERFORMANCE TIMINGS (API)")
     print("=" * 58)
@@ -319,7 +371,7 @@ def _process_and_build_response(
     print(f"Screenshots    : {screenshot_seconds:.2f}s")
     print("=" * 58)
 
-    # 7. Build response dict
+    # 8. Build response dict
     response_data = {
         "status": "success",
         "request_id": request_id,
@@ -339,10 +391,12 @@ def _process_and_build_response(
             "extraction_dir": str(job_dir),
             **quality,
         },
+        "downloads": downloads,
         "outputs": {
             "extracted_text": str(extracted_text_path),
             "structured_json": str(structured_json_path),
             "html_gallery": str(table_dir / "index.html"),
+            "html_gallery_zip": str(gallery_zip_path) if gallery_zip_path else None,
             "table_screenshots": screenshots,
             "screenshot_errors": screenshot_errors,
             "excel_tables": excel_paths,
@@ -350,6 +404,14 @@ def _process_and_build_response(
         "document": document,
     }
     return response_data
+
+
+def _safe_resolve_under(base_dir: Path, rel_path: str) -> Path:
+    base_resolved = base_dir.resolve()
+    target = (base_resolved / rel_path).resolve()
+    if target == base_resolved or not target.is_relative_to(base_resolved):
+        raise HTTPException(status_code=403, detail="Invalid path.")
+    return target
 
 
 # ---------------------------------------------------------------------------
@@ -362,9 +424,66 @@ def home():
         "model": "PaddleOCR-VL 1.5",
         "vl_backend": getattr(app.state, "vl_backend", get_active_vl_backend()),
         "health_url": "/health",
+        "workspace_url": "/workspace",
+        "frontend_built": (_FRONTEND_DIST_DIR / "index.html").is_file(),
         "usage": "POST /extract with a PDF file and optional password",
         "docs": "http://127.0.0.1:8000/docs",
     }
+
+
+@app.get("/downloads/{file_path:path}", summary="Download generated extraction artifacts")
+def download_output_file(file_path: str, inline: bool = Query(default=False)):
+    base_dir = OUT_DIR.resolve()
+    target = _safe_resolve_under(base_dir, file_path)
+    rel_parts = target.relative_to(base_dir).parts
+    if not rel_parts or rel_parts[0] in _BLOCKED_DOWNLOAD_ROOTS or target.suffix.lower() == ".log":
+        raise HTTPException(status_code=403, detail="Access to internal log/quarantine files is restricted.")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Requested export file was not found.")
+    disposition = "inline" if inline else "attachment"
+    return FileResponse(
+        path=str(target),
+        filename=target.name,
+        content_disposition_type=disposition,
+    )
+
+
+def _serve_workspace_entry(rel_path: str = ""):
+    dist_dir = _FRONTEND_DIST_DIR.resolve()
+    index_file = dist_dir / "index.html"
+    if not index_file.is_file():
+        return HTMLResponse(
+            status_code=503,
+            content=(
+                "<html><body style='font-family:system-ui,sans-serif;max-width:640px;margin:48px auto;padding:0 16px'>"
+                "<h2>Frontend bundle not built yet</h2>"
+                "<p><code>frontend/dist/index.html</code> was not found.</p>"
+                "<p>To build the bundled UI once: <code>cd frontend &amp;&amp; npm ci &amp;&amp; npm run build</code></p>"
+                "<p>Or run Vite dev mode at <code>http://localhost:5173</code> with <code>npm run dev</code>.</p>"
+                "</body></html>"
+            ),
+        )
+    cleaned = rel_path.strip("/")
+    if not cleaned:
+        return FileResponse(path=str(index_file))
+    candidate = _safe_resolve_under(dist_dir, cleaned)
+    if candidate.is_file():
+        return FileResponse(path=str(candidate))
+    # Fallback to SPA index.html for client-side paths without file extensions
+    if "." not in Path(cleaned).name:
+        return FileResponse(path=str(index_file))
+    raise HTTPException(status_code=404, detail="Frontend asset not found.")
+
+
+@app.get("/workspace", summary="Serve bundled React/Vite frontend", include_in_schema=False)
+@app.get("/workspace/{asset_path:path}", summary="Serve bundled React/Vite frontend assets", include_in_schema=False)
+def serve_workspace(asset_path: str = ""):
+    return _serve_workspace_entry(asset_path)
+
+
+@app.get("/assets/{asset_path:path}", summary="Serve Vite root-relative assets", include_in_schema=False)
+def serve_root_assets(asset_path: str):
+    return _serve_workspace_entry(f"assets/{asset_path}")
 
 
 @app.get("/health", summary="Deep health check for VLM server, model state, and storage")
@@ -571,6 +690,7 @@ def extract_pdf(
                 vlm_health = ensure_vlm_healthy(auto_restart=True)
                 if vlm_health.get("port_changed") or getattr(app.state, "ocr_pipeline", None) is None:
                     app.state.ocr_pipeline = create_ocr_pipeline()
+                pre_url = get_managed_llama_status().get("server_url")
                 document = process_pdf(
                     pdf_path,
                     app.state.ocr_pipeline,
@@ -578,6 +698,13 @@ def extract_pdf(
                     password=clean_password,
                     interactive=False,
                 )
+                post_status = get_managed_llama_status()
+                post_url = post_status.get("server_url")
+                if post_status.get("backend") == "llama-cpp-server" and post_url and post_url != pre_url:
+                    app.state.ocr_pipeline = create_ocr_pipeline(
+                        vl_backend="llama-cpp-server",
+                        vl_server_url=post_url,
+                    )
 
             # 5. Build and return structured response
             stage = "export_formatting"

@@ -18,6 +18,12 @@ from layout_sort import (
     sort_reading_order,
     table_representation,
 )
+from vlm_server import (
+    create_ocr_pipeline,
+    get_active_vl_backend,
+    get_managed_llama_status,
+    recover_managed_llama_server,
+)
 
 try:
     from tqdm import tqdm
@@ -135,7 +141,13 @@ def masked_password_input(prompt="Password: "):
     return "".join(chars)
 
 
-def _predict_with_grouped_text(pipeline, batch_paths: list[str], vlm_extra_args: dict, max_new_tokens: int = 1024):
+def _predict_with_grouped_text(
+    pipeline,
+    batch_paths: list[str],
+    vlm_extra_args: dict,
+    max_new_tokens: int = 1024,
+    max_group_pixels: int = 450000,
+):
     """Run PaddleOCR-VL with safe adjacent text-region grouping to reduce VLM calls."""
     paddlex_pipe = getattr(pipeline, "paddlex_pipeline", None)
     required_attrs = ("img_reader", "layout_det_model", "get_layout_parsing_results", "get_model_settings")
@@ -169,7 +181,7 @@ def _predict_with_grouped_text(pipeline, batch_paths: list[str], vlm_extra_args:
             orig_boxes,
             page_width=float(w),
             page_height=float(h),
-            max_group_pixels=min(int(vlm_extra_args.get("ocr_max_pixels", 850000)), 850000),
+            max_group_pixels=max_group_pixels,
         )
         if len(grouped_boxes) < len(orig_boxes):
             print(f"  [Speed] Grouped text regions: {len(orig_boxes)} -> {len(grouped_boxes)} layout blocks")
@@ -221,6 +233,102 @@ def _predict_with_grouped_text(pipeline, batch_paths: list[str], vlm_extra_args:
             "model_settings": model_settings,
         }))
     return results
+
+
+def _is_recoverable_vlm_error(exc: Exception) -> bool:
+    """Return True if `exc` looks like a VLM server disconnect or Vulkan ErrorDeviceLost."""
+    recoverable_names = {
+        "APIConnectionError",
+        "APITimeoutError",
+        "InternalServerError",
+        "ConnectionError",
+        "TimeoutError",
+    }
+    recoverable_markers = (
+        "connection error",
+        "errordevicelost",
+        "device lost",
+        "failed to process mtmd",
+        "decode() failed",
+        "server disconnected",
+        "remote protocol error",
+        "timed out",
+    )
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ in recoverable_names or isinstance(cur, (ConnectionError, TimeoutError)):
+            return True
+        msg = str(cur).lower()
+        if any(marker in msg for marker in recoverable_markers):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _predict_batch_with_recovery(
+    pipeline,
+    batch_paths: list[str],
+    vlm_extra_args: dict,
+    max_new_tokens: int = 1024,
+    max_group_pixels: int = 450000,
+):
+    """Run VLM batch prediction with automatic llama-server restart and CPU fallback on crash."""
+    try:
+        preds = _predict_with_grouped_text(
+            pipeline,
+            batch_paths,
+            vlm_extra_args=vlm_extra_args,
+            max_new_tokens=max_new_tokens,
+            max_group_pixels=max_group_pixels,
+        )
+        return preds, pipeline
+    except Exception as first_exc:
+        if get_active_vl_backend() != "llama-cpp-server" or not _is_recoverable_vlm_error(first_exc):
+            raise
+
+        status = get_managed_llama_status()
+        if not status.get("managed"):
+            raise
+
+        print(f"\n  [Recovery] VLM error ({first_exc}); restarting llama-server and retrying batch...")
+        rec1 = recover_managed_llama_server(force_cpu=False)
+        if not rec1.get("restarted"):
+            raise
+        if rec1.get("port_changed"):
+            pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server", vl_server_url=rec1["server_url"])
+
+        retry_pixels = min(max_group_pixels, 300000)
+        try:
+            preds = _predict_with_grouped_text(
+                pipeline,
+                batch_paths,
+                vlm_extra_args=vlm_extra_args,
+                max_new_tokens=max_new_tokens,
+                max_group_pixels=retry_pixels,
+            )
+            return preds, pipeline
+        except Exception as second_exc:
+            if not _is_recoverable_vlm_error(second_exc):
+                raise
+            print(
+                f"\n  [Recovery] Vulkan GPU error persisted ({second_exc}); "
+                "restarting llama-server in CPU-safe mode (ngl=0) to finish PDF..."
+            )
+            rec2 = recover_managed_llama_server(force_cpu=True)
+            if not rec2.get("restarted"):
+                raise
+            if rec2.get("port_changed"):
+                pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server", vl_server_url=rec2["server_url"])
+            preds = _predict_with_grouped_text(
+                pipeline,
+                batch_paths,
+                vlm_extra_args=vlm_extra_args,
+                max_new_tokens=max_new_tokens,
+                max_group_pixels=retry_pixels,
+            )
+            return preds, pipeline
 
 
 def _page_has_extractable_text(fitz_page, min_chars: int = 50) -> bool:
@@ -508,13 +616,16 @@ def process_pdf(pdf_path, pipeline, output_dir, pages=None, password=None, inter
         total_prep_time = 0.0
         total_inf_time = 0.0
 
-        vlm_extra_args = {
-            "ocr_min_pixels": 25088,
-            "ocr_max_pixels": 850000,
-            "table_min_pixels": 112896,
-            "table_max_pixels": 1003520,
-        }
-        page_batch_size = 2
+        if get_active_vl_backend() == "llama-cpp-server":
+            vlm_extra_args = {}
+        else:
+            vlm_extra_args = {
+                "ocr_min_pixels": 25088,
+                "ocr_max_pixels": 600000,
+                "table_min_pixels": 112896,
+                "table_max_pixels": 1003520,
+            }
+        page_batch_size = 1
 
         digital_pages = set()
         for page_no in target_pages:
@@ -578,11 +689,12 @@ def process_pdf(pdf_path, pipeline, output_dir, pages=None, password=None, inter
                         batch_paths.append(str(img_path))
 
                     inf_start = time.perf_counter()
-                    predictions = _predict_with_grouped_text(
+                    predictions, pipeline = _predict_batch_with_recovery(
                         pipeline,
                         batch_paths,
                         vlm_extra_args=vlm_extra_args,
                         max_new_tokens=1024,
+                        max_group_pixels=450000,
                     )
                     inf_time = time.perf_counter() - inf_start
                     total_inf_time += inf_time

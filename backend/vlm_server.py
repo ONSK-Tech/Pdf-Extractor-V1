@@ -108,6 +108,22 @@ def get_llama_log_tail(max_lines: int = 30) -> list[str]:
         return []
 
 
+def _current_run_has_vulkan_device_lost() -> bool:
+    """Return True if the active llama-server run logged a fatal Vulkan device-lost error."""
+    lines = get_llama_log_tail(80)
+    if not lines:
+        return False
+    start_idx = 0
+    for idx, line in enumerate(lines):
+        if "=== starting llama-server" in line:
+            start_idx = idx + 1
+    current_lines = lines[start_idx:]
+    return any(
+        "ErrorDeviceLost" in line or "device lost on Vulkan" in line
+        for line in current_lines
+    )
+
+
 def stop_managed_llama_server() -> None:
     """Terminate the managed llama-server subprocess if this process started one."""
     global _MANAGED_LLAMA_PROC, _MANAGED_LLAMA_URL
@@ -121,6 +137,7 @@ def stop_managed_llama_server() -> None:
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=2)
             except Exception:
                 pass
 
@@ -133,7 +150,9 @@ def get_managed_llama_status() -> dict:
     pid = proc.pid if proc is not None else None
     returncode = proc.poll() if proc is not None else None
     process_alive = (proc is not None and returncode is None) if proc is not None else False
-    ready = _is_llama_server_ready(target_url, timeout=1.0) if target_url else False
+    device_lost = _current_run_has_vulkan_device_lost() if managed else False
+    http_ready = _is_llama_server_ready(target_url, timeout=1.0) if target_url else False
+    ready = (http_ready and not device_lost) if _ACTIVE_VL_BACKEND == "llama-cpp-server" else True
     return {
         "backend": _ACTIVE_VL_BACKEND,
         "managed": managed,
@@ -141,14 +160,15 @@ def get_managed_llama_status() -> dict:
         "pid": pid,
         "process_alive": process_alive,
         "returncode": returncode,
-        "ready": ready if _ACTIVE_VL_BACKEND == "llama-cpp-server" else True,
+        "vulkan_device_lost": device_lost,
+        "ready": ready,
         "log_path": str(_MANAGED_LLAMA_LOG_PATH or _LLAMA_LOG_FILE),
         "last_log_lines": get_llama_log_tail(15),
     }
 
 
 def start_managed_llama_server(
-    concurrency: int = 2,
+    concurrency: int = 1,
     gpu_layers: int | None = None,
     startup_timeout: float = 180.0,
     preferred_port: int | None = None,
@@ -239,12 +259,15 @@ def start_managed_llama_server(
 
 
 def ensure_vlm_healthy(auto_restart: bool = True) -> dict:
-    """Verify VLM backend readiness; optionally restart a crashed managed llama-server."""
+    """Verify VLM backend readiness; restart a crashed or Vulkan-faulted managed llama-server."""
     status = get_managed_llama_status()
     if _ACTIVE_VL_BACKEND != "llama-cpp-server" or status["ready"]:
         return status
 
     if auto_restart and _MANAGED_LLAMA_PORT is not None and _CONFIGURED_VL_SERVER_URL is None:
+        if status.get("process_alive") or status.get("vulkan_device_lost"):
+            stop_managed_llama_server()
+            time.sleep(0.5)
         previous_port = _MANAGED_LLAMA_PORT
         restarted_url = start_managed_llama_server(
             concurrency=_MANAGED_LLAMA_CONCURRENCY,
@@ -255,6 +278,30 @@ def ensure_vlm_healthy(auto_restart: bool = True) -> dict:
         status["auto_restarted"] = True
         status["port_changed"] = restarted_url != f"http://127.0.0.1:{previous_port}/v1"
     return status
+
+
+def recover_managed_llama_server(force_cpu: bool = False) -> dict:
+    """Force-restart the managed llama-server after a mid-extraction VLM error."""
+    if _ACTIVE_VL_BACKEND != "llama-cpp-server" or _CONFIGURED_VL_SERVER_URL is not None:
+        return {"restarted": False, "port_changed": False, "server_url": _CONFIGURED_VL_SERVER_URL, "cpu_fallback": False}
+    if _MANAGED_LLAMA_PORT is None:
+        return {"restarted": False, "port_changed": False, "server_url": None, "cpu_fallback": False}
+
+    previous_port = _MANAGED_LLAMA_PORT
+    target_ngl = 0 if force_cpu else _MANAGED_LLAMA_GPU_LAYERS
+    stop_managed_llama_server()
+    time.sleep(0.6)
+    restarted_url = start_managed_llama_server(
+        concurrency=1 if force_cpu else _MANAGED_LLAMA_CONCURRENCY,
+        gpu_layers=target_ngl,
+        preferred_port=previous_port,
+    )
+    return {
+        "restarted": True,
+        "port_changed": restarted_url != f"http://127.0.0.1:{previous_port}/v1",
+        "server_url": restarted_url,
+        "cpu_fallback": bool(force_cpu),
+    }
 
 
 def create_ocr_pipeline(
@@ -278,8 +325,8 @@ def create_ocr_pipeline(
 
     backend = (vl_backend or os.environ.get("PADDLEOCR_VL_BACKEND", "llama-cpp-server")).strip().lower()
     server_url = (vl_server_url or os.environ.get("PADDLEOCR_VL_SERVER_URL", "")).strip() or None
-    conc_env = os.environ.get("PADDLEOCR_VL_CONCURRENCY", "2").strip()
-    concurrency = vl_max_concurrency if vl_max_concurrency is not None else (int(conc_env) if conc_env.isdigit() else 2)
+    conc_env = os.environ.get("PADDLEOCR_VL_CONCURRENCY", "1").strip()
+    concurrency = vl_max_concurrency if vl_max_concurrency is not None else (int(conc_env) if conc_env.isdigit() else 1)
 
     active_server_url = None
     if backend == "llama-cpp-server" or (backend == "auto" and (server_url or _llama_assets_available())):
