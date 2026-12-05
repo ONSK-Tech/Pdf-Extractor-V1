@@ -60,6 +60,8 @@ from exporters import (
     render_table_to_png,
     write_html_outputs,
     export_documents_tables_to_excel,
+    export_document_to_docx,
+    export_document_to_pdf_report,
     save_browser_screenshots,
     save_browser_screenshot,
 )
@@ -68,6 +70,7 @@ from pdf_extractor import (
     PDFCorruptError,
     PDFPasswordProtectedError,
     PDFZeroPagesError,
+    ExtractionStoppedError,
     parse_page_range,
     masked_password_input,
     _predict_with_grouped_text,

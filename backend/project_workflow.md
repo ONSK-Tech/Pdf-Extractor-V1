@@ -250,8 +250,11 @@ python api.py
 | `GET` | `http://127.0.0.1:8000/` | Basic status check |
 | `GET` | `http://127.0.0.1:8000/workspace` | Bundled React/Vite UI (when built in `frontend/dist`) |
 | `GET` | `http://127.0.0.1:8000/health` | Deep health check (VLM server readiness, model loaded, storage writable; `?recover=true` restarts dead `llama-server`) |
-| `POST` | `http://127.0.0.1:8000/extract` | Upload PDF + optional `password` form field (returns `request_id`, `diagnostics`, and `downloads`) |
-| `GET` | `http://127.0.0.1:8000/downloads/{path}` | Download generated TXT, JSON, Excel, PNG, or HTML gallery ZIP exports |
+| `POST` | `http://127.0.0.1:8000/inspect` | Fast preflight PDF inspection returning `page_count` and `password_protected` |
+| `GET` | `http://127.0.0.1:8000/progress/{token}` | Live per-page extraction progress & fraction for active frontend uploads |
+| `POST` | `http://127.0.0.1:8000/progress/{token}/stop` | Request cancellation of an active upload extraction |
+| `POST` | `http://127.0.0.1:8000/extract` | Upload PDF + optional `password` / `progress_token` (returns `request_id`, `diagnostics`, and `downloads`) |
+| `GET` | `http://127.0.0.1:8000/downloads/{path}` | Download generated Word (`.docx`), PDF (`.pdf`), TXT, JSON, Excel, PNG, or HTML gallery ZIP exports |
 | `GET` | `http://127.0.0.1:8000/diagnostics/logs` | View structured API events, `ocr_errors.log`, `llama_server.log` tail, feedback & quarantined jobs |
 | `POST` | `http://127.0.0.1:8000/feedback` | Submit frontend user issue reports tied to a `request_id` |
 | `GET` | `http://127.0.0.1:8000/docs` | Swagger UI |

@@ -56,6 +56,10 @@ class PDFZeroPagesError(PDFError):
     """Raised when a PDF contains zero pages."""
 
 
+class ExtractionStoppedError(PDFError):
+    """Raised when extraction is cancelled mid-document by the caller."""
+
+
 def parse_page_range(pages_str: str | None, total_pages: int) -> list[int]:
     """Parse and validate 1-based page numbers from a string like '1-10', '5', or '1,3,5-8'."""
     if total_pages <= 0:
@@ -568,7 +572,16 @@ def _extract_page_via_pymupdf(fitz_page, page_no: int, prep_start: float) -> dic
     }
 
 
-def process_pdf(pdf_path, pipeline, output_dir, pages=None, password=None, interactive=True):
+def process_pdf(
+    pdf_path,
+    pipeline,
+    output_dir,
+    pages=None,
+    password=None,
+    interactive=True,
+    progress_callback=None,
+    cancel_check=None,
+):
     try:
         import pymupdf as fitz
     except ImportError as exc:
@@ -642,18 +655,32 @@ def process_pdf(pdf_path, pipeline, output_dir, pages=None, password=None, inter
 
         with tempfile.TemporaryDirectory() as temp_dir:
             with tqdm(total=len(target_pages), desc="Extracting pages", unit="page", leave=True) as pbar:
+                completed_count = 0
+                total_target_pages = len(target_pages)
 
                 digital_results: dict[int, dict] = {}
                 for page_no in target_pages:
                     if page_no not in digital_pages:
                         continue
+                    if cancel_check is not None and cancel_check():
+                        raise ExtractionStoppedError("Extraction stopped by user.")
                     prep_start = time.perf_counter()
                     page_obj = doc[page_no - 1]
                     result = _extract_page_via_pymupdf(page_obj, page_no, prep_start)
                     digital_results[page_no] = result
                     total_prep_time += result["prep_time"]
+                    completed_count += 1
+                    pbar.set_postfix({"method": "pymupdf", "regions": len(result["regions"])})
+                    pbar.update(1)
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(completed_count, total_target_pages)
+                        except Exception:
+                            pass
 
                 for start_idx in range(0, len(scanned_pages), page_batch_size):
+                    if cancel_check is not None and cancel_check():
+                        raise ExtractionStoppedError("Extraction stopped by user.")
                     batch_page_nos = scanned_pages[start_idx : start_idx + page_batch_size]
                     batch_meta = []
                     batch_paths = []
@@ -736,6 +763,12 @@ def process_pdf(pdf_path, pipeline, output_dir, pages=None, password=None, inter
 
                         pbar.set_postfix({"inf_time": f"{per_page_inf:.1f}s", "regions": len(regions)})
                         pbar.update(1)
+                        completed_count += 1
+                        if progress_callback is not None:
+                            try:
+                                progress_callback(completed_count, total_target_pages)
+                            except Exception:
+                                pass
 
                         try:
                             meta["img_path"].unlink(missing_ok=True)
@@ -770,8 +803,6 @@ def process_pdf(pdf_path, pipeline, output_dir, pages=None, password=None, inter
                             "after": after_text,
                         },
                     })
-                    pbar.set_postfix({"method": "pymupdf", "regions": len(regions)})
-                    pbar.update(1)
 
         pages_data.sort(key=lambda p: p["page_number"])
 

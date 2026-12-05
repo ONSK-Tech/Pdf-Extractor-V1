@@ -235,22 +235,59 @@ def run_tests() -> None:
             assert len(logs_data["recent_feedback"]) == 1
             print("[PASS] POST /feedback & GET /diagnostics/logs return correlated telemetry")
 
-            # 7. Frontend exports (downloads list + GET /downloads/... + HTML gallery ZIP + /workspace)
+            # 7. /inspect + /progress + Word/PDF/ZIP exports + /downloads/... + /workspace
             orig_shots = api.save_browser_screenshots
             orig_dist = api._FRONTEND_DIST_DIR
             try:
                 api.save_browser_screenshots = lambda pairs: [dst.write_bytes(b"PNG") for _, dst in pairs if not dst.is_file()]
                 pdf_tbl = tmp_dir / "table doc.pdf"
                 _make_digital_table_pdf(pdf_tbl)
+
+                # /inspect normal PDF
+                insp_ok = api.inspect_pdf_upload(file=_make_upload("table doc.pdf", pdf_tbl.read_bytes()))
+                assert insp_ok["page_count"] == 1 and insp_ok["password_protected"] is False
+
+                # /inspect encrypted PDF (without password)
+                enc_pdf = tmp_dir / "enc_inspect.pdf"
+                edoc = fitz.open()
+                edoc.new_page()
+                edoc.new_page()
+                edoc.save(str(enc_pdf), encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="o", user_pw="u")
+                edoc.close()
+                insp_enc = api.inspect_pdf_upload(file=_make_upload("enc_inspect.pdf", enc_pdf.read_bytes()))
+                assert insp_enc["page_count"] == 2 and insp_enc["password_protected"] is True
+
+                # /inspect corrupt PDF -> 400
+                insp_bad = api.inspect_pdf_upload(file=_make_upload("bad.pdf", b"%PDF-1.4 broken"))
+                assert insp_bad.status_code == 400 and "detail" in json.loads(insp_bad.body)
+
+                # /extract with progress_token + /progress/{token} + Word/PDF downloads
                 r_tbl = api.extract_pdf(
                     request=_fake_request("req-tbl-004"),
                     file=_make_upload("table doc.pdf", pdf_tbl.read_bytes()),
                     password=None,
+                    progress_token="tok-tbl-004",
                 )
                 assert r_tbl.status_code == 200
+                prog = api.get_extract_progress("tok-tbl-004")
+                assert prog["phase"] == "finalizing" and prog["completed_pages"] == 1 and prog["total_pages"] == 1
+                assert prog["fraction"] >= 0.9
+
+                # Stop extraction endpoint -> clean status="stopped"
+                stop_resp = api.stop_extract_progress("tok-stop-005")
+                assert stop_resp["stop_requested"] is True
+                r_stopped = api.extract_pdf(
+                    request=_fake_request("req-stop-005"),
+                    file=_make_upload("table doc.pdf", pdf_tbl.read_bytes()),
+                    password=None,
+                    progress_token="tok-stop-005",
+                )
+                assert r_stopped.status_code == 200
+                assert json.loads(r_stopped.body)["status"] == "stopped"
+
                 tbl_body = json.loads(r_tbl.body)
                 kinds = {d["kind"] for d in tbl_body["downloads"]}
-                assert {"Text", "JSON", "Excel", "HTML gallery", "Image"} <= kinds, kinds
+                assert {"Word", "PDF", "Text", "JSON", "Excel", "HTML gallery", "Image"} <= kinds, kinds
 
                 for item in tbl_body["downloads"]:
                     rel = unquote(item["path"].removeprefix("/downloads/"))
@@ -259,6 +296,13 @@ def run_tests() -> None:
                     if item["kind"] == "HTML gallery":
                         with zipfile.ZipFile(resp_dl.path, "r") as zf:
                             assert "index.html" in zf.namelist()
+                    elif item["kind"] == "PDF":
+                        with fitz.open(resp_dl.path) as rpdf:
+                            assert len(rpdf) >= 1 and "Quarterly" in rpdf[0].get_text()
+                    elif item["kind"] == "Word":
+                        from docx import Document as _DocxDoc
+                        wdoc = _DocxDoc(resp_dl.path)
+                        assert len(wdoc.tables) == 1
 
                 # Block path traversal and restricted logs via /downloads
                 for forbidden in ("../api.py", "logs/llama_server.log"):

@@ -331,3 +331,135 @@ def save_browser_screenshots(html_png_pairs):
 
 def save_browser_screenshot(index_path, screenshot_path):
     save_browser_screenshots([(Path(index_path), Path(screenshot_path))])
+
+
+def export_document_to_docx(document: dict, docx_path: Path) -> Path:
+    """Export an extracted document (text + tables) to a Word (.docx) file."""
+    from docx import Document
+    from docx.shared import Pt
+
+    docx_path = Path(docx_path)
+    docx_path.parent.mkdir(parents=True, exist_ok=True)
+
+    word_doc = Document()
+    normal_style = word_doc.styles["Normal"]
+    normal_style.font.name = "Calibri"
+    normal_style.font.size = Pt(11)
+
+    filename = str(document.get("filename") or "document.pdf")
+    pages = document.get("pages", [])
+    word_doc.add_heading(f"Extracted Document: {filename}", level=1)
+    word_doc.add_paragraph(f"Pages processed: {document.get('page_count', len(pages))}")
+
+    for page in pages:
+        page_no = page.get("page_number", 1)
+        word_doc.add_heading(f"Page {page_no}", level=2)
+        regions = page.get("regions", [])
+        if not regions:
+            word_doc.add_paragraph("No content extracted on this page.")
+            continue
+
+        for region in regions:
+            rtype = str(region.get("type") or "text").lower()
+            if rtype == "table":
+                rows = region.get("table_data") or []
+                if not rows and region.get("content"):
+                    rows = [[c.strip() for c in line.split("|")] for line in str(region["content"]).splitlines() if line.strip()]
+                if rows:
+                    max_cols = max((len(r) for r in rows), default=1)
+                    tbl = word_doc.add_table(rows=len(rows), cols=max_cols)
+                    tbl.style = "Table Grid"
+                    for r_idx, row in enumerate(rows):
+                        for c_idx in range(max_cols):
+                            cell = tbl.cell(r_idx, c_idx)
+                            cell.text = str(row[c_idx]) if c_idx < len(row) else ""
+                            if r_idx == 0 and cell.paragraphs and cell.paragraphs[0].runs:
+                                cell.paragraphs[0].runs[0].bold = True
+                    word_doc.add_paragraph("")
+                continue
+
+            text = str(region.get("content") or "").strip()
+            if not text:
+                continue
+            if rtype in ("title", "doc_title", "paragraph_title"):
+                heading_text = re.sub(r"^#+\s*", "", text)
+                word_doc.add_heading(heading_text or text, level=3)
+            else:
+                for para in text.split("\n\n"):
+                    clean_para = para.strip()
+                    if clean_para:
+                        word_doc.add_paragraph(clean_para)
+
+    word_doc.save(str(docx_path))
+    return docx_path
+
+
+def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
+    """Export extracted text and tables to a searchable PDF (.pdf) report via PyMuPDF Story."""
+    import pymupdf as fitz
+
+    pdf_path = Path(pdf_path)
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+
+    filename = html.escape(str(document.get("filename") or "document.pdf"))
+    pages = document.get("pages", [])
+    sections = [f"<h1>Extracted Document: {filename}</h1>"]
+
+    for page in pages:
+        page_no = page.get("page_number", 1)
+        sections.append(f"<h2>Page {page_no}</h2>")
+        regions = page.get("regions", [])
+        if not regions:
+            sections.append("<p><em>No content extracted on this page.</em></p>")
+            continue
+
+        for region in regions:
+            rtype = str(region.get("type") or "text").lower()
+            if rtype == "table":
+                tbl_html = region.get("table_html") or rows_to_html(region.get("table_data") or [])
+                if tbl_html:
+                    sections.append(tbl_html)
+                elif region.get("content"):
+                    sections.append(f"<pre>{html.escape(str(region['content']))}</pre>")
+                continue
+
+            text = str(region.get("content") or "").strip()
+            if not text:
+                continue
+            if rtype in ("title", "doc_title", "paragraph_title"):
+                clean_title = re.sub(r"^#+\s*", "", text)
+                sections.append(f"<h3>{html.escape(clean_title or text)}</h3>")
+            else:
+                for para in text.split("\n\n"):
+                    clean_para = para.strip()
+                    if clean_para:
+                        sections.append(f"<p>{html.escape(clean_para).replace(chr(10), '<br/>')}</p>")
+
+    story_html = (
+        "<!doctype html><html><head><meta charset='utf-8'><style>"
+        "body{font-family:sans-serif;font-size:10.5pt;line-height:1.45;color:#17213b}"
+        "h1{font-size:15pt;color:#242457;border-bottom:1px solid #cbd3df;padding-bottom:6px}"
+        "h2{font-size:12.5pt;color:#3c33a5;margin-top:16px}"
+        "h3{font-size:11pt;color:#17213b;margin-top:10px}"
+        "p{margin:6px 0}"
+        "table{border-collapse:collapse;width:100%;margin:10px 0;font-size:9.5pt}"
+        "th,td{border:1px solid #cbd3df;padding:5px 7px;text-align:left;vertical-align:top}"
+        "th{background:#eef2ff;font-weight:bold}"
+        "</style></head><body>" + "".join(sections) + "</body></html>"
+    )
+
+    story = fitz.Story(story_html)
+    writer = fitz.DocumentWriter(str(pdf_path))
+    try:
+        mediabox = fitz.paper_rect("a4")
+        where = mediabox + (36, 36, -36, -36)
+        more = True
+        while more:
+            dev = writer.begin_page(mediabox)
+            more, _ = story.place(where)
+            story.draw(dev, None)
+            writer.end_page()
+    finally:
+        writer.close()
+        del writer
+    return pdf_path

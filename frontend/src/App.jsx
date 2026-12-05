@@ -10,27 +10,30 @@ import AutoAwesomeRounded from '@mui/icons-material/AutoAwesomeRounded';
 import CheckCircleOutlineRounded from '@mui/icons-material/CheckCircleOutlineRounded';
 import CloseRounded from '@mui/icons-material/CloseRounded';
 import CloudUploadOutlined from '@mui/icons-material/CloudUploadOutlined';
-import CodeRounded from '@mui/icons-material/CodeRounded';
 import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import DescriptionOutlined from '@mui/icons-material/DescriptionOutlined';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import FolderOpenOutlined from '@mui/icons-material/FolderOpenOutlined';
-import GridOnRounded from '@mui/icons-material/GridOnRounded';
-import ImageOutlined from '@mui/icons-material/ImageOutlined';
-import InfoOutlined from '@mui/icons-material/InfoOutlined';
 import InsertDriveFileOutlined from '@mui/icons-material/InsertDriveFileOutlined';
 import LockOutlined from '@mui/icons-material/LockOutlined';
 import PictureAsPdfOutlined from '@mui/icons-material/PictureAsPdfOutlined';
 import RefreshRounded from '@mui/icons-material/RefreshRounded';
+import StopRounded from '@mui/icons-material/StopRounded';
 import TableChartOutlined from '@mui/icons-material/TableChartOutlined';
 import TextSnippetOutlined from '@mui/icons-material/TextSnippetOutlined';
 import VisibilityOffOutlined from '@mui/icons-material/VisibilityOffOutlined';
 import VisibilityOutlined from '@mui/icons-material/VisibilityOutlined';
-import { apiUrl, extractPdf, readHealth } from './api';
+import { apiUrl, extractPdf, inspectPdf, readHealth } from './api';
+
+import { finishCompletionSound, prepareCompletionSound } from './completionSound';
+import { droppedFiles, pickedFiles } from './selection';
 
 const number = new Intl.NumberFormat();
-const exportIcons = { Text: TextSnippetOutlined, JSON: CodeRounded, Excel: GridOnRounded,
-  Image: ImageOutlined, 'HTML gallery': FolderOpenOutlined };
+function formatDuration(seconds) {
+  const wholeSeconds = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(wholeSeconds / 60)}:${String(wholeSeconds % 60).padStart(2, '0')}`;
+}
+const exportIcons = { Word: DescriptionOutlined, PDF: PictureAsPdfOutlined };
 
 function FileSize({ size }) {
   return size >= 1048576 ? `${(size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
@@ -69,7 +72,7 @@ function Results({ result }) {
     ['Pages', number.format(result.summary?.page_count ?? pages.length)],
     ['Regions', number.format(result.summary?.region_count ?? 0)],
     ['Tables', number.format(result.summary?.table_count ?? 0)],
-    ['Runtime', typeof total === 'number' ? `${total.toFixed(1)} s` : '—'],
+    ['Runtime (m:ss)', typeof total === 'number' ? formatDuration(total) : '—'],
   ];
 
   async function copyText() {
@@ -78,7 +81,7 @@ function Results({ result }) {
         .map((item) => page === 'all' && pages.length > 1 ? `Page ${item.page}\n${item.text}` : item.text).join('\n\n'));
       setCopyStatus('Text copied.');
     } catch {
-      setCopyStatus('Could not copy text. You can select it manually or download the text file.');
+      setCopyStatus('Could not copy text. You can select it manually or download the Word or PDF report.');
     }
   }
 
@@ -127,12 +130,8 @@ function Results({ result }) {
             </tbody></table> : <p>{region.content || 'No table cells were returned.'}</p>}</div>
         </article>) : <div className="empty-pane">No tables detected on the selected pages.</div>}
       </div>}
-      {tab === 'exports' && <>
-        <ExportList downloads={result.downloads || []} />
-        {!!result.outputs?.screenshot_errors?.length && <Alert severity="warning" sx={{ mt: 1.5 }}>
-          The server reported a screenshot error. Any generated images are listed above.
-        </Alert>}
-      </>}
+      {tab === 'exports' && <ExportList downloads={(result.downloads || [])
+        .filter((item) => /\.(docx|pdf)$/i.test(item.filename))} />}
     </div>
   </>;
 }
@@ -140,19 +139,30 @@ function Results({ result }) {
 export default function App() {
   const [health, setHealth] = useState({ status: 'checking' });
   const [refresh, setRefresh] = useState(0);
-  const [file, setFile] = useState(null);
+  const [selection, setSelection] = useState([]);
+  const [hasSelection, setHasSelection] = useState(false);
+  const [ignored, setIgnored] = useState(0);
+  const [results, setResults] = useState([]);
+  const [resultIndex, setResultIndex] = useState(0);
+  const [progress, setProgress] = useState(null);
+  const [elapsed, setElapsed] = useState(0);
   const [password, setPassword] = useState('');
   const [reveal, setReveal] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [result, setResult] = useState(null);
-  const [previewUrl, setPreviewUrl] = useState('');
+  const [previewUrl, setPreviewUrl] = useState(null);
   const input = useRef(null);
+  const inspection = useRef(null);
+  const result = results[resultIndex];
+  const pageTotal = selection.reduce((sum, item) => sum + (item.pages || 0), 0);
+  const hasUnknownCounts = selection.some((item) => !item.pages);
   const passwordField = useRef(null);
   const dragDepth = useRef(0);
   const submitLock = useRef(false);
+  const stopController = useRef(null);
 
   useEffect(() => {
     let active = true;
@@ -169,86 +179,182 @@ export default function App() {
     return () => { active = false; window.clearTimeout(timeout); controller.abort(); };
   }, [refresh]);
 
-  useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
+  useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl.url); }, [previewUrl]);
 
-  function selectFiles(files) {
-    if (submitLock.current || !files.length) return;
-    const selected = files[0];
-    if (files.length !== 1 || !/\.pdf$/i.test(selected.name) || selected.size === 0) {
-      setError(files.length !== 1 ? 'Choose one PDF at a time.' : 'Choose a non-empty PDF file.');
-      return;
-    }
-    setFile(selected);
+  useEffect(() => () => inspection.current?.abort(), []);
+
+  async function selectFiles(entries) {
+    if (submitLock.current) return;
+    inspection.current?.abort();
+    const controller = new AbortController();
+    inspection.current = controller;
+    const pdfs = entries.filter(({ file }) => /\.pdf$/i.test(file.name) && file.size > 0)
+      .map((item, id) => ({ ...item, id, pending: true }));
+    setSelection(pdfs);
+    setHasSelection(entries.length > 0);
+    setIgnored(entries.length - pdfs.length);
     setPassword('');
     setReveal(false);
-    setResult(null);
+    setResults([]);
+    setResultIndex(0);
+    setProgress(null);
     setError('');
     setNotice('');
+
+    let cursor = 0;
+    async function inspectQueue() {
+      while (!controller.signal.aborted && cursor < pdfs.length) {
+        const item = pdfs[cursor++];
+        let metadata = {};
+        try {
+          const data = await inspectPdf(item.file, controller.signal);
+          metadata = { pages: data.page_count, protected: data.password_protected };
+        } catch {
+          // Counts are optional. The extraction endpoint validates the PDF itself.
+        }
+        if (!controller.signal.aborted) {
+          setSelection((current) => current.map((entry) => entry.id === item.id
+            ? { ...entry, ...metadata, pending: false } : entry));
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(3, pdfs.length) }, inspectQueue));
   }
 
-  function clearFile() {
-    setFile(null);
-    setPassword('');
-    setReveal(false);
-    setResult(null);
-    setNotice('');
-    setError('');
+  function handleDrop(event) {
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    if (submitLock.current) return;
+    const files = droppedFiles(event.dataTransfer);
+    if (files.length) selectFiles(files);
+    else setError('Choose PDF files using Browse files.');
   }
 
   async function handleSubmit(event) {
     event.preventDefault();
-    if (!file || submitLock.current) return;
+    if (!selection.length || submitLock.current) return;
     submitLock.current = true;
+    const stop = new AbortController();
+    stopController.current = stop;
+    const sound = prepareCompletionSound();
     setBusy(true);
     setError('');
     setNotice('');
-    setResult(null);
+    setResults([]);
+    setResultIndex(0);
+    setElapsed(0);
+    const started = performance.now();
+    const timer = window.setInterval(() => setElapsed((performance.now() - started) / 1000), 250);
+    const completed = [];
+    const issues = [];
+    const runPageTotal = hasUnknownCounts ? null : pageTotal;
+    const totalWork = runPageTotal ?? selection.length;
+    let completedWork = 0;
+    let shownPercent = 0;
+    let extractedPages = 0;
     let focusPassword = false;
+    let serverStopped = false;
+
     try {
-      const response = await extractPdf(file, password);
-      if (response.status === 'skipped') {
-        setNotice(response.reason === 'incorrect_password'
-          ? 'That password didn’t unlock the PDF. Check it and try again.'
-          : 'This PDF is password-protected. Enter its password to extract it.');
-        focusPassword = true;
-      } else {
-        setResult(response);
+      for (const [index, item] of selection.entries()) {
+        if (stop.signal.aborted) break;
+        const prefix = `File ${index + 1}/${selection.length} · ${item.path}`;
+        const fileWork = runPageTotal === null ? 1 : item.pages;
+        setProgress({
+          value: shownPercent,
+          detail: `${prefix} · Uploading`, extracted: extractedPages, total: runPageTotal,
+        });
+        try {
+          const response = await extractPdf(item.file, password, (event) => {
+            const total = event.total_pages || item.pages || 0;
+            const current = Math.max(0, Math.min(event.completed_pages || 0, total));
+            const fraction = Math.min(0.99, Math.max(0, event.fraction ?? 0));
+            const detail = {
+              opening: 'Opening PDF', waiting: 'Waiting for OCR', reading: 'Reading PDF pages',
+              extracting: `${current}/${total} pages processed`, layout: 'Organizing extracted content',
+              exporting: 'Building Word and PDF', finalizing: 'Final checks',
+            }[event.phase] || 'Processing PDF';
+            shownPercent = Math.max(shownPercent,
+              Math.min(99, Math.floor(100 * (completedWork + fraction * fileWork) / totalWork)));
+            setProgress({
+              value: shownPercent, detail: `${prefix} · ${detail}`,
+              extracted: extractedPages + current, total: runPageTotal,
+            });
+          }, stop.signal);
+          if (response.status === 'stopped') {
+            serverStopped = true;
+            break;
+          }
+          if (response.status === 'skipped') {
+            focusPassword = true;
+            issues.push(`${item.path}: ${response.reason === 'incorrect_password' ? 'Incorrect password' : 'Password required'}`);
+          } else {
+            completed.push({ ...response, selectionPath: item.path });
+            completedWork += fileWork;
+            shownPercent = Math.max(shownPercent, Math.min(99, Math.floor(100 * completedWork / totalWork)));
+            const pages = response.summary?.page_count ?? item.pages ?? 0;
+            extractedPages += pages;
+            if (pages) setSelection((current) => current.map((entry) => entry.id === item.id
+              ? { ...entry, pages, pending: false } : entry));
+            setResults([...completed]);
+          }
+        } catch (exception) {
+          issues.push(`${item.path}: ${exception.message}`);
+        }
+      }
+      const stopped = serverStopped || (stop.signal.aborted && completed.length < selection.length);
+      setProgress({
+        value: stopped || issues.length ? shownPercent : 100,
+        stopped,
+        attention: issues.length > 0,
+        detail: stopped ? `Extraction stopped · ${completed.length}/${selection.length} files saved`
+          : focusPassword && !completed.length && selection.length === 1
+          ? 'Password required or incorrect'
+          : `${completed.length}/${selection.length} files extracted${issues.length ? ` · ${issues.length} need attention` : ''}`,
+        extracted: extractedPages, total: runPageTotal,
+      });
+      if (issues.length) setNotice(issues.join('\n'));
+      if (!focusPassword) {
         setPassword('');
         setReveal(false);
       }
-    } catch (exception) {
-      setError(exception.message);
     } finally {
+      finishCompletionSound(sound, completed.length === selection.length && issues.length === 0);
+      window.clearInterval(timer);
+      setElapsed((performance.now() - started) / 1000);
       submitLock.current = false;
+      stopController.current = null;
+      setStopping(false);
       setBusy(false);
       setRefresh((value) => value + 1);
       if (focusPassword) requestAnimationFrame(() => passwordField.current?.focus());
     }
   }
 
+  function stopExtraction() {
+    if (!stopController.current || stopController.current.signal.aborted) return;
+    setStopping(true);
+    stopController.current.abort();
+  }
+
   const healthLabel = { checking: 'Checking server', offline: 'Server offline', connected: 'Server connected', degraded: 'Server needs attention' }[health.status];
 
   return <div className="shell">
-    <header className="topbar">
-      <div className="topbar-inner">
-        <div className="brand"><span className="brand-icon"><DescriptionOutlined /></span><div>
-          <strong>PDF Extractor</strong><span>Document workspace</span>
-        </div></div>
-        <div className="server-status">
-          <span className={`status-dot ${health.status}`} />
-          <span aria-live="polite">{healthLabel}</span>
-          <Tooltip title="Check backend connection"><IconButton size="small" aria-label="Check backend connection"
-            onClick={() => { setHealth({ status: 'checking' }); setRefresh((value) => value + 1); }}>
-            <RefreshRounded fontSize="small" />
-          </IconButton></Tooltip>
-        </div>
-      </div>
-    </header>
-
     <main className="workspace">
       <section className="hero" aria-labelledby="workspace-title">
         <div className="hero-content">
-          <span className="hero-kicker"><AutoAwesomeRounded sx={{ fontSize: 16 }} /> PaddleOCR-VL 1.5</span>
+          <div className="hero-meta">
+            <span className="hero-kicker"><AutoAwesomeRounded sx={{ fontSize: 16 }} /> PaddleOCR-VL 1.5</span>
+            <div className="server-status">
+              <span className={`status-dot ${health.status}`} />
+              <span aria-live="polite">{healthLabel}</span>
+              <Tooltip title="Check backend connection"><IconButton size="small" aria-label="Check backend connection"
+                onClick={() => { setHealth({ status: 'checking' }); setRefresh((value) => value + 1); }}>
+                <RefreshRounded fontSize="small" />
+              </IconButton></Tooltip>
+            </div>
+          </div>
           <h1 id="workspace-title">Extract text and tables from PDFs</h1>
           <p>Upload a digital or scanned PDF, review the results by page, and download the files you need.</p>
         </div>
@@ -263,50 +369,80 @@ export default function App() {
       </section>
 
       <div className="workspace-grid">
-        <Paper component="section" className="panel" aria-labelledby="upload-title">
+        <Paper component="section" className="panel upload-panel" aria-labelledby="upload-title">
           <div className="panel-heading">
             <span className="section-icon"><CloudUploadOutlined /></span>
-            <div><h2 id="upload-title">Upload document</h2><p>Select one PDF to extract.</p></div>
+            <div><h2 id="upload-title">Upload document</h2><p>Select one or more PDF files.</p></div>
           </div>
-          <form onSubmit={handleSubmit}>
-            <input hidden ref={input} type="file" accept=".pdf,application/pdf"
-              onChange={(event) => { selectFiles(event.target.files); event.target.value = ''; }} />
-            <div className={`dropzone ${dragging ? 'dragging' : ''}`}
-              onDragEnter={(event) => { event.preventDefault(); dragDepth.current += 1; if (!busy) setDragging(true); }}
-              onDragLeave={(event) => { event.preventDefault(); dragDepth.current -= 1; if (dragDepth.current <= 0) setDragging(false); }}
-              onDragOver={(event) => event.preventDefault()}
-              onDrop={(event) => { event.preventDefault(); dragDepth.current = 0; setDragging(false); selectFiles(event.dataTransfer.files); }}>
-              <div className="file-symbol"><PictureAsPdfOutlined /></div>
-              <strong>{file ? 'Replace PDF' : 'Drag and drop a PDF here'}</strong>
-              <span>or select a file from your device</span>
-              <Button type="button" variant="outlined" startIcon={<FolderOpenOutlined />}
-                disabled={busy} onClick={() => input.current?.click()}>Browse files</Button>
+          <form className="upload-form" onSubmit={handleSubmit}>
+            <div className="upload-fields">
+              <input hidden ref={input} type="file" accept=".pdf,application/pdf" multiple
+                onChange={(event) => { selectFiles(pickedFiles(event.target.files)); event.target.value = ''; }} />
+              <div className={`dropzone ${dragging ? 'dragging' : ''}`}
+                onDragEnter={(event) => { event.preventDefault(); dragDepth.current += 1; if (!busy) setDragging(true); }}
+                onDragLeave={(event) => { event.preventDefault(); dragDepth.current -= 1; if (dragDepth.current <= 0) setDragging(false); }}
+                onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
+                <div className="file-symbol"><PictureAsPdfOutlined /></div>
+                <strong>Drop PDF files here</strong>
+                <div className="picker-buttons">
+                  <Button type="button" variant="outlined" disabled={busy} onClick={() => input.current?.click()}>Browse files</Button>
+                </div>
+              </div>
+              {hasSelection && <div className="selection-summary">
+                {selection.length > 0 && <div className="selection-list" aria-label="Selected PDFs" tabIndex={0}>
+                  {selection.map((item) => <div className="selected-file" key={item.id}>
+                    <span className="small-icon"><PictureAsPdfOutlined fontSize="small" /></span>
+                    <div className="row-label"><strong title={item.path}>{item.path}</strong>
+                      <span>{item.pending ? 'Counting pages…' : <>
+                        <FileSize size={item.file.size} />{item.protected ? ' · Password protected' : ''}
+                      </>}</span>
+                    </div>
+                    {item.pages > 0 && <span className="page-count">{number.format(item.pages)} {item.pages === 1 ? 'page' : 'pages'}</span>}
+                    <Tooltip title="Preview PDF"><IconButton size="small" aria-label={`Preview ${item.path}`}
+                      onClick={() => setPreviewUrl({ url: URL.createObjectURL(item.file.slice(0, item.file.size, 'application/pdf')), name: item.path })}>
+                      <VisibilityOutlined fontSize="small" />
+                    </IconButton></Tooltip>
+                  </div>)}
+                </div>}
+                <div className="selection-actions">
+                  <Typography variant="caption" color="text.secondary">{ignored ? `${ignored} non-PDF or empty items ignored` : ''}</Typography>
+                  <Button type="button" size="small" disabled={busy} onClick={() => selectFiles([])}>Clear selection</Button>
+                </div>
+                {!selection.length && <Alert severity="info" className="selection-note">
+                  Choose a non-empty PDF file to continue.
+                </Alert>}
+              </div>}
+              <TextField className="password-field" fullWidth size="small" label="PDF password (optional)" type={reveal ? 'text' : 'password'}
+                value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="off"
+                inputRef={passwordField} disabled={busy}
+                slotProps={{ input: {
+                  startAdornment: <InputAdornment position="start"><LockOutlined fontSize="small" /></InputAdornment>,
+                  endAdornment: <InputAdornment position="end"><IconButton size="small" edge="end" disabled={busy}
+                    aria-label={reveal ? 'Hide password' : 'Show password'} onClick={() => setReveal((value) => !value)}>
+                    {reveal ? <VisibilityOffOutlined fontSize="small" /> : <VisibilityOutlined fontSize="small" />}
+                  </IconButton></InputAdornment>,
+                } }} />
+              {notice && <Alert severity="warning" className="upload-notice" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{notice}</Alert>}
+              {error && <Alert severity="error" className="upload-notice">{error}</Alert>}
             </div>
-            {file && <div className="selected-file">
-              <span className="small-icon"><PictureAsPdfOutlined fontSize="small" /></span>
-              <div className="row-label"><strong title={file.name}>{file.name}</strong><span><FileSize size={file.size} /></span></div>
-              <Tooltip title="Preview PDF"><span><IconButton size="small" disabled={busy} aria-label="Preview PDF"
-                onClick={() => setPreviewUrl(URL.createObjectURL(file.slice(0, file.size, 'application/pdf')))}><VisibilityOutlined fontSize="small" /></IconButton></span></Tooltip>
-              <Tooltip title="Remove PDF"><span><IconButton size="small" disabled={busy} aria-label="Remove PDF"
-                onClick={clearFile}><CloseRounded fontSize="small" /></IconButton></span></Tooltip>
-            </div>}
-            <TextField fullWidth size="small" label="PDF password (optional)" type={reveal ? 'text' : 'password'}
-              value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="off"
-              inputRef={passwordField} disabled={busy} helperText="Enter a password only if the PDF is protected."
-              slotProps={{ input: {
-                startAdornment: <InputAdornment position="start"><LockOutlined fontSize="small" /></InputAdornment>,
-                endAdornment: <InputAdornment position="end"><IconButton size="small" edge="end" disabled={busy}
-                  aria-label={reveal ? 'Hide password' : 'Show password'} onClick={() => setReveal((value) => !value)}>
-                  {reveal ? <VisibilityOffOutlined fontSize="small" /> : <VisibilityOutlined fontSize="small" />}
-                </IconButton></InputAdornment>,
-              } }} sx={{ mt: 2.5 }} />
-            {notice && <Alert severity="warning" sx={{ mt: 2 }}>{notice}</Alert>}
-            {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
-            <Button type="submit" variant="contained" fullWidth disabled={busy || !file}
-              startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <AutoAwesomeRounded />}
-              endIcon={busy ? undefined : <ArrowForwardRounded />} sx={{ mt: 2.5, py: 1.25 }}>
-              {busy ? 'Extracting PDF…' : 'Extract PDF'}
-            </Button>
+            <div className="upload-controls">
+              {progress && <div className={`progress-card ${progress.stopped ? 'progress-stopped' : ''}`} aria-live="polite">
+                <div><strong>{progress.value}%</strong><span>{formatDuration(elapsed)} elapsed</span></div>
+                <LinearProgress variant="determinate" color={progress.attention || progress.stopped || stopping ? 'warning' : 'primary'} value={progress.value} aria-label="Extraction progress" aria-valuetext={progress.attention ? `Needs attention at ${progress.value}%` : undefined} />
+                <div className="progress-detail"><span>{stopping ? 'Stopping after the current step…' : progress.detail}</span><span>{progress.extracted}{progress.total === null ? '' : ` / ${progress.total}`} pages</span></div>
+              </div>}
+              <div className="upload-action">
+                <Button type="submit" variant="contained" fullWidth disabled={busy || !selection.length}
+                  startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <AutoAwesomeRounded />}
+                  endIcon={busy ? undefined : <ArrowForwardRounded />} className="extract-button">
+                  {busy ? stopping ? 'Stopping…' : 'Extracting…' : selection.length > 1 ? `Extract ${selection.length} PDFs` : 'Extract PDF'}
+                </Button>
+                {busy && <Button type="button" variant="outlined" color="error" startIcon={<StopRounded />}
+                  disabled={stopping} onClick={stopExtraction} className="stop-button">
+                  {stopping ? 'Stop requested' : 'Stop extraction'}
+                </Button>}
+              </div>
+            </div>
           </form>
         </Paper>
 
@@ -315,13 +451,16 @@ export default function App() {
             <span className="section-icon"><TextSnippetOutlined /></span>
             <div><h2 id="results-title">Extraction results</h2><p>Review content and download exports.</p></div>
           </div>
-          {result && <Results result={result} />}
+          {results.length > 1 && <TextField select fullWidth size="small" label="Processed PDF" value={resultIndex}
+            onChange={(event) => setResultIndex(Number(event.target.value))} sx={{ mb: 1.5 }}>
+            {results.map((item, index) => <MenuItem key={index} value={index}>{item.selectionPath}</MenuItem>)}
+          </TextField>}
+          {result && <div className="result-content" tabIndex={0} aria-label="Document results"><Results key={resultIndex} result={result} /></div>}
           {!result && <div className="result-empty">
             <div className="empty-symbol"><DescriptionOutlined /></div>
-            <strong>{busy ? 'Processing your document' : 'Your results will appear here'}</strong>
+            <strong>{busy ? 'Processing your document' : progress?.stopped ? 'Extraction stopped' : progress?.attention ? 'Extraction needs attention' : 'Your results will appear here'}</strong>
             <p>{busy ? 'Extraction can take longer for scanned or multi-page PDFs.'
-              : 'Extract a PDF to see its text, tables, and available downloads.'}</p>
-            {busy && <LinearProgress aria-label="Extracting PDF" sx={{ mt: 2.5, width: 'min(240px, 85%)', borderRadius: 5 }} />}
+              : progress?.stopped ? 'Select Extract PDF to try again.' : progress?.attention ? 'Check the message in the upload panel, then try again.' : 'Extract a PDF to see its text, tables, and available downloads.'}</p>
             {!busy && <div className="format-list">
               <Chip size="small" icon={<TextSnippetOutlined />} label="Text" />
               <Chip size="small" icon={<TableChartOutlined />} label="Tables" />
@@ -330,19 +469,15 @@ export default function App() {
           </div>}
         </Paper>
       </div>
-      <footer className="workspace-footer">
-        <span><InfoOutlined fontSize="inherit" /> Export files are saved by the OCR server.</span>
-        <Button component="a" href={apiUrl('/docs')} target="_blank" rel="noreferrer" size="small" endIcon={<ArrowForwardRounded />}>API docs</Button>
-      </footer>
     </main>
 
-    <Dialog open={Boolean(previewUrl)} onClose={() => setPreviewUrl('')} fullWidth maxWidth="md">
+    <Dialog open={Boolean(previewUrl)} onClose={() => setPreviewUrl(null)} fullWidth maxWidth="md">
       <DialogTitle className="preview-title">
-        <span>{file?.name || 'PDF preview'}</span>
-        <IconButton aria-label="Close preview" onClick={() => setPreviewUrl('')}><CloseRounded /></IconButton>
+        <span>{previewUrl?.name || 'PDF preview'}</span>
+        <IconButton aria-label="Close preview" onClick={() => setPreviewUrl(null)}><CloseRounded /></IconButton>
       </DialogTitle>
       <DialogContent dividers sx={{ p: 0 }}>
-        {previewUrl && <Box component="iframe" src={previewUrl} title="PDF preview"
+        {previewUrl && <Box component="iframe" src={previewUrl.url} title="PDF preview"
           sx={{ width: '100%', height: '70vh', border: 0, display: 'block' }} />}
       </DialogContent>
     </Dialog>

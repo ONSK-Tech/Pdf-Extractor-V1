@@ -5,8 +5,10 @@ Endpoints:
     GET  /                       → basic server status
     GET  /workspace              → bundled React/Vite frontend (when built)
     GET  /health                 → deep VLM + storage health check (optional ?recover=true)
-    POST /extract                → upload a PDF file with an optional password
-    GET  /downloads/{file_path}  → download generated TXT/JSON/Excel/PNG/ZIP exports
+    POST /inspect                → fast preflight PDF check (page count + encryption flag)
+    GET  /progress/{token}       → live per-page extraction progress for active uploads
+    POST /extract                → upload a PDF file with optional password & progress_token
+    GET  /downloads/{file_path}  → download generated TXT/JSON/Excel/DOCX/PDF/PNG/ZIP exports
     GET  /diagnostics/logs       → recent events, error logs, llama-server log tail & failed jobs
     POST /feedback               → report wrong extraction linked to a request_id
 
@@ -21,6 +23,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Optional
 import copy
+import inspect
 import json
 import os
 import shutil
@@ -54,7 +57,7 @@ from vlm_server import (
     get_managed_llama_status,
     stop_managed_llama_server,
 )
-from pdf_extractor import process_pdf
+from pdf_extractor import ExtractionStoppedError, process_pdf
 from layout_sort import to_builtin
 from exporters import (
     format_extracted_text,
@@ -62,6 +65,8 @@ from exporters import (
     write_html_outputs,
     save_browser_screenshots,
     export_documents_tables_to_excel,
+    export_document_to_docx,
+    export_document_to_pdf_report,
 )
 from diagnostics import (
     create_extraction_output_dir,
@@ -78,6 +83,86 @@ OUT_DIR = Path("outputs")
 LOG_PATH = OUT_DIR / "ocr_errors.log"
 _FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 _BLOCKED_DOWNLOAD_ROOTS = {"logs", "failed_jobs"}
+_PROGRESS_LOCK = Lock()
+_PROGRESS_STATE: dict[str, dict] = {}
+
+
+def _compute_progress_fraction(phase: str, completed_pages: int, total_pages: int) -> float:
+    if phase == "opening":
+        return 0.02
+    if phase == "waiting":
+        return 0.05
+    if phase == "reading":
+        return 0.08
+    if phase == "extracting":
+        ratio = (completed_pages / total_pages) if total_pages > 0 else 0.0
+        return round(min(0.86, max(0.08, 0.08 + 0.78 * ratio)), 3)
+    if phase == "layout":
+        return 0.88
+    if phase == "exporting":
+        return 0.92
+    if phase == "finalizing":
+        return 0.97
+    return 0.0
+
+
+def _set_progress(
+    token: Optional[str],
+    phase: str,
+    completed_pages: int = 0,
+    total_pages: int = 0,
+) -> None:
+    if not token:
+        return
+    clean_token = str(token).strip()
+    if not clean_token:
+        return
+    now = time.time()
+    with _PROGRESS_LOCK:
+        if len(_PROGRESS_STATE) > 100:
+            cutoff = now - 7200
+            stale = [k for k, v in _PROGRESS_STATE.items() if v.get("updated_at", 0) < cutoff]
+            for k in stale:
+                _PROGRESS_STATE.pop(k, None)
+        existing = _PROGRESS_STATE.get(clean_token) or {}
+        _PROGRESS_STATE[clean_token] = {
+            "phase": phase,
+            "completed_pages": int(completed_pages),
+            "total_pages": int(total_pages),
+            "fraction": _compute_progress_fraction(phase, int(completed_pages), int(total_pages)),
+            "stop_requested": bool(existing.get("stop_requested", False)),
+            "updated_at": now,
+        }
+
+
+def _request_stop(token: Optional[str]) -> bool:
+    if not token:
+        return False
+    clean_token = str(token).strip()
+    if not clean_token:
+        return False
+    with _PROGRESS_LOCK:
+        existing = _PROGRESS_STATE.get(clean_token) or {
+            "phase": "waiting",
+            "completed_pages": 0,
+            "total_pages": 0,
+            "fraction": 0.05,
+        }
+        existing["stop_requested"] = True
+        existing["updated_at"] = time.time()
+        _PROGRESS_STATE[clean_token] = existing
+    return True
+
+
+def _is_stop_requested(token: Optional[str]) -> bool:
+    if not token:
+        return False
+    clean_token = str(token).strip()
+    if not clean_token:
+        return False
+    with _PROGRESS_LOCK:
+        entry = _PROGRESS_STATE.get(clean_token)
+        return bool(entry and entry.get("stop_requested", False))
 
 
 class FeedbackRequest(BaseModel):
@@ -310,7 +395,19 @@ def _process_and_build_response(
         summary_msgs = "; ".join(w["message"] for w in quality["warnings"][:5])
         _log_status(filename, "WARNING", f"[{request_id or '-'}] Quality alerts: {summary_msgs}")
 
-    # 6. Build HTML gallery ZIP (when tables exist) + frontend download descriptors
+    # 6. Build Word (.docx), searchable PDF (.pdf), HTML gallery ZIP + download descriptors
+    docx_path: Optional[Path] = None
+    try:
+        docx_path = export_document_to_docx(document, job_dir / f"{pdf_stem}_extracted.docx")
+    except Exception as exc:
+        _log_status(filename, "WARNING", f"[{request_id or '-'}] DOCX export skipped: {exc}")
+
+    report_pdf_path: Optional[Path] = None
+    try:
+        report_pdf_path = export_document_to_pdf_report(document, job_dir / f"{pdf_stem}_extracted.pdf")
+    except Exception as exc:
+        _log_status(filename, "WARNING", f"[{request_id or '-'}] PDF report export skipped: {exc}")
+
     gallery_zip_path: Optional[Path] = None
     if table_count > 0 and table_dir.is_dir():
         zip_name = f"{pdf_stem}_table_html.zip"
@@ -322,7 +419,20 @@ def _process_and_build_response(
         gallery_zip_path = candidate_zip
 
     job_slug = quote(job_dir.name)
-    downloads = [
+    downloads = []
+    if docx_path is not None and docx_path.is_file():
+        downloads.append({
+            "kind": "Word",
+            "filename": docx_path.name,
+            "path": f"/downloads/{job_slug}/{quote(docx_path.name)}",
+        })
+    if report_pdf_path is not None and report_pdf_path.is_file():
+        downloads.append({
+            "kind": "PDF",
+            "filename": report_pdf_path.name,
+            "path": f"/downloads/{job_slug}/{quote(report_pdf_path.name)}",
+        })
+    downloads.extend([
         {
             "kind": "Text",
             "filename": extracted_text_path.name,
@@ -333,7 +443,7 @@ def _process_and_build_response(
             "filename": structured_json_path.name,
             "path": f"/downloads/{job_slug}/{quote(structured_json_path.name)}",
         },
-    ]
+    ])
     for excel_path in excel_files:
         ep = Path(excel_path)
         downloads.append({
@@ -395,6 +505,8 @@ def _process_and_build_response(
         "outputs": {
             "extracted_text": str(extracted_text_path),
             "structured_json": str(structured_json_path),
+            "docx_report": str(docx_path) if docx_path else None,
+            "pdf_report": str(report_pdf_path) if report_pdf_path else None,
             "html_gallery": str(table_dir / "index.html"),
             "html_gallery_zip": str(gallery_zip_path) if gallery_zip_path else None,
             "table_screenshots": screenshots,
@@ -546,16 +658,81 @@ def submit_feedback(payload: FeedbackRequest, request: Request):
     }
 
 
+@app.post("/inspect", summary="Inspect a PDF for page count and encryption status")
+def inspect_pdf_upload(
+    file: UploadFile = File(..., description="PDF file to inspect"),
+):
+    """Fast preflight inspection used by the frontend before queueing extractions."""
+    filename = file.filename or "uploaded.pdf"
+    if not file.filename or Path(file.filename).suffix.lower() != ".pdf":
+        return JSONResponse(status_code=400, content={"detail": "Please upload a valid .pdf file."})
+    try:
+        with TemporaryDirectory(prefix="paddleocr_inspect_") as temp_dir:
+            pdf_path = Path(temp_dir) / "inspect_document.pdf"
+            with pdf_path.open("wb") as dest:
+                shutil.copyfileobj(file.file, dest)
+            if pdf_path.stat().st_size == 0:
+                return JSONResponse(status_code=400, content={"detail": "Uploaded PDF is empty."})
+            with pdf_path.open("rb") as src:
+                if not src.read(5).startswith(b"%PDF-"):
+                    return JSONResponse(status_code=400, content={"detail": "File does not have a valid PDF signature."})
+            try:
+                doc = fitz.open(str(pdf_path))
+            except Exception as exc:
+                return JSONResponse(status_code=400, content={"detail": f"Corrupt or unreadable PDF: {exc}"})
+            try:
+                is_encrypted = bool(getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False))
+                page_count = int(len(doc))
+            finally:
+                doc.close()
+            if page_count <= 0:
+                return JSONResponse(status_code=400, content={"detail": "PDF contains zero pages."})
+            return {
+                "filename": filename,
+                "page_count": page_count,
+                "password_protected": is_encrypted,
+            }
+    finally:
+        file.file.close()
+
+
+@app.get("/progress/{token}", summary="Poll live page extraction progress for an active upload")
+def get_extract_progress(token: str):
+    with _PROGRESS_LOCK:
+        entry = _PROGRESS_STATE.get(token)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Progress token not found.")
+    return {
+        "phase": entry["phase"],
+        "completed_pages": entry["completed_pages"],
+        "total_pages": entry["total_pages"],
+        "fraction": entry.get("fraction", 0.0),
+        "stop_requested": bool(entry.get("stop_requested", False)),
+    }
+
+
+@app.post("/progress/{token}/stop", summary="Request cancellation of an active upload extraction")
+def stop_extract_progress(token: str):
+    _request_stop(token)
+    return {
+        "status": "stopping",
+        "token": token,
+        "stop_requested": True,
+    }
+
+
 @app.post("/extract", summary="Extract text, tables from a PDF")
 def extract_pdf(
     request: Request,
     file: UploadFile = File(..., description="PDF file to process"),
     password: Optional[str] = Form(default=None, description="Password if PDF is protected (leave blank to skip)"),
+    progress_token: Optional[str] = Form(default=None, description="Optional client progress polling token"),
 ):
     """Single, simple endpoint to extract a PDF with request-level tracing and diagnostics."""
     request_id = getattr(request.state, "request_id", None) or new_request_id()
     filename = file.filename or "uploaded.pdf"
     stage = "upload_validation"
+    _set_progress(progress_token, "opening", 0, 0)
 
     if not file.filename or Path(file.filename).suffix.lower() != ".pdf":
         _log_status(filename, "WARNING", f"[{request_id}] Rejected non-PDF upload")
@@ -681,22 +858,47 @@ def extract_pdf(
                         },
                     )
             else:
+                total_doc_pages = int(len(doc))
                 doc.close()
+
+            if is_encrypted:
+                try:
+                    tmp_doc = fitz.open(str(pdf_path))
+                    total_doc_pages = int(len(tmp_doc))
+                    tmp_doc.close()
+                except Exception:
+                    total_doc_pages = 0
 
             # 4. Verify VLM health + run OCR pipeline
             stage = "ocr_extraction"
+            _set_progress(progress_token, "waiting", 0, total_doc_pages)
+            if _is_stop_requested(progress_token):
+                raise ExtractionStoppedError("Extraction stopped by user.")
             print(f"\n[{request_id}] Processing: {filename}")
             with app.state.ocr_lock:
+                if _is_stop_requested(progress_token):
+                    raise ExtractionStoppedError("Extraction stopped by user.")
+                _set_progress(progress_token, "extracting", 0, total_doc_pages)
                 vlm_health = ensure_vlm_healthy(auto_restart=True)
                 if vlm_health.get("port_changed") or getattr(app.state, "ocr_pipeline", None) is None:
                     app.state.ocr_pipeline = create_ocr_pipeline()
                 pre_url = get_managed_llama_status().get("server_url")
+                proc_params = inspect.signature(process_pdf).parameters
+                extract_kwargs = {
+                    "password": clean_password,
+                    "interactive": False,
+                }
+                if progress_token and "progress_callback" in proc_params:
+                    extract_kwargs["progress_callback"] = lambda done, tot: _set_progress(
+                        progress_token, "extracting", done, tot
+                    )
+                if progress_token and "cancel_check" in proc_params:
+                    extract_kwargs["cancel_check"] = lambda: _is_stop_requested(progress_token)
                 document = process_pdf(
                     pdf_path,
                     app.state.ocr_pipeline,
                     temp_path,
-                    password=clean_password,
-                    interactive=False,
+                    **extract_kwargs,
                 )
                 post_status = get_managed_llama_status()
                 post_url = post_status.get("server_url")
@@ -706,14 +908,19 @@ def extract_pdf(
                         vl_server_url=post_url,
                     )
 
+            if _is_stop_requested(progress_token):
+                raise ExtractionStoppedError("Extraction stopped by user.")
+
             # 5. Build and return structured response
             stage = "export_formatting"
+            _set_progress(progress_token, "exporting", total_doc_pages, total_doc_pages)
             response_data = _process_and_build_response(
                 filename,
                 document,
                 request_start=request_start,
                 request_id=request_id,
             )
+            _set_progress(progress_token, "finalizing", total_doc_pages, total_doc_pages)
 
             quality = response_data.get("diagnostics", {})
             if quality.get("empty_pages") and len(quality["empty_pages"]) == response_data["summary"]["page_count"]:
@@ -746,6 +953,25 @@ def extract_pdf(
             })
             return JSONResponse(content=to_builtin(response_data))
 
+    except ExtractionStoppedError:
+        _log_status(filename, "INFO", f"[{request_id}] Stopped by user at {stage}")
+        record_api_event(OUT_DIR, {
+            "request_id": request_id,
+            "filename": filename,
+            "level": "INFO",
+            "stage": stage,
+            "status": "stopped",
+            "message": "Extraction stopped by user.",
+        })
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "stopped",
+                "request_id": request_id,
+                "filename": filename,
+                "message": "Extraction stopped by user.",
+            },
+        )
     except HTTPException as exc:
         _log_status(filename, "WARNING", f"[{request_id}] {stage}: {exc.detail}")
         record_api_event(OUT_DIR, {

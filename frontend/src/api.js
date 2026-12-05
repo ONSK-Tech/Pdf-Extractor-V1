@@ -13,16 +13,65 @@ export async function readHealth(signal) {
 
 }
 
-export async function extractPdf(file, password) {
+export async function inspectPdf(file, signal) {
+  const body = new FormData();
+  body.set('file', file);
+  const response = await fetch(apiUrl('/inspect'), { method: 'POST', body, signal });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !Number.isInteger(data?.page_count)) {
+    throw new Error(typeof data?.detail === 'string' ? data.detail : 'Page count unavailable. Check the server.');
+  }
+  return data;
+}
+
+export async function extractPdf(file, password, onProgress, stopSignal) {
   const body = new FormData();
   body.set('file', file);
   if (password) body.set('password', password);
 
+  const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  body.set('progress_token', token);
+  const controller = new AbortController();
+  let pollTimer;
+  let stopAccepted = false;
+
+  async function requestStop() {
+    try {
+      const reply = await fetch(apiUrl(`/progress/${token}/stop`), {
+        method: 'POST', signal: controller.signal,
+      });
+      stopAccepted = reply.ok;
+    } catch {
+      // Retry from the polling loop while the active file is still present.
+    }
+  }
+
+  async function poll() {
+    try {
+      if (stopSignal.aborted && !stopAccepted) await requestStop();
+      const reply = await fetch(apiUrl(`/progress/${token}`), { signal: controller.signal, cache: 'no-store' });
+      if (reply.ok) {
+        const progress = await reply.json();
+        if (!controller.signal.aborted) onProgress(progress);
+      }
+    } catch {
+      // The extraction response remains authoritative during temporary polling failures.
+    } finally {
+      if (!controller.signal.aborted) pollTimer = window.setTimeout(poll, 200);
+    }
+  }
+
   let response;
+  stopSignal.addEventListener('abort', requestStop, { once: true });
   try {
+    pollTimer = window.setTimeout(poll, 100);
     response = await fetch(apiUrl('/extract'), { method: 'POST', body });
   } catch {
     throw new Error('Could not reach the OCR server. Check that the backend is running and try again.');
+  } finally {
+    stopSignal.removeEventListener('abort', requestStop);
+    window.clearTimeout(pollTimer);
+    controller.abort();
   }
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
@@ -31,7 +80,7 @@ export async function extractPdf(file, password) {
     const reference = data?.request_id || response.headers.get('X-Request-ID');
     throw new Error(reference ? `${message} (Request ${reference})` : message);
   }
-  if (data.status !== 'success' && data.status !== 'skipped') {
+  if (!['success', 'skipped', 'stopped'].includes(data.status)) {
     throw new Error('The OCR server returned an unexpected response.');
   }
   return data;
