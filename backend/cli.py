@@ -25,9 +25,9 @@ def main():
     pipeline_start = time.perf_counter()
 
     parser = argparse.ArgumentParser(
-        description="Structured PDF extraction using PaddleOCR-VL 1.5 with layout analysis."
+        description="Structured PDF & image extraction using PaddleOCR-VL 1.5 with layout analysis."
     )
-    parser.add_argument("pdfs", nargs="+", help="One or more PDF files")
+    parser.add_argument("pdfs", nargs="+", help="One or more PDF or image files (.pdf, .png, .jpg, .webp, .bmp, .tif)")
     parser.add_argument("--out", default=None,
                         help="Structured JSON output path (defaults to outputs/extraction_NNN/structured_output.json)")
     parser.add_argument("--pages", type=str, default=None,
@@ -56,7 +56,7 @@ def main():
     pdf_paths = [p.resolve() for p in dict.fromkeys(pdf_paths)]
 
     if not pdf_paths:
-        print("No valid PDFs found matching the input. Please check your folder.", file=sys.stderr)
+        print("No valid PDF or image files found matching the input. Please check your folder.", file=sys.stderr)
         return 1
 
     if args.out:
@@ -73,7 +73,7 @@ def main():
 
     print(f"Output folder: {out_dir}")
 
-    print(f"Found {len(pdf_paths)} PDFs for processing.")
+    print(f"Found {len(pdf_paths)} file(s) for processing.")
     if args.pages:
         print(f"Selected page range filter: '{args.pages}'")
     print("Initializing PaddleOCR-VL 1.5 (CPU unless configured otherwise)...")

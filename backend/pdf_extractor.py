@@ -60,6 +60,30 @@ class ExtractionStoppedError(PDFError):
     """Raised when extraction is cancelled mid-document by the caller."""
 
 
+SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
+
+
+def is_supported_image_path(path: str | Path) -> bool:
+    """Return True if `path` has a supported raster image extension."""
+    return Path(path).suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+
+
+def validate_image_file(image_path: Path) -> tuple[int, int]:
+    """Verify `image_path` is a readable, non-empty image and return (width, height)."""
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(str(image_path)) as raw_im:
+            raw_im.load()
+            oriented = ImageOps.exif_transpose(raw_im)
+            width, height = oriented.size
+            if width <= 0 or height <= 0:
+                raise ValueError("Image has zero width or height.")
+            return int(width), int(height)
+    except Exception as exc:
+        raise PDFCorruptError(f"Failed to open image (corrupt or unsupported format): {exc}") from exc
+
+
 def parse_page_range(pages_str: str | None, total_pages: int) -> list[int]:
     """Parse and validate 1-based page numbers from a string like '1-10', '5', or '1,3,5-8'."""
     if total_pages <= 0:
@@ -572,6 +596,144 @@ def _extract_page_via_pymupdf(fitz_page, page_no: int, prep_start: float) -> dic
     }
 
 
+def _prepare_image_for_ocr(image_path: Path, target_png: Path) -> tuple[int, int]:
+    """Decode, fix EXIF orientation, flatten alpha on white, and preprocess an image."""
+    from PIL import Image, ImageOps
+
+    with Image.open(str(image_path)) as raw_im:
+        raw_im.load()
+        im = ImageOps.exif_transpose(raw_im)
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            im = Image.alpha_composite(bg, rgba).convert("RGB")
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+
+        width, height = im.size
+        if _PREPROCESSING_AVAILABLE:
+            rgb = np.array(im)
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            processed, _ = _preprocess_image(bgr, binarize=False)
+            _save_png(target_png, processed)
+        else:
+            im.save(str(target_png), "PNG")
+        return int(width), int(height)
+
+
+def _process_image_file(
+    image_path: Path,
+    pipeline,
+    pages=None,
+    progress_callback=None,
+    cancel_check=None,
+) -> dict:
+    """Process a single image (.png/.jpg/.webp/.bmp/.tif) through the VLM OCR pipeline."""
+    image_path = Path(image_path)
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Image not found: {image_path}")
+
+    load_start = time.perf_counter()
+    validate_image_file(image_path)
+    load_time = time.perf_counter() - load_start
+
+    target_pages = parse_page_range(pages, 1)
+    doc_start = time.perf_counter()
+
+    if get_active_vl_backend() == "llama-cpp-server":
+        vlm_extra_args = {}
+    else:
+        vlm_extra_args = {
+            "ocr_min_pixels": 25088,
+            "ocr_max_pixels": 600000,
+            "table_min_pixels": 112896,
+            "table_max_pixels": 1003520,
+        }
+
+    pages_data = []
+    total_prep_time = 0.0
+    total_inf_time = 0.0
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        with tqdm(total=len(target_pages), desc="Extracting image", unit="image", leave=True) as pbar:
+            if cancel_check is not None and cancel_check():
+                raise ExtractionStoppedError("Extraction stopped by user.")
+
+            prep_start = time.perf_counter()
+            prepared_png = Path(temp_dir) / "input_page_1.png"
+            width, height = _prepare_image_for_ocr(image_path, prepared_png)
+            prep_time = time.perf_counter() - prep_start
+            total_prep_time += prep_time
+
+            inf_start = time.perf_counter()
+            predictions, pipeline = _predict_batch_with_recovery(
+                pipeline,
+                [str(prepared_png)],
+                vlm_extra_args=vlm_extra_args,
+                max_new_tokens=1024,
+                max_group_pixels=450000,
+            )
+            inf_time = time.perf_counter() - inf_start
+            total_inf_time += inf_time
+
+            pred = predictions[0] if predictions else None
+            if pred is not None:
+                payload = get_result_payload(pred)
+                original_regions = build_regions(payload)
+            else:
+                original_regions = []
+
+            before_text = regions_to_text(original_regions)
+            regions, page_layout = sort_reading_order(
+                original_regions, page_width=width, page_height=height
+            )
+            after_text = regions_to_text(regions)
+
+            pages_data.append({
+                "page_number": 1,
+                "extraction_method": "paddleocr_vl",
+                "status": "ok" if regions else "empty",
+                "layout": {
+                    "column_count": page_layout["column_count"],
+                    "column_boundaries": [round(v, 2) for v in page_layout.get("column_boundaries", [])],
+                    "coordinate_space": "rendered_page_pixels",
+                },
+                "timings": {
+                    "preprocessing_seconds": round(prep_time, 2),
+                    "inference_seconds": round(inf_time, 2),
+                },
+                "regions": regions,
+                "_comparison": {
+                    "before": before_text,
+                    "after": after_text,
+                },
+            })
+            pbar.set_postfix({"inf_time": f"{inf_time:.1f}s", "regions": len(regions)})
+            pbar.update(1)
+            if progress_callback is not None:
+                try:
+                    progress_callback(1, 1)
+                except Exception:
+                    pass
+
+    elapsed = time.perf_counter() - doc_start
+    return {
+        "filename": image_path.name,
+        "source_path": str(image_path.resolve()),
+        "input_type": "image",
+        "page_count": len(pages_data),
+        "total_document_pages": 1,
+        "selected_pages": target_pages,
+        "timings": {
+            "pdf_loading_seconds": round(load_time, 2),
+            "total_preprocessing_seconds": round(total_prep_time, 2),
+            "total_inference_seconds": round(total_inf_time, 2),
+            "processing_seconds": round(elapsed, 2),
+        },
+        "pages": pages_data,
+    }
+
+
 def process_pdf(
     pdf_path,
     pipeline,
@@ -582,14 +744,23 @@ def process_pdf(
     progress_callback=None,
     cancel_check=None,
 ):
+    pdf_path = Path(pdf_path)
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"Input file not found: {pdf_path}")
+
+    if is_supported_image_path(pdf_path):
+        return _process_image_file(
+            pdf_path,
+            pipeline,
+            pages=pages,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+        )
+
     try:
         import pymupdf as fitz
     except ImportError as exc:
         raise RuntimeError("PyMuPDF is required. Install with: python -m pip install pymupdf") from exc
-
-    pdf_path = Path(pdf_path)
-    if not pdf_path.is_file():
-        raise FileNotFoundError(f"PDF not found: {pdf_path}")
 
     pdf_load_start = time.perf_counter()
     try:

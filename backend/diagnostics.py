@@ -166,9 +166,10 @@ def quarantine_failed_pdf(
 
     try:
         job_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = Path(filename or "input.pdf").name
-        if not safe_name.lower().endswith(".pdf"):
-            safe_name = f"{safe_name}.pdf"
+        fallback_name = pdf_path.name if pdf_path is not None else "input.pdf"
+        safe_name = Path(filename or fallback_name).name
+        if not Path(safe_name).suffix and pdf_path is not None and pdf_path.suffix:
+            safe_name = f"{safe_name}{pdf_path.suffix}"
 
         if save_pdf_flag and pdf_path is not None and pdf_path.is_file():
             dest_pdf = job_dir / safe_name

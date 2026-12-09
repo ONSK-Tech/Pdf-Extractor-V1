@@ -14,6 +14,7 @@ import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import DescriptionOutlined from '@mui/icons-material/DescriptionOutlined';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import FolderOpenOutlined from '@mui/icons-material/FolderOpenOutlined';
+import ImageOutlined from '@mui/icons-material/ImageOutlined';
 import InsertDriveFileOutlined from '@mui/icons-material/InsertDriveFileOutlined';
 import LockOutlined from '@mui/icons-material/LockOutlined';
 import PictureAsPdfOutlined from '@mui/icons-material/PictureAsPdfOutlined';
@@ -34,6 +35,8 @@ function formatDuration(seconds) {
   return `${Math.floor(wholeSeconds / 60)}:${String(wholeSeconds % 60).padStart(2, '0')}`;
 }
 const exportIcons = { Word: DescriptionOutlined, PDF: PictureAsPdfOutlined };
+const SUPPORTED_INPUT_RE = /\.(pdf|png|jpe?g|webp|bmp|tiff?)$/i;
+const IMAGE_INPUT_RE = /\.(png|jpe?g|webp|bmp|tiff?)$/i;
 
 function FileSize({ size }) {
   return size >= 1048576 ? `${(size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
@@ -188,8 +191,8 @@ export default function App() {
     inspection.current?.abort();
     const controller = new AbortController();
     inspection.current = controller;
-    const pdfs = entries.filter(({ file }) => /\.pdf$/i.test(file.name) && file.size > 0)
-      .map((item, id) => ({ ...item, id, pending: true }));
+    const pdfs = entries.filter(({ file }) => SUPPORTED_INPUT_RE.test(file.name) && file.size > 0)
+      .map((item, id) => ({ ...item, id, isImage: IMAGE_INPUT_RE.test(item.file.name), pending: true }));
     setSelection(pdfs);
     setHasSelection(entries.length > 0);
     setIgnored(entries.length - pdfs.length);
@@ -228,7 +231,7 @@ export default function App() {
     if (submitLock.current) return;
     const files = droppedFiles(event.dataTransfer);
     if (files.length) selectFiles(files);
-    else setError('Choose PDF files using Browse files.');
+    else setError('Choose PDF or image files using Browse files.');
   }
 
   async function handleSubmit(event) {
@@ -355,8 +358,8 @@ export default function App() {
               </IconButton></Tooltip>
             </div>
           </div>
-          <h1 id="workspace-title">Extract text and tables from PDFs</h1>
-          <p>Upload a digital or scanned PDF, review the results by page, and download the files you need.</p>
+          <h1 id="workspace-title">Extract text and tables from PDFs &amp; images</h1>
+          <p>Upload a digital PDF, scanned PDF, or document image, review the results by page, and download the files you need.</p>
         </div>
         <div className="hero-illustration" aria-hidden="true">
           <div className="illustration-sheet sheet-back" />
@@ -372,44 +375,48 @@ export default function App() {
         <Paper component="section" className="panel upload-panel" aria-labelledby="upload-title">
           <div className="panel-heading">
             <span className="section-icon"><CloudUploadOutlined /></span>
-            <div><h2 id="upload-title">Upload document</h2><p>Select one or more PDF files.</p></div>
+            <div><h2 id="upload-title">Upload document</h2><p>Select one or more PDF or image files.</p></div>
           </div>
           <form className="upload-form" onSubmit={handleSubmit}>
             <div className="upload-fields">
-              <input hidden ref={input} type="file" accept=".pdf,application/pdf" multiple
+              <input hidden ref={input} type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,application/pdf,image/*" multiple
                 onChange={(event) => { selectFiles(pickedFiles(event.target.files)); event.target.value = ''; }} />
               <div className={`dropzone ${dragging ? 'dragging' : ''}`}
                 onDragEnter={(event) => { event.preventDefault(); dragDepth.current += 1; if (!busy) setDragging(true); }}
                 onDragLeave={(event) => { event.preventDefault(); dragDepth.current -= 1; if (dragDepth.current <= 0) setDragging(false); }}
                 onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
                 <div className="file-symbol"><PictureAsPdfOutlined /></div>
-                <strong>Drop PDF files here</strong>
+                <strong>Drop PDF or image files here</strong>
                 <div className="picker-buttons">
                   <Button type="button" variant="outlined" disabled={busy} onClick={() => input.current?.click()}>Browse files</Button>
                 </div>
               </div>
               {hasSelection && <div className="selection-summary">
-                {selection.length > 0 && <div className="selection-list" aria-label="Selected PDFs" tabIndex={0}>
+                {selection.length > 0 && <div className="selection-list" aria-label="Selected files" tabIndex={0}>
                   {selection.map((item) => <div className="selected-file" key={item.id}>
-                    <span className="small-icon"><PictureAsPdfOutlined fontSize="small" /></span>
+                    <span className="small-icon">{item.isImage ? <ImageOutlined fontSize="small" /> : <PictureAsPdfOutlined fontSize="small" />}</span>
                     <div className="row-label"><strong title={item.path}>{item.path}</strong>
-                      <span>{item.pending ? 'Counting pages…' : <>
+                      <span>{item.pending ? 'Inspecting file…' : <>
                         <FileSize size={item.file.size} />{item.protected ? ' · Password protected' : ''}
                       </>}</span>
                     </div>
                     {item.pages > 0 && <span className="page-count">{number.format(item.pages)} {item.pages === 1 ? 'page' : 'pages'}</span>}
-                    <Tooltip title="Preview PDF"><IconButton size="small" aria-label={`Preview ${item.path}`}
-                      onClick={() => setPreviewUrl({ url: URL.createObjectURL(item.file.slice(0, item.file.size, 'application/pdf')), name: item.path })}>
+                    <Tooltip title={item.isImage ? 'Preview image' : 'Preview PDF'}><IconButton size="small" aria-label={`Preview ${item.path}`}
+                      onClick={() => setPreviewUrl({
+                        url: URL.createObjectURL(item.isImage ? item.file : item.file.slice(0, item.file.size, 'application/pdf')),
+                        name: item.path,
+                        isImage: item.isImage,
+                      })}>
                       <VisibilityOutlined fontSize="small" />
                     </IconButton></Tooltip>
                   </div>)}
                 </div>}
                 <div className="selection-actions">
-                  <Typography variant="caption" color="text.secondary">{ignored ? `${ignored} non-PDF or empty items ignored` : ''}</Typography>
+                  <Typography variant="caption" color="text.secondary">{ignored ? `${ignored} unsupported or empty items ignored` : ''}</Typography>
                   <Button type="button" size="small" disabled={busy} onClick={() => selectFiles([])}>Clear selection</Button>
                 </div>
                 {!selection.length && <Alert severity="info" className="selection-note">
-                  Choose a non-empty PDF file to continue.
+                  Choose a non-empty PDF or image file to continue.
                 </Alert>}
               </div>}
               <TextField className="password-field" fullWidth size="small" label="PDF password (optional)" type={reveal ? 'text' : 'password'}
@@ -435,7 +442,7 @@ export default function App() {
                 <Button type="submit" variant="contained" fullWidth disabled={busy || !selection.length}
                   startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <AutoAwesomeRounded />}
                   endIcon={busy ? undefined : <ArrowForwardRounded />} className="extract-button">
-                  {busy ? stopping ? 'Stopping…' : 'Extracting…' : selection.length > 1 ? `Extract ${selection.length} PDFs` : 'Extract PDF'}
+                  {busy ? stopping ? 'Stopping…' : 'Extracting…' : selection.length > 1 ? `Extract ${selection.length} files` : selection.length === 1 && selection[0].isImage ? 'Extract Image' : 'Extract File'}
                 </Button>
                 {busy && <Button type="button" variant="outlined" color="error" startIcon={<StopRounded />}
                   disabled={stopping} onClick={stopExtraction} className="stop-button">
@@ -451,7 +458,7 @@ export default function App() {
             <span className="section-icon"><TextSnippetOutlined /></span>
             <div><h2 id="results-title">Extraction results</h2><p>Review content and download exports.</p></div>
           </div>
-          {results.length > 1 && <TextField select fullWidth size="small" label="Processed PDF" value={resultIndex}
+          {results.length > 1 && <TextField select fullWidth size="small" label="Processed file" value={resultIndex}
             onChange={(event) => setResultIndex(Number(event.target.value))} sx={{ mb: 1.5 }}>
             {results.map((item, index) => <MenuItem key={index} value={index}>{item.selectionPath}</MenuItem>)}
           </TextField>}
@@ -459,8 +466,8 @@ export default function App() {
           {!result && <div className="result-empty">
             <div className="empty-symbol"><DescriptionOutlined /></div>
             <strong>{busy ? 'Processing your document' : progress?.stopped ? 'Extraction stopped' : progress?.attention ? 'Extraction needs attention' : 'Your results will appear here'}</strong>
-            <p>{busy ? 'Extraction can take longer for scanned or multi-page PDFs.'
-              : progress?.stopped ? 'Select Extract PDF to try again.' : progress?.attention ? 'Check the message in the upload panel, then try again.' : 'Extract a PDF to see its text, tables, and available downloads.'}</p>
+            <p>{busy ? 'Extraction can take longer for scanned pages or images.'
+              : progress?.stopped ? 'Select Extract to try again.' : progress?.attention ? 'Check the message in the upload panel, then try again.' : 'Extract a PDF or image to see its text, tables, and available downloads.'}</p>
             {!busy && <div className="format-list">
               <Chip size="small" icon={<TextSnippetOutlined />} label="Text" />
               <Chip size="small" icon={<TableChartOutlined />} label="Tables" />
@@ -473,12 +480,15 @@ export default function App() {
 
     <Dialog open={Boolean(previewUrl)} onClose={() => setPreviewUrl(null)} fullWidth maxWidth="md">
       <DialogTitle className="preview-title">
-        <span>{previewUrl?.name || 'PDF preview'}</span>
+        <span>{previewUrl?.name || 'File preview'}</span>
         <IconButton aria-label="Close preview" onClick={() => setPreviewUrl(null)}><CloseRounded /></IconButton>
       </DialogTitle>
       <DialogContent dividers sx={{ p: 0 }}>
-        {previewUrl && <Box component="iframe" src={previewUrl.url} title="PDF preview"
-          sx={{ width: '100%', height: '70vh', border: 0, display: 'block' }} />}
+        {previewUrl && (previewUrl.isImage
+          ? <Box component="img" src={previewUrl.url} alt={previewUrl.name || 'Image preview'}
+            sx={{ maxWidth: '100%', maxHeight: '70vh', display: 'block', margin: '0 auto', p: 2 }} />
+          : <Box component="iframe" src={previewUrl.url} title="PDF preview"
+            sx={{ width: '100%', height: '70vh', border: 0, display: 'block' }} />)}
       </DialogContent>
     </Dialog>
   </div>;

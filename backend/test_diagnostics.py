@@ -405,7 +405,64 @@ def run_tests() -> None:
                 pdf_extractor._predict_with_grouped_text = orig_pred_fn
                 pdf_extractor.recover_managed_llama_server = orig_rec_fn
 
-            print("\nALL 8 OBSERVABILITY & RECOVERY TESTS PASSED!")
+            # 9. Image input (.png / .jpg): /inspect, corrupt image quarantine, and /extract
+            from PIL import Image as _PILImage
+
+            class _DummyImagePipe:
+                def predict(self, input, **kwargs):
+                    return [{
+                        "res": {
+                            "parsing_res_list": [
+                                {"block_label": "text", "block_bbox": [20, 20, 380, 70], "block_content": "Handwritten Note: Order #8841 approved."},
+                                {"block_label": "table", "block_bbox": [20, 90, 380, 220], "block_content": "<table><tr><th>Item</th><th>Qty</th></tr><tr><td>Sensor</td><td>4</td></tr></table>"},
+                            ]
+                        }
+                    }]
+
+            sample_png = tmp_dir / "note_scan.png"
+            _PILImage.new("RGBA", (420, 260), (255, 255, 255, 255)).save(str(sample_png), "PNG")
+
+            insp_img = api.inspect_pdf_upload(file=_make_upload("note_scan.png", sample_png.read_bytes()))
+            assert insp_img["page_count"] == 1 and insp_img["password_protected"] is False
+            assert insp_img["file_type"] == "image"
+
+            insp_img_bad = api.inspect_pdf_upload(file=_make_upload("broken.png", b"not-a-png"))
+            assert insp_img_bad.status_code == 400 and "image" in json.loads(insp_img_bad.body)["detail"].lower()
+
+            r_img_bad = api.extract_pdf(
+                request=_fake_request("req-img-bad"),
+                file=_make_upload("broken.jpg", b"not-a-jpg"),
+                password=None,
+            )
+            assert r_img_bad.status_code == 400
+            assert (tmp_dir / "failed_jobs" / "req-img-bad" / "broken.jpg").is_file()
+
+            orig_shots = api.save_browser_screenshots
+            orig_pipe_state = api.app.state.ocr_pipeline
+            try:
+                api.save_browser_screenshots = lambda pairs: [dst.write_bytes(b"PNG") for _, dst in pairs if not dst.is_file()]
+                api.app.state.ocr_pipeline = _DummyImagePipe()
+                r_img = api.extract_pdf(
+                    request=_fake_request("req-img-ok"),
+                    file=_make_upload("note_scan.png", sample_png.read_bytes()),
+                    password=None,
+                    progress_token="tok-img-ok",
+                )
+                assert r_img.status_code == 200, r_img.body
+                img_body = json.loads(r_img.body)
+                assert img_body["status"] == "success"
+                assert img_body["document"]["input_type"] == "image"
+                assert img_body["summary"]["page_count"] == 1
+                assert img_body["summary"]["table_count"] == 1
+                img_kinds = {d["kind"] for d in img_body["downloads"]}
+                assert {"Word", "PDF", "Text", "JSON", "Excel", "HTML gallery", "Image"} <= img_kinds, img_kinds
+                assert "Order #8841" in img_body["document"]["pages"][0]["regions"][0]["content"]
+                print("[PASS] Image input (.png/.jpg) works end-to-end across /inspect, /extract, and exports")
+            finally:
+                api.save_browser_screenshots = orig_shots
+                api.app.state.ocr_pipeline = orig_pipe_state
+
+            print("\nALL 9 OBSERVABILITY, RECOVERY & IMAGE TESTS PASSED!")
         finally:
             api.OUT_DIR = orig_out
             api.LOG_PATH = orig_log

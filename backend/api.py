@@ -57,7 +57,13 @@ from vlm_server import (
     get_managed_llama_status,
     stop_managed_llama_server,
 )
-from pdf_extractor import ExtractionStoppedError, process_pdf
+from pdf_extractor import (
+    ExtractionStoppedError,
+    SUPPORTED_IMAGE_EXTENSIONS,
+    is_supported_image_path,
+    process_pdf,
+    validate_image_file,
+)
 from layout_sort import to_builtin
 from exporters import (
     format_extracted_text,
@@ -192,6 +198,7 @@ async def lifespan(app: FastAPI):
         app.state.vl_backend = get_active_vl_backend()
         # Serialise concurrent requests — OCR model is not thread-safe
         app.state.ocr_lock = Lock()
+
         record_api_event(OUT_DIR, {
             "request_id": "startup",
             "level": "INFO",
@@ -658,26 +665,50 @@ def submit_feedback(payload: FeedbackRequest, request: Request):
     }
 
 
-@app.post("/inspect", summary="Inspect a PDF for page count and encryption status")
+def _is_supported_upload(filename: Optional[str]) -> tuple[bool, str]:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix == ".pdf" or suffix in SUPPORTED_IMAGE_EXTENSIONS:
+        return True, suffix
+    return False, suffix
+
+
+@app.post("/inspect", summary="Inspect a PDF or image for page count and encryption status")
 def inspect_pdf_upload(
-    file: UploadFile = File(..., description="PDF file to inspect"),
+    file: UploadFile = File(..., description="PDF or image file to inspect"),
 ):
     """Fast preflight inspection used by the frontend before queueing extractions."""
-    filename = file.filename or "uploaded.pdf"
-    if not file.filename or Path(file.filename).suffix.lower() != ".pdf":
-        return JSONResponse(status_code=400, content={"detail": "Please upload a valid .pdf file."})
+    filename = file.filename or "uploaded_file"
+    supported, suffix = _is_supported_upload(file.filename)
+    if not supported:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Please upload a valid PDF or image file (.pdf, .png, .jpg, .jpeg, .webp, .bmp, .tif)."},
+        )
     try:
         with TemporaryDirectory(prefix="paddleocr_inspect_") as temp_dir:
-            pdf_path = Path(temp_dir) / "inspect_document.pdf"
-            with pdf_path.open("wb") as dest:
+            upload_path = Path(temp_dir) / f"inspect_document{suffix}"
+            with upload_path.open("wb") as dest:
                 shutil.copyfileobj(file.file, dest)
-            if pdf_path.stat().st_size == 0:
-                return JSONResponse(status_code=400, content={"detail": "Uploaded PDF is empty."})
-            with pdf_path.open("rb") as src:
+            if upload_path.stat().st_size == 0:
+                return JSONResponse(status_code=400, content={"detail": "Uploaded file is empty."})
+
+            if suffix in SUPPORTED_IMAGE_EXTENSIONS:
+                try:
+                    validate_image_file(upload_path)
+                except Exception as exc:
+                    return JSONResponse(status_code=400, content={"detail": f"Corrupt or unreadable image: {exc}"})
+                return {
+                    "filename": filename,
+                    "page_count": 1,
+                    "password_protected": False,
+                    "file_type": "image",
+                }
+
+            with upload_path.open("rb") as src:
                 if not src.read(5).startswith(b"%PDF-"):
                     return JSONResponse(status_code=400, content={"detail": "File does not have a valid PDF signature."})
             try:
-                doc = fitz.open(str(pdf_path))
+                doc = fitz.open(str(upload_path))
             except Exception as exc:
                 return JSONResponse(status_code=400, content={"detail": f"Corrupt or unreadable PDF: {exc}"})
             try:
@@ -691,6 +722,7 @@ def inspect_pdf_upload(
                 "filename": filename,
                 "page_count": page_count,
                 "password_protected": is_encrypted,
+                "file_type": "pdf",
             }
     finally:
         file.file.close()
@@ -721,33 +753,34 @@ def stop_extract_progress(token: str):
     }
 
 
-@app.post("/extract", summary="Extract text, tables from a PDF")
+@app.post("/extract", summary="Extract text, tables from a PDF or image")
 def extract_pdf(
     request: Request,
-    file: UploadFile = File(..., description="PDF file to process"),
+    file: UploadFile = File(..., description="PDF or image file to process"),
     password: Optional[str] = Form(default=None, description="Password if PDF is protected (leave blank to skip)"),
     progress_token: Optional[str] = Form(default=None, description="Optional client progress polling token"),
 ):
-    """Single, simple endpoint to extract a PDF with request-level tracing and diagnostics."""
+    """Single, simple endpoint to extract a PDF or image with request-level tracing and diagnostics."""
     request_id = getattr(request.state, "request_id", None) or new_request_id()
     filename = file.filename or "uploaded.pdf"
     stage = "upload_validation"
     _set_progress(progress_token, "opening", 0, 0)
 
-    if not file.filename or Path(file.filename).suffix.lower() != ".pdf":
-        _log_status(filename, "WARNING", f"[{request_id}] Rejected non-PDF upload")
+    supported, suffix = _is_supported_upload(file.filename)
+    if not supported:
+        _log_status(filename, "WARNING", f"[{request_id}] Rejected unsupported upload ({suffix or 'no extension'})")
         record_api_event(OUT_DIR, {
             "request_id": request_id,
             "filename": filename,
             "level": "WARNING",
             "stage": stage,
             "status": "failed",
-            "message": "Invalid file extension (expected .pdf)",
+            "message": "Unsupported file extension (expected PDF or image)",
         })
         return JSONResponse(
             status_code=400,
             content={
-                "detail": "Please upload a valid .pdf file.",
+                "detail": "Please upload a valid PDF or image file (.pdf, .png, .jpg, .jpeg, .webp, .bmp, .tif).",
                 "request_id": request_id,
                 "stage": stage,
             },
@@ -766,108 +799,140 @@ def extract_pdf(
     try:
         with TemporaryDirectory(prefix="paddleocr_api_") as temp_dir:
             temp_path = Path(temp_dir)
-            pdf_path = temp_path / "uploaded_document.pdf"
+            pdf_path = temp_path / f"uploaded_document{suffix}"
 
             # 1. Save uploaded file to temp folder
             with pdf_path.open("wb") as dest:
                 shutil.copyfileobj(file.file, dest)
 
             if pdf_path.stat().st_size == 0:
-                raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
+                raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-            with pdf_path.open("rb") as src:
-                if not src.read(5).startswith(b"%PDF-"):
-                    raise HTTPException(status_code=400, detail="File does not have a valid PDF signature.")
-
-            # 2. Inspect encryption with PyMuPDF
-            stage = "encryption_check"
-            try:
-                doc = fitz.open(str(pdf_path))
-                is_encrypted = bool(getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False))
-            except Exception as exc:
-                quarantine = quarantine_failed_pdf(
-                    OUT_DIR, request_id, filename, pdf_path, stage, exc,
-                )
-                _log_status(filename, "ERROR", f"[{request_id}] Corrupt PDF at {stage}: {exc}")
-                record_api_event(OUT_DIR, {
-                    "request_id": request_id,
-                    "filename": filename,
-                    "level": "ERROR",
-                    "stage": stage,
-                    "status": "failed",
-                    "error_type": type(exc).__name__,
-                    "message": str(exc),
-                    "quarantine_dir": quarantine.get("quarantine_dir"),
-                })
-                return JSONResponse(
-                    status_code=400,
-                    content={
-                        "detail": f"Corrupt or unreadable PDF: {exc}",
+            is_image = is_supported_image_path(pdf_path)
+            if is_image:
+                stage = "image_validation"
+                try:
+                    validate_image_file(pdf_path)
+                except Exception as exc:
+                    quarantine = quarantine_failed_pdf(
+                        OUT_DIR, request_id, filename, pdf_path, stage, exc,
+                    )
+                    _log_status(filename, "ERROR", f"[{request_id}] Corrupt image at {stage}: {exc}")
+                    record_api_event(OUT_DIR, {
                         "request_id": request_id,
+                        "filename": filename,
+                        "level": "ERROR",
                         "stage": stage,
-                        "quarantine": quarantine,
-                    },
-                )
+                        "status": "failed",
+                        "error_type": type(exc).__name__,
+                        "message": str(exc),
+                        "quarantine_dir": quarantine.get("quarantine_dir"),
+                    })
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "detail": f"Corrupt or unreadable image: {exc}",
+                            "request_id": request_id,
+                            "stage": stage,
+                            "quarantine": quarantine,
+                        },
+                    )
+                is_encrypted = False
+                total_doc_pages = 1
+            else:
+                with pdf_path.open("rb") as src:
+                    if not src.read(5).startswith(b"%PDF-"):
+                        raise HTTPException(status_code=400, detail="File does not have a valid PDF signature.")
 
-            # 3. Handle protected PDF
-            if is_encrypted:
-                if clean_password:
-                    authenticated = bool(doc.authenticate(clean_password))
-                    doc.close()
-                    if not authenticated:
-                        _log_status(filename, "WARNING", f"[{request_id}] Incorrect password provided; file skipped")
+                # 2. Inspect encryption with PyMuPDF
+                stage = "encryption_check"
+                try:
+                    doc = fitz.open(str(pdf_path))
+                    is_encrypted = bool(getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False))
+                except Exception as exc:
+                    quarantine = quarantine_failed_pdf(
+                        OUT_DIR, request_id, filename, pdf_path, stage, exc,
+                    )
+                    _log_status(filename, "ERROR", f"[{request_id}] Corrupt PDF at {stage}: {exc}")
+                    record_api_event(OUT_DIR, {
+                        "request_id": request_id,
+                        "filename": filename,
+                        "level": "ERROR",
+                        "stage": stage,
+                        "status": "failed",
+                        "error_type": type(exc).__name__,
+                        "message": str(exc),
+                        "quarantine_dir": quarantine.get("quarantine_dir"),
+                    })
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "detail": f"Corrupt or unreadable PDF: {exc}",
+                            "request_id": request_id,
+                            "stage": stage,
+                            "quarantine": quarantine,
+                        },
+                    )
+
+                # 3. Handle protected PDF
+                if is_encrypted:
+                    if clean_password:
+                        authenticated = bool(doc.authenticate(clean_password))
+                        doc.close()
+                        if not authenticated:
+                            _log_status(filename, "WARNING", f"[{request_id}] Incorrect password provided; file skipped")
+                            record_api_event(OUT_DIR, {
+                                "request_id": request_id,
+                                "filename": filename,
+                                "level": "WARNING",
+                                "stage": stage,
+                                "status": "skipped",
+                                "reason": "incorrect_password",
+                            })
+                            print(f"[API] Incorrect password for protected PDF '{filename}'. Skipping file.")
+                            return JSONResponse(
+                                status_code=200,
+                                content={
+                                    "status": "skipped",
+                                    "request_id": request_id,
+                                    "filename": filename,
+                                    "reason": "incorrect_password",
+                                    "message": f"Password was incorrect for '{filename}'. Skipped from processing.",
+                                },
+                            )
+                    else:
+                        doc.close()
+                        _log_status(filename, "WARNING", f"[{request_id}] Password-protected PDF skipped (no password provided)")
                         record_api_event(OUT_DIR, {
                             "request_id": request_id,
                             "filename": filename,
                             "level": "WARNING",
                             "stage": stage,
                             "status": "skipped",
-                            "reason": "incorrect_password",
+                            "reason": "password_protected",
                         })
-                        print(f"[API] Incorrect password for protected PDF '{filename}'. Skipping file.")
+                        print(f"[API] Protected PDF '{filename}' skipped because no password was provided.")
                         return JSONResponse(
                             status_code=200,
                             content={
                                 "status": "skipped",
                                 "request_id": request_id,
                                 "filename": filename,
-                                "reason": "incorrect_password",
-                                "message": f"Password was incorrect for '{filename}'. Skipped from processing.",
+                                "reason": "password_protected",
+                                "message": f"PDF '{filename}' is password-protected. Skipped from processing because no password was provided.",
                             },
                         )
                 else:
+                    total_doc_pages = int(len(doc))
                     doc.close()
-                    _log_status(filename, "WARNING", f"[{request_id}] Password-protected PDF skipped (no password provided)")
-                    record_api_event(OUT_DIR, {
-                        "request_id": request_id,
-                        "filename": filename,
-                        "level": "WARNING",
-                        "stage": stage,
-                        "status": "skipped",
-                        "reason": "password_protected",
-                    })
-                    print(f"[API] Protected PDF '{filename}' skipped because no password was provided.")
-                    return JSONResponse(
-                        status_code=200,
-                        content={
-                            "status": "skipped",
-                            "request_id": request_id,
-                            "filename": filename,
-                            "reason": "password_protected",
-                            "message": f"PDF '{filename}' is password-protected. Skipped from processing because no password was provided.",
-                        },
-                    )
-            else:
-                total_doc_pages = int(len(doc))
-                doc.close()
 
-            if is_encrypted:
-                try:
-                    tmp_doc = fitz.open(str(pdf_path))
-                    total_doc_pages = int(len(tmp_doc))
-                    tmp_doc.close()
-                except Exception:
-                    total_doc_pages = 0
+                if is_encrypted:
+                    try:
+                        tmp_doc = fitz.open(str(pdf_path))
+                        total_doc_pages = int(len(tmp_doc))
+                        tmp_doc.close()
+                    except Exception:
+                        total_doc_pages = 0
 
             # 4. Verify VLM health + run OCR pipeline
             stage = "ocr_extraction"
