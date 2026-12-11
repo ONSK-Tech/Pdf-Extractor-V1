@@ -388,6 +388,237 @@ def regions_to_text(regions):
     return "\n".join(lines)
 
 
+_DATE_TIME_PATTERNS = (
+    # ISO / numeric dates: 2026-12-10, 10/12/2026, 10-12-26
+    re.compile(r"\b\d{4}[/\-\.]\d{1,2}[/\-\.]\d{1,2}\b"),
+    re.compile(r"\b\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4}\b"),
+    # Month-name dates: 10 Dec 2026, Dec 10, 2026, 10 December 2026
+    re.compile(
+        r"\b(?:\d{1,2}\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+        r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"(?:\s+\d{1,2})?(?:,?\s*\d{2,4})?\b",
+        re.IGNORECASE,
+    ),
+    # Weekday names when attached to standalone date stamps
+    re.compile(r"\b(?:mon|tue(?:s)?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?\b", re.IGNORECASE),
+    # Time stamps: 12:23, 12:23:45 PM, 9:05 am
+    re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b", re.IGNORECASE),
+    # Notebook / screenshot / page chrome labels
+    re.compile(r"\b(?:page\s*(?:no\.?|#)?|place\s*(?:no\.?)?|date|time|dated|timestamp|printed\s+on|created\s+on|scanned\s+(?:by|on|with)|no\.?|am|pm|of)\b", re.IGNORECASE),
+    re.compile(r"\b\d{1,4}\b"),
+)
+
+_EMPTY_CHROME_RE = re.compile(
+    r"^(?:page\s*no\.?\s*[:/\-_\d]*|place\s*no\.?\s*(?:date)?\s*[:/\-_\d]*|date\s*[:/\-_\s]*|time\s*[:/\-_\s]*|page\s+\d+(?:\s*(?:of|/)\s*\d+)?)$",
+    re.IGNORECASE,
+)
+_STANDALONE_LIST_OR_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s+|[•\-\*\u2460-\u2473]|\(?[a-zA-Z0-9]{1,3}[.)]\s+|rule\s+\d+\b|tutorial\s+no\b|que(?:stion)?\.?\s*\d*\b)",
+    re.IGNORECASE,
+)
+_MATH_LINE_CHARS = set("πσ∧∨∑∫≈≠≤≥∞√⊂⊃∈∉∪∩→←⇒⇔")
+
+
+def _is_standalone_chrome_or_datetime_line(line: str, region_type: str = "text", in_margin: bool = False) -> bool:
+    """Return True if a single line is pure page chrome (PAGE No./DATE //) or a typed date/time stamp."""
+    s = line.strip()
+    if not s:
+        return True
+    if _EMPTY_CHROME_RE.match(s):
+        return True
+    if region_type == "number" and re.fullmatch(r"(?:page\s*)?\d{1,4}", s, re.IGNORECASE):
+        return True
+
+    has_date_or_time = bool(
+        re.search(r"\b\d{1,4}[/\-\.]\d{1,2}[/\-\.]\d{1,4}\b", s)
+        or re.search(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b", s, re.IGNORECASE)
+        or re.search(r"\b(?:date|time|dated|timestamp|printed\s+on|created\s+on)\s*[:/\-]", s, re.IGNORECASE)
+    )
+    if not has_date_or_time and region_type not in {"header", "footer"} and not in_margin:
+        return False
+
+    remainder = s
+    for pat in _DATE_TIME_PATTERNS:
+        remainder = pat.sub(" ", remainder)
+    remainder = re.sub(r"[\s/\-:\.,|_#\[\]()]+", "", remainder)
+    if not remainder:
+        # Pure numeric string like "1234" shouldn't be deleted from general text unless it's a header/footer/number or had date/time tokens
+        if not has_date_or_time and region_type not in {"header", "footer", "number"} and not in_margin:
+            return False
+        # Require at least one explicit date/time or page label or header/footer/number context
+        return bool(has_date_or_time or region_type in {"header", "footer", "number"})
+    return False
+
+
+def _looks_like_heading_line(line: str) -> bool:
+    s = line.strip()
+    if not s or len(s) > 75:
+        return False
+    if s.startswith("#"):
+        return True
+    if s.endswith((".", "?", "!", ";", ",")):
+        return False
+    if re.match(r"^(?:rule\s+\d+|tutorial\s+no|chapter\s+\d+|section\s+\d+|question\s+\d+|application\s*:)", s, re.IGNORECASE):
+        return True
+    words = s.split()
+    if 1 <= len(words) <= 8 and sum(1 for w in words if w[:1].isupper()) >= max(1, len(words) - 2):
+        return True
+    return False
+
+
+def _is_math_or_formula_line(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return False
+    if s.startswith("$") or s.endswith("$"):
+        return True
+    if any(ch in _MATH_LINE_CHARS for ch in s):
+        return True
+    if s.count("(") >= 2 and s.count(",") >= 2 and not s.endswith("."):
+        return True
+    return False
+
+
+def reflow_text_lines(text: str) -> str:
+    """Join accidental mid-sentence wrapped lines while preserving paragraphs, headings, lists & formulas."""
+    if not text or not isinstance(text, str):
+        return text
+
+    blocks = re.split(r"\n{2,}", text.strip())
+    rebuilt_blocks: list[str] = []
+
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if len(lines) <= 1:
+            if lines:
+                rebuilt_blocks.append(lines[0])
+            continue
+
+        merged_lines: list[str] = [lines[0]]
+        for curr in lines[1:]:
+            prev = merged_lines[-1]
+            # Keep formulas, headings, and list/bullet lines strictly on separate lines
+            if (
+                _is_math_or_formula_line(prev)
+                or _is_math_or_formula_line(curr)
+                or _STANDALONE_LIST_OR_HEADING_RE.match(curr)
+                or _looks_like_heading_line(prev)
+            ):
+                merged_lines.append(curr)
+                continue
+
+            # Unwrap if previous line ended mid-sentence (or hyphenated wrap)
+            if prev.endswith("-") and len(prev) > 2 and curr[:1].islower():
+                merged_lines[-1] = f"{prev[:-1]}{curr}"
+            elif not prev.endswith((".", "?", "!", ":", ";")):
+                merged_lines[-1] = f"{prev} {curr}"
+            elif curr[:1].islower():
+                merged_lines[-1] = f"{prev} {curr}"
+            else:
+                merged_lines.append(curr)
+
+        rebuilt_blocks.append("\n".join(merged_lines))
+
+    return "\n\n".join(rebuilt_blocks)
+
+
+def clean_and_reflow_regions(regions: list[dict], page_width: float | None = None, page_height: float | None = None) -> list[dict]:
+    """Remove standalone date/time/page-number chrome, reflow wrapped lines, and join split paragraphs."""
+    if not regions:
+        return regions
+
+    cleaned: list[dict] = []
+    for region in regions:
+        if not isinstance(region, dict):
+            continue
+        reg = dict(region)
+        rtype = str(reg.get("type") or "text").strip().lower()
+        if rtype in {"table", "figure"}:
+            cleaned.append(reg)
+            continue
+
+        content = reg.get("content") or ""
+        if not isinstance(content, str) or not content.strip():
+            continue
+
+        box = bbox_to_xyxy(reg.get("bbox"))
+        in_margin = False
+        if box and page_height and page_height > 0:
+            in_margin = box[3] <= (page_height * 0.16) or box[1] >= (page_height * 0.84)
+
+        raw_lines = content.splitlines()
+        kept_lines = [
+            ln for ln in raw_lines
+            if ln.strip() and not _is_standalone_chrome_or_datetime_line(ln, region_type=rtype, in_margin=in_margin)
+        ]
+        if not kept_lines:
+            continue
+
+        # Reassemble paragraphs cleanly while keeping double-newline gaps where multiple lines were dropped
+        joined_content = "\n".join(kept_lines) if len(kept_lines) != len([l for l in raw_lines if l.strip()]) else content
+        if rtype not in {"header", "footer"}:
+            joined_content = reflow_text_lines(joined_content)
+        else:
+            joined_content = "\n".join(ln.strip() for ln in kept_lines)
+
+        reg["content"] = joined_content.strip()
+        if reg["content"]:
+            cleaned.append(reg)
+
+    # Cross-region paragraph continuation merge (same column, vertical proximity, mid-sentence break)
+    merged: list[dict] = []
+    for reg in cleaned:
+        if (
+            merged
+            and reg.get("type") == "text"
+            and merged[-1].get("type") == "text"
+            and reg.get("column") == merged[-1].get("column")
+        ):
+            prev_reg = merged[-1]
+            prev_text = str(prev_reg.get("content") or "").strip()
+            curr_text = str(reg.get("content") or "").strip()
+
+            prev_box = bbox_to_xyxy(prev_reg.get("bbox"))
+            curr_box = bbox_to_xyxy(reg.get("bbox"))
+            vertically_close = True
+            if prev_box and curr_box and page_height:
+                v_gap = curr_box[1] - prev_box[3]
+                if v_gap < -20.0 or v_gap > max(65.0, page_height * 0.09):
+                    vertically_close = False
+
+            prev_last_line = prev_text.splitlines()[-1].strip() if prev_text else ""
+            curr_first_line = curr_text.splitlines()[0].strip() if curr_text else ""
+            should_merge = (
+                vertically_close
+                and bool(prev_last_line)
+                and bool(curr_first_line)
+                and not _STANDALONE_LIST_OR_HEADING_RE.match(curr_first_line)
+                and not _looks_like_heading_line(prev_last_line)
+                and not _is_math_or_formula_line(prev_last_line)
+                and not _is_math_or_formula_line(curr_first_line)
+                and not prev_last_line.endswith((".", "?", "!", ":", ";"))
+                and (curr_first_line[:1].islower() or curr_first_line[:1] in ",;)]")
+            )
+            if should_merge:
+                if prev_text.endswith("-") and len(prev_text) > 2 and curr_text[:1].islower():
+                    prev_reg["content"] = f"{prev_text[:-1]}{curr_text}"
+                else:
+                    prev_reg["content"] = f"{prev_text} {curr_text}"
+                if prev_box and curr_box:
+                    prev_reg["bbox"] = [
+                        round(min(prev_box[0], curr_box[0]), 2),
+                        round(min(prev_box[1], curr_box[1]), 2),
+                        round(max(prev_box[2], curr_box[2]), 2),
+                        round(max(prev_box[3], curr_box[3]), 2),
+                    ]
+                continue
+        merged.append(reg)
+
+    for idx, reg in enumerate(merged, start=1):
+        reg["reading_order"] = idx
+    return merged
+
+
 _GROUPABLE_TEXT_LABELS = frozenset({"text", "paragraph", "content"})
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -10,12 +11,18 @@ from threading import Lock
 from types import SimpleNamespace
 from urllib.parse import unquote
 
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
 import pymupdf as fitz
 from fastapi import HTTPException, Response, UploadFile
 from starlette.datastructures import Headers
 
 import api
 import diagnostics
+import layout_sort
+import llm_corrector
 import pdf_extractor
 import vlm_server
 
@@ -456,13 +463,214 @@ def run_tests() -> None:
                 assert img_body["summary"]["table_count"] == 1
                 img_kinds = {d["kind"] for d in img_body["downloads"]}
                 assert {"Word", "PDF", "Text", "JSON", "Excel", "HTML gallery", "Image"} <= img_kinds, img_kinds
+                assert img_body["llm_correction_enabled"] is False
                 assert "Order #8841" in img_body["document"]["pages"][0]["regions"][0]["content"]
                 print("[PASS] Image input (.png/.jpg) works end-to-end across /inspect, /extract, and exports")
             finally:
                 api.save_browser_screenshots = orig_shots
                 api.app.state.ocr_pipeline = orig_pipe_state
 
-            print("\nALL 9 OBSERVABILITY, RECOVERY & IMAGE TESTS PASSED!")
+            # 10. Optional LLM OCR post-correction (guardrails, table skip, digital-PDF skip, fallback & API wiring)
+            orig_post = llm_corrector.requests.post
+            llm_calls: list[dict] = []
+            try:
+                class _FakeResp:
+                    def __init__(self, content: str):
+                        self._content = content
+
+                    def raise_for_status(self):
+                        return None
+
+                    def json(self):
+                        return {"choices": [{"message": {"content": self._content}}]}
+
+                # a) Short text (<10 chars) skips LLM completely
+                def _fail_if_called(*args, **kwargs):
+                    raise AssertionError("LLM should not be called for short text")
+
+                llm_corrector.requests.post = _fail_if_called
+                assert llm_corrector.correct_ocr_text("Hi 123") == "Hi 123"
+
+                # b) Valid correction uses temperature=0.0 and applies fix; extreme length ratio rejected
+                def _mock_post(url, json=None, timeout=None):
+                    llm_calls.append({"url": url, "json": json, "timeout": timeout})
+                    user_msg = json["messages"][1]["content"]
+                    if "Titie" in user_msg:
+                        return _FakeResp("Title: Approved Purchase Order")
+                    if "Handwr1tten" in user_msg:
+                        return _FakeResp("Handwritten Note: Order #8841 approved.")
+                    if "to ipralistic" in user_msg.lower():
+                        return _FakeResp("To idealistic handwritten note.")
+                    if "GARBLED_HALLUCINATION" in user_msg:
+                        return _FakeResp("Too short")
+                    return _FakeResp("Invoice total is due on 2026-12-09.")
+
+                llm_corrector.requests.post = _mock_post
+                fixed = llm_corrector.correct_ocr_text("lnvoice totai is due on 2026-12-09.")
+                assert fixed == "Invoice total is due on 2026-12-09."
+                assert llm_calls[-1]["json"]["temperature"] == 0.0
+                assert llm_calls[-1]["json"]["model"] == "qwen2.5:1.5b"
+
+                # Boilerplate headers and math formulas skip LLM completely
+                llm_calls_before_skip = len(llm_calls)
+                assert llm_corrector.correct_ocr_text("PAGE No.\nDATE / /") == "PAGE No.\nDATE / /"
+                assert llm_corrector.correct_ocr_text("$ f_{0} $") == "$ f_{0} $"
+                assert llm_corrector.correct_ocr_text("π customer-name [σ branch-city = \"Pune\" ∧ (Branch)]") == "π customer-name [σ branch-city = \"Pune\" ∧ (Branch)]"
+                assert len(llm_calls) == llm_calls_before_skip
+
+                # Heading prefix & bullet marker preserved if model omits them; ALL-CAPS normalized cleanly
+                assert llm_corrector._restore_leading_marker("• TO IDEALISTIC TEXT", "TOO IDEALISTIC TEXT") == "• TOO IDEALISTIC TEXT"
+                assert llm_corrector._restore_leading_marker("## WEAKNESSES", "WEAKNESSES") == "## WEAKNESSES"
+                assert llm_corrector.correct_ocr_text("TO IPRALISTIC HANDWRITTEN NOTE.") == "TO IDEALISTIC HANDWRITTEN NOTE."
+
+                rejected = llm_corrector.correct_ocr_text("GARBLED_HALLUCINATION original long text block here")
+                assert rejected == "GARBLED_HALLUCINATION original long text block here"
+
+                # c) Block-level helper skips table/figure blocks and batches prose blocks
+                mixed_blocks = [
+                    {"region_id": 0, "type": "title", "content": "Titie: Approved Purchasc 0rder"},
+                    {"region_id": 1, "type": "table", "content": "<table><tr><td>lnvoice 01</td></tr></table>", "table_data": [["lnvoice 01"]], "table_html": "<table><tr><td>lnvoice 01</td></tr></table>"},
+                    {"region_id": 2, "type": "figure", "content": "[IMAGE_ARTIFACT_TEXT]"},
+                    {"region_id": 3, "type": "text", "content": "Handwr1tten Note: 0rder #8841 appr0ved."},
+                ]
+                corrected_blocks = llm_corrector.correct_ocr_blocks(mixed_blocks)
+                assert corrected_blocks[0]["content"] == "Title: Approved Purchase Order"
+                assert corrected_blocks[1]["content"] == "<table><tr><td>lnvoice 01</td></tr></table>"
+                assert corrected_blocks[1]["table_data"] == [["lnvoice 01"]]
+                assert corrected_blocks[2]["content"] == "[IMAGE_ARTIFACT_TEXT]"
+                assert corrected_blocks[3]["content"] == "Handwritten Note: Order #8841 approved."
+
+                # d) Connection failure degrades gracefully without crashing
+                def _conn_down(*args, **kwargs):
+                    raise llm_corrector.requests.exceptions.ConnectionError("Server offline")
+
+                llm_corrector.requests.post = _conn_down
+                assert llm_corrector.correct_ocr_text("Raw OCR text that stays untouched.") == "Raw OCR text that stays untouched."
+
+                # e) API integration: digital PyMuPDF page skips LLM, while OCR image runs LLM & preserves table
+                llm_calls.clear()
+                llm_corrector.requests.post = _mock_post
+                r_dig_llm = api.extract_pdf(
+                    request=_fake_request("req-dig-llm"),
+                    file=_make_upload("sample_ok.pdf", pdf_ok.read_bytes()),
+                    password=None,
+                    enable_llm_correction=True,
+                )
+                assert r_dig_llm.status_code == 200
+                dig_body = json.loads(r_dig_llm.body)
+                assert dig_body["llm_correction_enabled"] is True
+                assert len(llm_calls) == 0, f"Expected digital PyMuPDF bypass to skip LLM, got {llm_calls}"
+
+                class _GarbledImagePipe:
+                    def predict(self, input, **kwargs):
+                        return [{
+                            "res": {
+                                "parsing_res_list": [
+                                    {"block_label": "text", "block_bbox": [20, 20, 380, 70], "block_content": "lnvoice totai is due on 2026-12-09."},
+                                    {"block_label": "table", "block_bbox": [20, 90, 380, 220], "block_content": "<table><tr><th>Item</th><th>Qty</th></tr><tr><td>Sens0r</td><td>4</td></tr></table>"},
+                                ]
+                            }
+                        }]
+
+                orig_shots2 = api.save_browser_screenshots
+                orig_pipe2 = api.app.state.ocr_pipeline
+                try:
+                    api.save_browser_screenshots = lambda pairs: [dst.write_bytes(b"PNG") for _, dst in pairs if not dst.is_file()]
+                    api.app.state.ocr_pipeline = _GarbledImagePipe()
+                    r_img_llm = api.extract_pdf(
+                        request=_fake_request("req-img-llm"),
+                        file=_make_upload("garbled.png", sample_png.read_bytes()),
+                        password=None,
+                        enable_llm_correction=True,
+                    )
+                    assert r_img_llm.status_code == 200
+                    img_llm_body = json.loads(r_img_llm.body)
+                    assert img_llm_body["llm_correction_enabled"] is True
+                    assert len(llm_calls) == 1
+                    regs = img_llm_body["document"]["pages"][0]["regions"]
+                    assert regs[0]["content"] == "Invoice total is due on 2026-12-09."
+                    assert regs[1]["table_data"][1][0] == "Sens0r"  # table cell left untouched!
+                    assert "Invoice total is due on 2026-12-09." in Path(img_llm_body["outputs"]["extracted_text"]).read_text(encoding="utf-8")
+                finally:
+                    api.save_browser_screenshots = orig_shots2
+                    api.app.state.ocr_pipeline = orig_pipe2
+
+                print("[PASS] LLM OCR post-correction guardrails, table skip, digital-PDF bypass & API wiring work")
+            finally:
+                llm_corrector.requests.post = orig_post
+
+            # 11. Page-chrome / date-time filtering, paragraph reflow, and LLM neighbor context
+            raw_regions = [
+                {"region_id": 0, "order": 0, "type": "header", "column": 1, "bbox": [20, 15, 220, 45], "content": "PAGE No.\nDATE / /"},
+                {"region_id": 1, "order": 1, "type": "header", "column": 1, "bbox": [20, 50, 220, 75], "content": "Tutorial No: 2"},
+                {"region_id": 2, "order": 2, "type": "text", "column": 1, "bbox": [20, 80, 400, 120], "content": "10/12/2026 12:23 PM"},
+                {"region_id": 3, "order": 3, "type": "text", "column": 1, "bbox": [20, 130, 550, 190], "content": "A database can only be accessed\nusing a language that defines\n"},
+                {"region_id": 4, "order": 4, "type": "text", "column": 1, "bbox": [20, 195, 550, 240], "content": "data manipulation operations reliably.\n\n• Supports relational views."},
+                {"region_id": 5, "order": 5, "type": "number", "column": 1, "bbox": [520, 780, 560, 800], "content": "1"},
+                {"region_id": 6, "order": 6, "type": "text", "column": 1, "bbox": [20, 260, 550, 300], "content": "Invoice due date is 2026-12-09 for services rendered."},
+            ]
+            cleaned_regions = layout_sort.clean_and_reflow_regions(raw_regions, page_width=600, page_height=820)
+            cleaned_texts = [r["content"] for r in cleaned_regions]
+            assert "PAGE No." not in "\n".join(cleaned_texts)
+            assert "DATE / /" not in "\n".join(cleaned_texts)
+            assert "10/12/2026 12:23 PM" not in "\n".join(cleaned_texts)
+            assert "1" not in cleaned_texts
+            assert "Tutorial No: 2" in cleaned_texts
+            assert "Invoice due date is 2026-12-09 for services rendered." in cleaned_texts
+            # Wrapped mid-sentence lines across region 3 + region 4 merged smoothly, while keeping bullet separate
+            assert any("using a language that defines data manipulation operations reliably.\n\n• Supports relational views." in t for t in cleaned_texts), cleaned_texts
+
+            # Verify digital PDF PyMuPDF paragraph gap vs wrapped line unwrapping
+            para_pdf = tmp_dir / "reflow_digital.pdf"
+            rdoc = fitz.open()
+            rp = rdoc.new_page()
+            rp.insert_text((50, 60), "This is a long sentence that wraps across")
+            rp.insert_text((50, 74), "two lines cleanly without breaking.")
+            rp.insert_text((50, 110), "This is a second paragraph below a gap.")
+            rdoc.save(str(para_pdf))
+            rdoc.close()
+            extracted_reflow = pdf_extractor.process_pdf(para_pdf, _DummyPipeline(), tmp_dir, interactive=False)
+            reflow_regs = extracted_reflow["pages"][0]["regions"]
+            joined_para = "\n\n".join(r["content"] for r in reflow_regs)
+            assert "This is a long sentence that wraps across two lines cleanly without breaking." in reflow_regs[0]["content"], repr(reflow_regs)
+            assert "\n\nThis is a second paragraph below a gap." in joined_para, repr(joined_para)
+
+            # Verify LLM corrector sends read-only neighboring context in system prompt
+            ctx_calls = []
+            orig_post2 = llm_corrector.requests.post
+            try:
+                def _ctx_mock(url, json=None, timeout=None):
+                    ctx_calls.append(json["messages"])
+                    user_in = json["messages"][1]["content"]
+                    return SimpleNamespace(
+                        raise_for_status=lambda: None,
+                        json=lambda: {"choices": [{"message": {"content": user_in.replace("desuiption", "description")}}]},
+                    )
+
+                llm_corrector.requests.post = _ctx_mock
+                out_ctx = llm_corrector.correct_ocr_blocks(
+                    [
+                        {"region_id": 0, "type": "title", "content": "Rule 4: Active Online Catalog Rule"},
+                        {"region_id": 1, "type": "text", "content": "the structure desuiption of the entire database must be"},
+                        {"region_id": 2, "type": "text", "content": "stored cleanly and queried by authorized users."},
+                    ],
+                    prev_page_tail="Previous page ended cleanly.",
+                )
+                assert out_ctx[1]["content"] == "the structure description of the entire database must be"
+                sys_msg_mid = ctx_calls[1][0]["content"]
+                assert "Previous:" in sys_msg_mid and "Rule 4: Active Online Catalog Rule" in sys_msg_mid
+                assert "Next:" in sys_msg_mid and "stored cleanly" in sys_msg_mid
+                assert "Previous:" not in ctx_calls[0][0]["content"]
+                assert llm_corrector._strip_echoed_prefix(
+                    "having linear syntax operations.",
+                    "can only be accessed using a language having linear syntax operations.",
+                    "A database can only be accessed using a language.",
+                ) == "having linear syntax operations."
+            finally:
+                llm_corrector.requests.post = orig_post2
+            print("[PASS] Page-chrome/date-time filtering, paragraph reflow, and LLM neighbor context work")
+
+            print("\nALL 11 OBSERVABILITY, RECOVERY, IMAGE, LLM & PARAGRAPH TESTS PASSED!")
         finally:
             api.OUT_DIR = orig_out
             api.LOG_PATH = orig_log

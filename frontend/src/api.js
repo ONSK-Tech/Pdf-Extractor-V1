@@ -10,7 +10,31 @@ export async function readHealth(signal) {
     throw new Error('Extraction server unavailable');
   }
   return data;
+}
 
+export async function readLanguages(signal) {
+  const response = await fetch(apiUrl('/languages'), { signal, cache: 'no-store' });
+  if (!response.ok) {
+    throw new Error('Could not load translation languages');
+  }
+  return response.json();
+}
+
+export async function listExtractions(signal) {
+  const response = await fetch(apiUrl('/extractions'), { signal, cache: 'no-store' });
+  if (!response.ok) {
+    throw new Error('Could not load saved extractions');
+  }
+  return response.json();
+}
+
+export async function loadExtraction(extractionId, signal) {
+  const response = await fetch(apiUrl(`/extractions/${encodeURIComponent(extractionId)}`), { signal, cache: 'no-store' });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not open saved extraction.');
+  }
+  return data;
 }
 
 export async function inspectPdf(file, signal) {
@@ -24,10 +48,15 @@ export async function inspectPdf(file, signal) {
   return data;
 }
 
-export async function extractPdf(file, password, onProgress, stopSignal) {
+export async function extractPdf(file, password, onProgress, stopSignal, options = {}) {
   const body = new FormData();
   body.set('file', file);
   if (password) body.set('password', password);
+  body.set('enable_llm_correction', String(Boolean(options?.enableLlmCorrection)));
+  if (options?.targetLanguage) {
+    body.set('target_language', String(options.targetLanguage));
+    body.set('source_language', String(options?.sourceLanguage || 'auto'));
+  }
 
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
   body.set('progress_token', token);
@@ -82,6 +111,33 @@ export async function extractPdf(file, password, onProgress, stopSignal) {
   }
   if (!['success', 'skipped', 'stopped'].includes(data.status)) {
     throw new Error('The OCR server returned an unexpected response.');
+  }
+  return data;
+}
+
+export async function translateExtraction({ extractionId, targetLanguage, sourceLanguage = 'auto' }, signal) {
+  let response;
+  try {
+    response = await fetch(apiUrl('/translate'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        extraction_id: extractionId,
+        target_language: targetLanguage,
+        source_language: sourceLanguage || 'auto',
+      }),
+      signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    throw new Error('Could not reach the translation endpoint. Check that the backend is running.');
+  }
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    const message = typeof data?.detail === 'string' ? data.detail
+      : 'Translation failed. Check installed offline translation models.';
+    const reference = data?.request_id || response.headers.get('X-Request-ID');
+    throw new Error(reference ? `${message} (Request ${reference})` : message);
   }
   return data;
 }

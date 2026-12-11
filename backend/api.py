@@ -5,9 +5,13 @@ Endpoints:
     GET  /                       → basic server status
     GET  /workspace              → bundled React/Vite frontend (when built)
     GET  /health                 → deep VLM + storage health check (optional ?recover=true)
+    GET  /languages              → available offline translation models & pairs
+    GET  /extractions            → list saved extraction folders for quick reload/translation
+    GET  /extractions/{id}       → load a cached extraction without re-running OCR
     POST /inspect                → fast preflight PDF check (page count + encryption flag)
     GET  /progress/{token}       → live per-page extraction progress for active uploads
-    POST /extract                → upload a PDF file with optional password & progress_token
+    POST /extract                → upload a PDF or image with optional password & translation
+    POST /translate              → translate a cached extraction_NNN offline without re-running OCR
     GET  /downloads/{file_path}  → download generated TXT/JSON/Excel/DOCX/PDF/PNG/ZIP exports
     GET  /diagnostics/logs       → recent events, error logs, llama-server log tail & failed jobs
     POST /feedback               → report wrong extraction linked to a request_id
@@ -48,6 +52,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+# Pre-load translator (CTranslate2) before VLM/Paddle imports for Windows DLL compatibility
+from translator import (
+    TranslationUnavailableError,
+    get_translation_capabilities,
+    normalize_lang_code,
+    translate_document,
+)
 # Reuse existing OCR processing functions — no second implementation
 from vlm_server import (
     create_ocr_pipeline,
@@ -105,8 +116,11 @@ def _compute_progress_fraction(phase: str, completed_pages: int, total_pages: in
         return round(min(0.86, max(0.08, 0.08 + 0.78 * ratio)), 3)
     if phase == "layout":
         return 0.88
+    if phase == "translating":
+        ratio = (completed_pages / total_pages) if total_pages > 0 else 0.0
+        return round(min(0.93, max(0.88, 0.88 + 0.05 * ratio)), 3)
     if phase == "exporting":
-        return 0.92
+        return 0.94
     if phase == "finalizing":
         return 0.97
     return 0.0
@@ -176,6 +190,12 @@ class FeedbackRequest(BaseModel):
     issue_type: str = Field(..., min_length=1, description="Short category, e.g. wrong_text, missed_table, layout_order, handwriting_error")
     page_number: Optional[int] = Field(default=None, ge=1, description="1-based page number where the issue occurred")
     notes: str = Field(default="", description="Operator or user notes describing the mistake")
+
+
+class TranslateRequest(BaseModel):
+    extraction_id: str = Field(..., min_length=1, description="Existing extraction folder ID, e.g. extraction_001")
+    target_language: str = Field(..., min_length=1, description="Target ISO language code, e.g. 'en', 'pt', 'hi'")
+    source_language: str = Field(default="auto", description="Source ISO language code or 'auto'")
 
 
 def _parse_cors_origins() -> list[str]:
@@ -278,29 +298,54 @@ def _log_status(filename: str, level: str, message: str):
         pass
 
 
-def _process_and_build_response(
+def _parse_bool_form(value: object, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
+def _clean_lang_param(value: object, default: str = "") -> str:
+    """Safely parse optional Form/Query language string parameters (handles FastAPI Form defaults)."""
+    if not isinstance(value, str):
+        return default
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() in ("string", "none", "null", "original"):
+        return default
+    return normalize_lang_code(cleaned)
+
+
+def _export_document_bundle(
     filename: str,
     document: dict,
+    target_dir: Path,
+    url_prefix: str,
     request_start: Optional[float] = None,
     request_id: Optional[str] = None,
+    mirror_top_txt: bool = False,
 ) -> dict:
-    """Write text, HTML gallery, table PNGs, Excel workbooks, JSON, and format API response."""
+    """Write HTML gallery, table PNGs, Excel, TXT, JSON, DOCX, PDF, and ZIP for one document."""
     document["filename"] = filename
     pdf_stem = Path(filename).stem
     documents = [document]
-
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = create_extraction_output_dir(OUT_DIR)
+    target_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Write HTML gallery (index.html + one HTML file per table)
     html_start = time.perf_counter()
-    _, table_dir, table_count = write_html_outputs(documents, job_dir)
+    _, table_dir, table_count = write_html_outputs(documents, target_dir)
     html_seconds = time.perf_counter() - html_start
     print(f"HTML gallery written. Tables found: {table_count}")
 
     # 2. Write Excel workbook (one sheet per distinct table, multi-page merged)
     excel_start = time.perf_counter()
-    excel_files = export_documents_tables_to_excel(documents, job_dir)
+    excel_files = export_documents_tables_to_excel(documents, target_dir)
     excel_seconds = time.perf_counter() - excel_start
     excel_paths = [str(p) for p in excel_files]
 
@@ -343,7 +388,11 @@ def _process_and_build_response(
     total_api_seconds = (
         time.perf_counter() - request_start
         if request_start is not None
-        else document.get("timings", {}).get("processing_seconds", 0.0) + html_seconds + excel_seconds + screenshot_seconds
+        else document.get("timings", {}).get("processing_seconds", 0.0)
+        + document.get("timings", {}).get("translation_seconds", 0.0)
+        + html_seconds
+        + excel_seconds
+        + screenshot_seconds
     )
 
     extra_timings = {
@@ -353,11 +402,11 @@ def _process_and_build_response(
         "Total Request": total_api_seconds,
     }
 
-    # 4. Write extracted_text.txt into this extraction's folder and mirror latest to OUT_DIR
+    # 4. Write extracted_text.txt into this bundle folder and optionally mirror latest to OUT_DIR
     extracted_text = format_extracted_text(documents, extra_timings=extra_timings)
-    extracted_text_path = job_dir / "extracted_text.txt"
+    extracted_text_path = target_dir / "extracted_text.txt"
     extracted_text_path.write_text(extracted_text, encoding="utf-8")
-    if job_dir != OUT_DIR:
+    if mirror_top_txt and target_dir != OUT_DIR:
         (OUT_DIR / "extracted_text.txt").write_text(extracted_text, encoding="utf-8")
     print(f"Saved: {extracted_text_path}")
 
@@ -367,7 +416,7 @@ def _process_and_build_response(
         for p in d.get("pages", []):
             p.pop("_comparison", None)
 
-    structured_json_path = job_dir / "structured_output.json"
+    structured_json_path = target_dir / "structured_output.json"
     json_start = time.perf_counter()
     performance_info = {
         "html_generation_seconds": round(html_seconds, 2),
@@ -397,58 +446,53 @@ def _process_and_build_response(
         "total_api_seconds": round(total_api_seconds, 2),
     })
 
-    quality = inspect_extraction_quality(document, screenshot_errors=screenshot_errors)
-    if quality["warnings"]:
-        summary_msgs = "; ".join(w["message"] for w in quality["warnings"][:5])
-        _log_status(filename, "WARNING", f"[{request_id or '-'}] Quality alerts: {summary_msgs}")
-
     # 6. Build Word (.docx), searchable PDF (.pdf), HTML gallery ZIP + download descriptors
     docx_path: Optional[Path] = None
     try:
-        docx_path = export_document_to_docx(document, job_dir / f"{pdf_stem}_extracted.docx")
+        docx_path = export_document_to_docx(document, target_dir / f"{pdf_stem}_extracted.docx")
     except Exception as exc:
         _log_status(filename, "WARNING", f"[{request_id or '-'}] DOCX export skipped: {exc}")
 
     report_pdf_path: Optional[Path] = None
     try:
-        report_pdf_path = export_document_to_pdf_report(document, job_dir / f"{pdf_stem}_extracted.pdf")
+        report_pdf_path = export_document_to_pdf_report(document, target_dir / f"{pdf_stem}_extracted.pdf")
     except Exception as exc:
         _log_status(filename, "WARNING", f"[{request_id or '-'}] PDF report export skipped: {exc}")
 
     gallery_zip_path: Optional[Path] = None
     if table_count > 0 and table_dir.is_dir():
         zip_name = f"{pdf_stem}_table_html.zip"
-        candidate_zip = job_dir / zip_name
+        candidate_zip = target_dir / zip_name
         with zipfile.ZipFile(candidate_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for item in sorted(table_dir.iterdir()):
                 if item.is_file():
                     zf.write(item, arcname=item.name)
         gallery_zip_path = candidate_zip
 
-    job_slug = quote(job_dir.name)
+    prefix = url_prefix.strip("/")
     downloads = []
     if docx_path is not None and docx_path.is_file():
         downloads.append({
             "kind": "Word",
             "filename": docx_path.name,
-            "path": f"/downloads/{job_slug}/{quote(docx_path.name)}",
+            "path": f"/downloads/{prefix}/{quote(docx_path.name)}",
         })
     if report_pdf_path is not None and report_pdf_path.is_file():
         downloads.append({
             "kind": "PDF",
             "filename": report_pdf_path.name,
-            "path": f"/downloads/{job_slug}/{quote(report_pdf_path.name)}",
+            "path": f"/downloads/{prefix}/{quote(report_pdf_path.name)}",
         })
     downloads.extend([
         {
             "kind": "Text",
             "filename": extracted_text_path.name,
-            "path": f"/downloads/{job_slug}/{quote(extracted_text_path.name)}",
+            "path": f"/downloads/{prefix}/{quote(extracted_text_path.name)}",
         },
         {
             "kind": "JSON",
             "filename": structured_json_path.name,
-            "path": f"/downloads/{job_slug}/{quote(structured_json_path.name)}",
+            "path": f"/downloads/{prefix}/{quote(structured_json_path.name)}",
         },
     ])
     for excel_path in excel_files:
@@ -456,58 +500,33 @@ def _process_and_build_response(
         downloads.append({
             "kind": "Excel",
             "filename": ep.name,
-            "path": f"/downloads/{job_slug}/excel/{quote(ep.name)}",
+            "path": f"/downloads/{prefix}/excel/{quote(ep.name)}",
         })
     if gallery_zip_path is not None and gallery_zip_path.is_file():
         downloads.append({
             "kind": "HTML gallery",
             "filename": gallery_zip_path.name,
-            "path": f"/downloads/{job_slug}/{quote(gallery_zip_path.name)}",
+            "path": f"/downloads/{prefix}/{quote(gallery_zip_path.name)}",
         })
     for shot in screenshots:
         sp = Path(shot)
         downloads.append({
             "kind": "Image",
             "filename": sp.name,
-            "path": f"/downloads/{job_slug}/table_html/{quote(sp.name)}",
+            "path": f"/downloads/{prefix}/table_html/{quote(sp.name)}",
         })
 
-    # 7. Print timing breakdown to API terminal
-    print("\n" + "=" * 58)
-    print("PERFORMANCE TIMINGS (API)")
-    print("=" * 58)
-    if request_id:
-        print(f"Request ID     : {request_id}")
-    print(f"File           : {filename}")
-    print(f"VL Backend     : {get_active_vl_backend()}")
-    print(f"Total Request  : {total_api_seconds:.2f}s")
-    print(f"PDF Loading    : {doc_timings.get('pdf_loading_seconds', 0):.2f}s")
-    print(f"Preprocessing  : {doc_timings.get('total_preprocessing_seconds', 0):.2f}s")
-    print(f"OCR Inference  : {doc_timings.get('total_inference_seconds', 0):.2f}s")
-    print(f"HTML / Excel   : {html_seconds:.2f}s / {excel_seconds:.2f}s")
-    print(f"Screenshots    : {screenshot_seconds:.2f}s")
-    print("=" * 58)
-
-    # 8. Build response dict
-    response_data = {
-        "status": "success",
-        "request_id": request_id,
-        "filename": filename,
-        "model": "PaddleOCR-VL 1.5",
-        "vl_backend": get_active_vl_backend(),
-        "summary": {
-            "page_count": document.get("page_count", len(document.get("pages", []))),
-            "region_count": sum(len(page.get("regions", [])) for page in document.get("pages", [])),
-            "table_count": table_count,
-            "excel_workbook_count": len(excel_files),
-            "timings": doc_timings,
-        },
-        "diagnostics": {
-            "request_id": request_id,
-            "extraction_id": job_dir.name,
-            "extraction_dir": str(job_dir),
-            **quality,
-        },
+    return {
+        "table_count": table_count,
+        "excel_files": excel_files,
+        "excel_paths": excel_paths,
+        "screenshots": screenshots,
+        "screenshot_errors": screenshot_errors,
+        "html_seconds": html_seconds,
+        "excel_seconds": excel_seconds,
+        "screenshot_seconds": screenshot_seconds,
+        "total_api_seconds": total_api_seconds,
+        "doc_timings": doc_timings,
         "downloads": downloads,
         "outputs": {
             "extracted_text": str(extracted_text_path),
@@ -520,8 +539,117 @@ def _process_and_build_response(
             "screenshot_errors": screenshot_errors,
             "excel_tables": excel_paths,
         },
-        "document": document,
     }
+
+
+def _process_and_build_response(
+    filename: str,
+    document: dict,
+    request_start: Optional[float] = None,
+    request_id: Optional[str] = None,
+    llm_correction_enabled: bool = False,
+    target_language: str = "",
+    source_language: str = "auto",
+    progress_callback=None,
+    progress_token: Optional[str] = None,
+) -> dict:
+    """Write artifacts (plus optional translated bundle) and format API response."""
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = create_extraction_output_dir(OUT_DIR)
+    job_slug = quote(job_dir.name)
+    total_doc_pages = int(document.get("page_count", len(document.get("pages", []))) or 0)
+
+    # Always write base OCR extraction artifacts so future /translate calls have clean source text
+    _set_progress(progress_token, "exporting", total_doc_pages, total_doc_pages)
+    orig_bundle = _export_document_bundle(
+        filename=filename,
+        document=document,
+        target_dir=job_dir,
+        url_prefix=job_slug,
+        request_start=request_start,
+        request_id=request_id,
+        mirror_top_txt=True,
+    )
+    quality = inspect_extraction_quality(document, screenshot_errors=orig_bundle["screenshot_errors"])
+    if quality["warnings"]:
+        summary_msgs = "; ".join(w["message"] for w in quality["warnings"][:5])
+        _log_status(filename, "WARNING", f"[{request_id or '-'}] Quality alerts: {summary_msgs}")
+
+    active_doc = document
+    active_bundle = orig_bundle
+    original_downloads = None
+    translation_meta = None
+
+    if target_language:
+        trans_dir = job_dir / "translations" / target_language
+        _set_progress(progress_token, "translating", 0, total_doc_pages)
+        active_doc = translate_document(
+            document,
+            target_language=target_language,
+            source_language=source_language or "auto",
+            progress_callback=progress_callback,
+        )
+        translation_meta = active_doc.get("translation")
+        _set_progress(progress_token, "exporting", total_doc_pages, total_doc_pages)
+        trans_slug = f"{job_slug}/translations/{quote(target_language)}"
+        active_bundle = _export_document_bundle(
+            filename=filename,
+            document=active_doc,
+            target_dir=trans_dir,
+            url_prefix=trans_slug,
+            request_start=request_start,
+            request_id=request_id,
+            mirror_top_txt=False,
+        )
+        original_downloads = orig_bundle["downloads"]
+
+    doc_timings = active_bundle["doc_timings"]
+
+    # Print timing breakdown to API terminal
+    print("\n" + "=" * 58)
+    print("PERFORMANCE TIMINGS (API)")
+    print("=" * 58)
+    if request_id:
+        print(f"Request ID     : {request_id}")
+    print(f"File           : {filename}")
+    print(f"VL Backend     : {get_active_vl_backend()}")
+    if translation_meta:
+        print(f"Translation    : {translation_meta.get('source_language')} -> {translation_meta.get('target_language')} ({translation_meta.get('translation_seconds', 0):.2f}s)")
+    print(f"Total Request  : {active_bundle['total_api_seconds']:.2f}s")
+    print(f"PDF Loading    : {doc_timings.get('pdf_loading_seconds', 0):.2f}s")
+    print(f"Preprocessing  : {doc_timings.get('total_preprocessing_seconds', 0):.2f}s")
+    print(f"OCR Inference  : {doc_timings.get('total_inference_seconds', 0):.2f}s")
+    print(f"HTML / Excel   : {active_bundle['html_seconds']:.2f}s / {active_bundle['excel_seconds']:.2f}s")
+    print(f"Screenshots    : {active_bundle['screenshot_seconds']:.2f}s")
+    print("=" * 58)
+
+    response_data = {
+        "status": "success",
+        "request_id": request_id,
+        "filename": filename,
+        "model": "PaddleOCR-VL 1.5",
+        "vl_backend": get_active_vl_backend(),
+        "llm_correction_enabled": bool(llm_correction_enabled),
+        "translation": translation_meta,
+        "summary": {
+            "page_count": active_doc.get("page_count", len(active_doc.get("pages", []))),
+            "region_count": sum(len(page.get("regions", [])) for page in active_doc.get("pages", [])),
+            "table_count": active_bundle["table_count"],
+            "excel_workbook_count": len(active_bundle["excel_files"]),
+            "timings": doc_timings,
+        },
+        "diagnostics": {
+            "request_id": request_id,
+            "extraction_id": job_dir.name,
+            "extraction_dir": str(job_dir),
+            **quality,
+        },
+        "downloads": active_bundle["downloads"],
+        "outputs": active_bundle["outputs"],
+        "document": active_doc,
+    }
+    if original_downloads is not None:
+        response_data["original_downloads"] = original_downloads
     return response_data
 
 
@@ -637,6 +765,205 @@ def health_check(
         "vlm": vlm_status,
     }
     return JSONResponse(status_code=200 if healthy else 503, content=payload)
+
+
+@app.get("/languages", summary="List available offline translation models and supported language pairs")
+def list_languages():
+    return get_translation_capabilities()
+
+
+def _collect_existing_downloads(job_dir: Path, url_prefix: str, filename: str) -> list[dict]:
+    pdf_stem = Path(filename).stem
+    prefix = url_prefix.strip("/")
+    downloads: list[dict] = []
+    candidates = [
+        ("Word", job_dir / f"{pdf_stem}_extracted.docx", f"/downloads/{prefix}/{quote(pdf_stem + '_extracted.docx')}"),
+        ("PDF", job_dir / f"{pdf_stem}_extracted.pdf", f"/downloads/{prefix}/{quote(pdf_stem + '_extracted.pdf')}"),
+        ("Text", job_dir / "extracted_text.txt", f"/downloads/{prefix}/extracted_text.txt"),
+        ("JSON", job_dir / "structured_output.json", f"/downloads/{prefix}/structured_output.json"),
+    ]
+    for kind, path_obj, url_path in candidates:
+        if path_obj.is_file():
+            downloads.append({"kind": kind, "filename": path_obj.name, "path": url_path})
+    excel_dir = job_dir / "excel"
+    if excel_dir.is_dir():
+        for xl in sorted(excel_dir.glob("*.xlsx")):
+            downloads.append({"kind": "Excel", "filename": xl.name, "path": f"/downloads/{prefix}/excel/{quote(xl.name)}"})
+    zip_path = job_dir / f"{pdf_stem}_table_html.zip"
+    if zip_path.is_file():
+        downloads.append({"kind": "HTML gallery", "filename": zip_path.name, "path": f"/downloads/{prefix}/{quote(zip_path.name)}"})
+    return downloads
+
+
+@app.get("/extractions", summary="List recent saved extraction folders")
+def list_extractions(limit: int = Query(default=25, ge=1, le=100)):
+    base_dir = OUT_DIR.resolve()
+    items: list[dict] = []
+    if not base_dir.is_dir():
+        return {"extractions": []}
+
+    folders = [
+        d for d in base_dir.iterdir()
+        if d.is_dir() and d.name.startswith("extraction_") and (d / "structured_output.json").is_file()
+    ]
+    folders.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for folder in folders[:limit]:
+        try:
+            data = json.loads((folder / "structured_output.json").read_text(encoding="utf-8"))
+            docs = data.get("documents") or []
+            if not docs:
+                continue
+            doc0 = docs[0]
+            pages = doc0.get("pages") or []
+            trans_dir = folder / "translations"
+            trans_langs = sorted(d.name for d in trans_dir.iterdir() if d.is_dir()) if trans_dir.is_dir() else []
+            items.append({
+                "extraction_id": folder.name,
+                "filename": doc0.get("filename") or folder.name,
+                "page_count": int(doc0.get("page_count") or len(pages)),
+                "table_count": sum(1 for p in pages for r in p.get("regions", []) if r.get("type") == "table"),
+                "started_at": (data.get("run") or {}).get("started_at"),
+                "translations": trans_langs,
+            })
+        except Exception:
+            continue
+    return {"extractions": items}
+
+
+@app.get("/extractions/{extraction_id}", summary="Load an existing cached extraction without re-running OCR")
+def load_saved_extraction(extraction_id: str, request: Request):
+    request_id = getattr(request.state, "request_id", None) or new_request_id()
+    base_dir = OUT_DIR.resolve()
+    clean_id = extraction_id.strip().strip("/\\")
+    if not clean_id or clean_id in _BLOCKED_DOWNLOAD_ROOTS or "/" in clean_id or "\\" in clean_id:
+        raise HTTPException(status_code=400, detail="Invalid extraction_id.")
+
+    job_dir = _safe_resolve_under(base_dir, clean_id)
+    json_path = job_dir / "structured_output.json"
+    if not job_dir.is_dir() or not json_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Cached extraction '{clean_id}' was not found.")
+
+    structured = json.loads(json_path.read_text(encoding="utf-8"))
+    docs = structured.get("documents") or []
+    if not docs:
+        raise HTTPException(status_code=400, detail=f"Extraction '{clean_id}' contains no documents.")
+    doc = docs[0]
+    filename = str(doc.get("filename") or clean_id)
+    pages = doc.get("pages") or []
+    quality = inspect_extraction_quality(doc)
+    downloads = _collect_existing_downloads(job_dir, quote(job_dir.name), filename)
+
+    return JSONResponse(content=to_builtin({
+        "status": "success",
+        "request_id": request_id,
+        "extraction_id": job_dir.name,
+        "filename": filename,
+        "model": (structured.get("run") or {}).get("model", "PaddleOCR-VL 1.5"),
+        "translation": doc.get("translation"),
+        "summary": {
+            "page_count": int(doc.get("page_count") or len(pages)),
+            "region_count": sum(len(p.get("regions", [])) for p in pages),
+            "table_count": sum(1 for p in pages for r in p.get("regions", []) if r.get("type") == "table"),
+            "timings": doc.get("timings") or {},
+        },
+        "diagnostics": {
+            "request_id": request_id,
+            "extraction_id": job_dir.name,
+            "extraction_dir": str(job_dir),
+            **quality,
+        },
+        "downloads": downloads,
+        "document": doc,
+    }))
+
+
+@app.post("/translate", summary="Translate an existing extraction folder offline without re-running OCR")
+def translate_existing_extraction(payload: TranslateRequest, request: Request):
+    request_id = getattr(request.state, "request_id", None) or new_request_id()
+    t_start = time.perf_counter()
+    base_dir = OUT_DIR.resolve()
+    clean_id = payload.extraction_id.strip().strip("/\\")
+    if not clean_id or clean_id in _BLOCKED_DOWNLOAD_ROOTS or "/" in clean_id or "\\" in clean_id:
+        raise HTTPException(status_code=400, detail="Invalid extraction_id.")
+
+    job_dir = _safe_resolve_under(base_dir, clean_id)
+    json_path = job_dir / "structured_output.json"
+    if not job_dir.is_dir() or not json_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Cached extraction '{clean_id}' was not found.")
+
+    tgt_lang = _clean_lang_param(payload.target_language)
+    src_lang = _clean_lang_param(payload.source_language, default="auto") or "auto"
+    if not tgt_lang:
+        raise HTTPException(status_code=400, detail="A valid target_language is required.")
+
+    try:
+        structured = json.loads(json_path.read_text(encoding="utf-8"))
+        docs = structured.get("documents") or []
+        if not docs:
+            raise HTTPException(status_code=400, detail=f"Extraction '{clean_id}' contains no documents to translate.")
+        base_doc = docs[0]
+        filename = str(base_doc.get("filename") or clean_id)
+
+        translated_doc = translate_document(
+            base_doc,
+            target_language=tgt_lang,
+            source_language=src_lang,
+        )
+        translation_meta = translated_doc.get("translation") or {}
+        trans_dir = job_dir / "translations" / tgt_lang
+        trans_slug = f"{quote(job_dir.name)}/translations/{quote(tgt_lang)}"
+        bundle = _export_document_bundle(
+            filename=filename,
+            document=translated_doc,
+            target_dir=trans_dir,
+            url_prefix=trans_slug,
+            request_start=t_start,
+            request_id=request_id,
+            mirror_top_txt=False,
+        )
+        quality = inspect_extraction_quality(translated_doc, screenshot_errors=bundle["screenshot_errors"])
+        record_api_event(OUT_DIR, {
+            "request_id": request_id,
+            "extraction_id": job_dir.name,
+            "filename": filename,
+            "level": "INFO",
+            "stage": "translation",
+            "status": "success",
+            "source_language": translation_meta.get("source_language"),
+            "target_language": translation_meta.get("target_language"),
+            "engine": translation_meta.get("engine"),
+            "total_seconds": round(time.perf_counter() - t_start, 2),
+        })
+        return JSONResponse(content=to_builtin({
+            "status": "success",
+            "request_id": request_id,
+            "extraction_id": job_dir.name,
+            "filename": filename,
+            "translation": translation_meta,
+            "summary": {
+                "page_count": translated_doc.get("page_count", len(translated_doc.get("pages", []))),
+                "region_count": sum(len(page.get("regions", [])) for page in translated_doc.get("pages", [])),
+                "table_count": bundle["table_count"],
+                "excel_workbook_count": len(bundle["excel_files"]),
+                "timings": bundle["doc_timings"],
+            },
+            "diagnostics": {
+                "request_id": request_id,
+                "extraction_id": job_dir.name,
+                "extraction_dir": str(job_dir),
+                **quality,
+            },
+            "downloads": bundle["downloads"],
+            "outputs": bundle["outputs"],
+            "document": translated_doc,
+        }))
+    except TranslationUnavailableError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _log_status(clean_id, "ERROR", f"[{request_id}] Translation failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"Translation failed: {exc}")
 
 
 @app.get("/diagnostics/logs", summary="Inspect recent extraction events, errors, VLM logs & failed jobs")
@@ -759,12 +1086,43 @@ def extract_pdf(
     file: UploadFile = File(..., description="PDF or image file to process"),
     password: Optional[str] = Form(default=None, description="Password if PDF is protected (leave blank to skip)"),
     progress_token: Optional[str] = Form(default=None, description="Optional client progress polling token"),
+    enable_llm_correction: bool = Form(
+        default=False,
+        description="Run optional local LLM post-correction on OCR prose text (slower on CPU)",
+    ),
+    target_language: Optional[str] = Form(
+        default=None,
+        description="Optional target language code (e.g. 'en', 'pt', 'hi') for offline translation after OCR",
+    ),
+    source_language: str = Form(
+        default="auto",
+        description="Source language code or 'auto' for automatic detection",
+    ),
 ):
     """Single, simple endpoint to extract a PDF or image with request-level tracing and diagnostics."""
     request_id = getattr(request.state, "request_id", None) or new_request_id()
+    llm_correction_enabled = _parse_bool_form(enable_llm_correction, default=False)
+    clean_target_lang = _clean_lang_param(target_language)
+    clean_source_lang = _clean_lang_param(source_language, default="auto") or "auto"
     filename = file.filename or "uploaded.pdf"
     stage = "upload_validation"
     _set_progress(progress_token, "opening", 0, 0)
+
+    if clean_target_lang:
+        caps = get_translation_capabilities()
+        supported_targets = {item["code"] for item in caps.get("target_languages", [])}
+        if clean_target_lang not in supported_targets:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": (
+                        f"Offline translation to '{clean_target_lang}' is not installed. "
+                        "Run `python setup_translation_models.py` in backend/ first."
+                    ),
+                    "request_id": request_id,
+                    "stage": "translation_validation",
+                },
+            )
 
     supported, suffix = _is_supported_upload(file.filename)
     if not supported:
@@ -959,6 +1317,8 @@ def extract_pdf(
                     )
                 if progress_token and "cancel_check" in proc_params:
                     extract_kwargs["cancel_check"] = lambda: _is_stop_requested(progress_token)
+                if "enable_llm_correction" in proc_params:
+                    extract_kwargs["enable_llm_correction"] = llm_correction_enabled
                 document = process_pdf(
                     pdf_path,
                     app.state.ocr_pipeline,
@@ -976,15 +1336,30 @@ def extract_pdf(
             if _is_stop_requested(progress_token):
                 raise ExtractionStoppedError("Extraction stopped by user.")
 
-            # 5. Build and return structured response
+            # 5. Build and return structured response (with optional offline translation)
             stage = "export_formatting"
             _set_progress(progress_token, "exporting", total_doc_pages, total_doc_pages)
-            response_data = _process_and_build_response(
-                filename,
-                document,
-                request_start=request_start,
-                request_id=request_id,
-            )
+
+            try:
+                response_data = _process_and_build_response(
+                    filename,
+                    document,
+                    request_start=request_start,
+                    request_id=request_id,
+                    llm_correction_enabled=llm_correction_enabled,
+                    target_language=clean_target_lang,
+                    source_language=clean_source_lang,
+                    progress_callback=(
+                        (lambda done, tot: _set_progress(progress_token, "translating", done, tot))
+                        if clean_target_lang
+                        else None
+                    ),
+                    progress_token=progress_token,
+                )
+            except TranslationUnavailableError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
+            stage = "export_formatting"
             _set_progress(progress_token, "finalizing", total_doc_pages, total_doc_pages)
 
             quality = response_data.get("diagnostics", {})
@@ -1013,6 +1388,8 @@ def extract_pdf(
                 "table_count": response_data["summary"]["table_count"],
                 "pymupdf_pages": quality.get("pymupdf_pages", 0),
                 "vlm_pages": quality.get("vlm_pages", 0),
+                "llm_correction_enabled": llm_correction_enabled,
+                "target_language": clean_target_lang or None,
                 "warning_count": len(quality.get("warnings", [])),
                 "total_seconds": round(time.perf_counter() - request_start, 2),
             })

@@ -14,6 +14,14 @@ import warnings
 warnings.filterwarnings("ignore")
 logging.getLogger().setLevel(logging.ERROR)
 
+from translator import (
+    TranslationUnavailableError,
+    detect_language,
+    get_translation_capabilities,
+    translate_batch,
+    translate_document,
+    translate_text,
+)
 from vlm_server import (
     _optimal_cpu_threads,
     _BASE_DIR,
@@ -47,6 +55,8 @@ from layout_sort import (
     detect_columns,
     assign_columns,
     sort_reading_order,
+    clean_and_reflow_regions,
+    reflow_text_lines,
     regions_to_text,
     _GROUPABLE_TEXT_LABELS,
     _boxes_intersect,
@@ -85,6 +95,7 @@ from pdf_extractor import (
     process_pdf_safe,
     log_ocr_event,
 )
+from llm_corrector import correct_ocr_blocks, correct_ocr_text
 from cli import main
 
 __all__ = [
@@ -114,6 +125,8 @@ __all__ = [
     "detect_columns",
     "assign_columns",
     "sort_reading_order",
+    "clean_and_reflow_regions",
+    "reflow_text_lines",
     "regions_to_text",
     "_GROUPABLE_TEXT_LABELS",
     "_boxes_intersect",
@@ -141,6 +154,14 @@ __all__ = [
     "process_pdf",
     "process_pdf_safe",
     "log_ocr_event",
+    "correct_ocr_blocks",
+    "correct_ocr_text",
+    "TranslationUnavailableError",
+    "detect_language",
+    "get_translation_capabilities",
+    "translate_batch",
+    "translate_document",
+    "translate_text",
     "main",
 ]
 

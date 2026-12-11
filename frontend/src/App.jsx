@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Alert, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
-  IconButton, InputAdornment, LinearProgress, MenuItem, Paper, Tab, Tabs,
-  TextField, Tooltip, Typography,
+  FormControlLabel, IconButton, InputAdornment, LinearProgress, MenuItem, Paper,
+  Switch, Tab, Tabs, TextField, ToggleButton, ToggleButtonGroup, Tooltip, Typography,
 } from '@mui/material';
 import ArrowDownwardRounded from '@mui/icons-material/ArrowDownwardRounded';
 import ArrowForwardRounded from '@mui/icons-material/ArrowForwardRounded';
@@ -22,9 +22,10 @@ import RefreshRounded from '@mui/icons-material/RefreshRounded';
 import StopRounded from '@mui/icons-material/StopRounded';
 import TableChartOutlined from '@mui/icons-material/TableChartOutlined';
 import TextSnippetOutlined from '@mui/icons-material/TextSnippetOutlined';
+import TranslateRounded from '@mui/icons-material/TranslateRounded';
 import VisibilityOffOutlined from '@mui/icons-material/VisibilityOffOutlined';
 import VisibilityOutlined from '@mui/icons-material/VisibilityOutlined';
-import { apiUrl, extractPdf, inspectPdf, readHealth } from './api';
+import { apiUrl, extractPdf, inspectPdf, listExtractions, loadExtraction, readHealth, readLanguages, translateExtraction } from './api';
 
 import { finishCompletionSound, prepareCompletionSound } from './completionSound';
 import { droppedFiles, pickedFiles } from './selection';
@@ -56,20 +57,55 @@ function ExportList({ downloads }) {
   </div> : <div className="empty-pane">No downloadable files were returned.</div>;
 }
 
-function Results({ result }) {
+function Results({ result, languageCatalog, onTranslated }) {
   const [tab, setTab] = useState('text');
   const [page, setPage] = useState('all');
   const [copyStatus, setCopyStatus] = useState('');
+  const sourceOptions = languageCatalog?.source_languages || [{ code: 'auto', name: 'Auto-detect' }];
+  const targetOptions = languageCatalog?.target_languages || [];
+  const hasTranslation = Boolean(result.translation?.target_language);
+  const [viewMode, setViewMode] = useState(hasTranslation ? 'translated' : 'original');
+  const [postSource, setPostSource] = useState('auto');
+  const [postTarget, setPostTarget] = useState(() => targetOptions[0]?.code || '');
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState('');
+
+  useEffect(() => {
+    setViewMode(result.translation?.target_language ? 'translated' : 'original');
+  }, [result.translation?.target_language]);
+
+  useEffect(() => {
+    if (!postTarget && targetOptions.length > 0) {
+      setPostTarget(targetOptions[0].code);
+    }
+  }, [postTarget, targetOptions]);
+
+  const showOriginal = hasTranslation && viewMode === 'original';
   const pages = result.document?.pages || [];
   const visible = page === 'all' ? pages : pages.filter((item) => item.page_number === page);
   const textPages = visible.map((item) => ({
     page: item.page_number,
-    text: (item.regions || []).filter((region) => region.type !== 'table' && region.content?.trim())
-      .map((region) => region.content).join('\n\n'),
+    text: (item.regions || [])
+      .filter((region) => {
+        if (region.type === 'table') return false;
+        const raw = String((showOriginal ? (region.original_content ?? region.content) : region.content) || '').trim();
+        if (!raw) return false;
+        if (region.type === 'figure' && (raw === '[IMAGE]' || !raw.replace(/<[^>]+>/g, '').trim())) return false;
+        return true;
+      })
+      .map((region) => (showOriginal ? (region.original_content ?? region.content) : region.content) || '')
+      .filter((txt) => txt.trim())
+      .join('\n\n'),
   }));
   const tables = visible.flatMap((item) => (item.regions || [])
-    .filter((region) => region.type === 'table').map((region) => ({ page: item.page_number, region })));
+    .filter((region) => region.type === 'table').map((region) => ({
+      page: item.page_number,
+      rows: showOriginal ? (region.original_table_data ?? region.table_data) : region.table_data,
+      fallbackText: showOriginal ? (region.original_content ?? region.content) : region.content,
+    })));
+  const activeDownloads = showOriginal && result.original_downloads ? result.original_downloads : (result.downloads || []);
   const emptyPages = result.diagnostics?.empty_pages || [];
+  const extractionId = result.diagnostics?.extraction_id || result.extraction_id;
   const total = result.summary?.timings?.total_api_seconds;
   const metrics = [
     ['Pages', number.format(result.summary?.page_count ?? pages.length)],
@@ -77,6 +113,25 @@ function Results({ result }) {
     ['Tables', number.format(result.summary?.table_count ?? 0)],
     ['Runtime (m:ss)', typeof total === 'number' ? formatDuration(total) : '—'],
   ];
+
+  async function handlePostTranslate() {
+    if (!extractionId || !postTarget || translating) return;
+    setTranslating(true);
+    setTranslateError('');
+    setCopyStatus('');
+    try {
+      const translated = await translateExtraction({
+        extractionId,
+        targetLanguage: postTarget,
+        sourceLanguage: postSource || 'auto',
+      });
+      onTranslated?.(translated);
+    } catch (exc) {
+      setTranslateError(exc.message || 'Translation failed.');
+    } finally {
+      setTranslating(false);
+    }
+  }
 
   async function copyText() {
     try {
@@ -93,13 +148,43 @@ function Results({ result }) {
       <span className="success-icon"><CheckCircleOutlineRounded /></span>
       <div className="row-label"><strong>Extraction complete</strong><span>{result.filename}</span></div>
     </div>
-    {result.request_id && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
-      Request {result.request_id}
+    {(result.request_id || hasTranslation) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
+      {result.request_id ? `Request ${result.request_id}` : ''}
+      {result.llm_correction_enabled ? ' · LLM OCR correction enabled' : ''}
+      {hasTranslation ? ` · Converted ${result.translation.source_language_name || result.translation.source_language} → ${result.translation.target_language_name || result.translation.target_language}` : ''}
     </Typography>}
     {emptyPages.length > 0 && <Alert severity="warning" sx={{ mt: 1.5 }}>
       No content was extracted from {emptyPages.length === 1 ? 'page' : 'pages'} {emptyPages.join(', ')}.
     </Alert>}
     <div className="metrics">{metrics.map(([label, value]) => <div key={label}><strong>{value}</strong><span>{label}</span></div>)}</div>
+    {(hasTranslation || (extractionId && targetOptions.length > 0)) && <div className="translation-bar">
+      {extractionId && targetOptions.length > 0 && <div className="translate-actions">
+        <TextField select size="small" label="From" value={postSource}
+          onChange={(event) => setPostSource(event.target.value)} disabled={translating} sx={{ minWidth: 125 }}>
+          {sourceOptions.map((lang) => <MenuItem key={lang.code} value={lang.code}>{lang.name}</MenuItem>)}
+        </TextField>
+        <TextField select size="small" label="Convert to" value={postTarget}
+          onChange={(event) => setPostTarget(event.target.value)} disabled={translating} sx={{ minWidth: 145 }}>
+          {targetOptions.map((lang) => <MenuItem key={lang.code} value={lang.code}>{lang.name} ({lang.code})</MenuItem>)}
+        </TextField>
+        <Button size="small" variant="contained" disabled={translating || !postTarget}
+          startIcon={translating ? <CircularProgress size={14} color="inherit" /> : <TranslateRounded />}
+          onClick={handlePostTranslate}>
+          {translating ? 'Converting…' : 'Convert'}
+        </Button>
+      </div>}
+      {hasTranslation && <ToggleButtonGroup size="small" exclusive value={viewMode}
+        onChange={(_, val) => { if (val) { setViewMode(val); setCopyStatus(''); } }}
+        aria-label="Language view toggle">
+        <ToggleButton value="translated">
+          Translated ({result.translation.target_language_name || result.translation.target_language})
+        </ToggleButton>
+        <ToggleButton value="original">
+          Original ({result.translation.source_language_name || result.translation.source_language})
+        </ToggleButton>
+      </ToggleButtonGroup>}
+    </div>}
+    {translateError && <Alert severity="error" sx={{ mt: 1 }}>{translateError}</Alert>}
     <Tabs value={tab} onChange={(_, value) => { setTab(value); setCopyStatus(''); }} aria-label="Extraction results"
       variant="scrollable" scrollButtons="auto">
       <Tab label="Text" value="text" id="tab-text" aria-controls="result-panel" />
@@ -124,16 +209,16 @@ function Results({ result }) {
         </article>) : <div className="empty-pane">No pages were returned.</div>}
       </div>}
       {tab === 'tables' && <div className="result-scroll">
-        {tables.length ? tables.map(({ page: pageNumber, region }, index) => <article className="text-page" key={`${pageNumber}-${index}`}>
+        {tables.length ? tables.map(({ page: pageNumber, rows, fallbackText }, index) => <article className="text-page" key={`${pageNumber}-${index}`}>
           <h3>Page {pageNumber} · Table {index + 1}</h3>
-          <div className="table-scroll">{region.table_data?.length
+          <div className="table-scroll">{rows?.length
             ? <table aria-label={`Page ${pageNumber}, table ${index + 1}`}><tbody>
-              {region.table_data.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) =>
+              {rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) =>
                 rowIndex === 0 ? <th key={cellIndex} scope="col">{cell}</th> : <td key={cellIndex}>{cell}</td>)}</tr>)}
-            </tbody></table> : <p>{region.content || 'No table cells were returned.'}</p>}</div>
+            </tbody></table> : <p>{fallbackText || 'No table cells were returned.'}</p>}</div>
         </article>) : <div className="empty-pane">No tables detected on the selected pages.</div>}
       </div>}
-      {tab === 'exports' && <ExportList downloads={(result.downloads || [])
+      {tab === 'exports' && <ExportList downloads={activeDownloads
         .filter((item) => /\.(docx|pdf)$/i.test(item.filename))} />}
     </div>
   </>;
@@ -151,6 +236,12 @@ export default function App() {
   const [elapsed, setElapsed] = useState(0);
   const [password, setPassword] = useState('');
   const [reveal, setReveal] = useState(false);
+  const [llmCorrection, setLlmCorrection] = useState(false);
+  const [languageCatalog, setLanguageCatalog] = useState({ ready: false, target_languages: [], source_languages: [] });
+  const [targetLanguage, setTargetLanguage] = useState('');
+  const [savedExtractions, setSavedExtractions] = useState([]);
+  const [selectedSavedId, setSelectedSavedId] = useState('');
+  const [loadingSaved, setLoadingSaved] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -179,8 +270,35 @@ export default function App() {
       })
       .catch(() => { if (active) setHealth({ status: 'offline' }); })
       .finally(() => window.clearTimeout(timeout));
+    readLanguages(controller.signal)
+      .then((langs) => { if (active && langs) setLanguageCatalog(langs); })
+      .catch(() => {});
+    listExtractions(controller.signal)
+      .then((data) => {
+        if (!active || !data?.extractions) return;
+        setSavedExtractions(data.extractions);
+        setSelectedSavedId((prev) => (
+          prev && data.extractions.some((item) => item.extraction_id === prev) ? prev : ''
+        ));
+      })
+      .catch(() => {});
     return () => { active = false; window.clearTimeout(timeout); controller.abort(); };
   }, [refresh]);
+
+  async function handleLoadSavedExtraction() {
+    if (!selectedSavedId || loadingSaved || busy) return;
+    setLoadingSaved(true);
+    setError('');
+    try {
+      const loaded = await loadExtraction(selectedSavedId);
+      setResults([{ ...loaded, selectionPath: loaded.filename }]);
+      setResultIndex(0);
+    } catch (exc) {
+      setError(exc.message || 'Could not load saved extraction.');
+    } finally {
+      setLoadingSaved(false);
+    }
+  }
 
   useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl.url); }, [previewUrl]);
 
@@ -200,6 +318,7 @@ export default function App() {
     setReveal(false);
     setResults([]);
     setResultIndex(0);
+    setSelectedSavedId('');
     setProgress(null);
     setError('');
     setNotice('');
@@ -246,9 +365,12 @@ export default function App() {
     setNotice('');
     setResults([]);
     setResultIndex(0);
+    setSelectedSavedId('');
     setElapsed(0);
     const started = performance.now();
     const timer = window.setInterval(() => setElapsed((performance.now() - started) / 1000), 250);
+    const useLlmCorrection = Boolean(llmCorrection);
+    const selectedTargetLang = targetLanguage || '';
     const completed = [];
     const issues = [];
     const runPageTotal = hasUnknownCounts ? null : pageTotal;
@@ -273,18 +395,24 @@ export default function App() {
             const total = event.total_pages || item.pages || 0;
             const current = Math.max(0, Math.min(event.completed_pages || 0, total));
             const fraction = Math.min(0.99, Math.max(0, event.fraction ?? 0));
-            const detail = {
+            const baseDetail = {
               opening: 'Opening PDF', waiting: 'Waiting for OCR', reading: 'Reading PDF pages',
               extracting: `${current}/${total} pages processed`, layout: 'Organizing extracted content',
+              translating: `Translating to ${selectedTargetLang.toUpperCase()} (${current}/${total} pages)`,
               exporting: 'Building Word and PDF', finalizing: 'Final checks',
             }[event.phase] || 'Processing PDF';
+            const detail = useLlmCorrection && event.phase === 'extracting'
+              ? `${baseDetail} · LLM correction` : baseDetail;
             shownPercent = Math.max(shownPercent,
               Math.min(99, Math.floor(100 * (completedWork + fraction * fileWork) / totalWork)));
             setProgress({
               value: shownPercent, detail: `${prefix} · ${detail}`,
               extracted: extractedPages + current, total: runPageTotal,
             });
-          }, stop.signal);
+          }, stop.signal, {
+            enableLlmCorrection: useLlmCorrection,
+            targetLanguage: selectedTargetLang,
+          });
           if (response.status === 'stopped') {
             serverStopped = true;
             break;
@@ -429,6 +557,46 @@ export default function App() {
                     {reveal ? <VisibilityOffOutlined fontSize="small" /> : <VisibilityOutlined fontSize="small" />}
                   </IconButton></InputAdornment>,
                 } }} />
+              <div className="llm-option">
+                <Tooltip title="Fixes OCR typos using local LLM (slower on CPU)" arrow placement="top-start">
+                  <FormControlLabel
+                    className="llm-option-toggle"
+                    control={<Switch size="small" checked={llmCorrection} disabled={busy}
+                      onChange={(event) => setLlmCorrection(event.target.checked)}
+                      inputProps={{ 'aria-label': 'LLM OCR Correction' }} />}
+                    label="LLM OCR Correction"
+                  />
+                </Tooltip>
+                <Typography variant="caption" color="text.secondary" className="llm-option-note">
+                  Fixes OCR typos using local LLM (slower on CPU)
+                </Typography>
+              </div>
+              <div className="translate-option">
+                <TextField
+                  select
+                  fullWidth
+                  size="small"
+                  label="Auto-convert on extract (optional)"
+                  value={targetLanguage}
+                  onChange={(event) => setTargetLanguage(event.target.value)}
+                  disabled={busy}
+                  slotProps={{
+                    input: {
+                      startAdornment: <InputAdornment position="start"><TranslateRounded fontSize="small" /></InputAdornment>,
+                    },
+                  }}
+                >
+                  <MenuItem value="">Original (No conversion)</MenuItem>
+                  {(languageCatalog.target_languages || []).map((lang) => (
+                    <MenuItem key={lang.code} value={lang.code}>{lang.name} ({lang.code})</MenuItem>
+                  ))}
+                </TextField>
+                <Typography variant="caption" color="text.secondary" className="llm-option-note">
+                  {(languageCatalog.target_languages || []).length > 0
+                    ? 'Select a language to convert during Extract File, or convert any result on the right'
+                    : 'Run backend setup_translation_models.py to install offline language packs'}
+                </Typography>
+              </div>
               {notice && <Alert severity="warning" className="upload-notice" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{notice}</Alert>}
               {error && <Alert severity="error" className="upload-notice">{error}</Alert>}
             </div>
@@ -456,17 +624,50 @@ export default function App() {
         <Paper component="section" className="panel results-panel" aria-labelledby="results-title" aria-busy={busy}>
           <div className="panel-heading">
             <span className="section-icon"><TextSnippetOutlined /></span>
-            <div><h2 id="results-title">Extraction results</h2><p>Review content and download exports.</p></div>
+            <div><h2 id="results-title">Extraction results</h2><p>Review content, convert languages, and download exports.</p></div>
           </div>
+          {!busy && savedExtractions.length > 0 && <div className="saved-loader">
+            <TextField select size="small" label="Open previous extraction" value={selectedSavedId}
+              onChange={(event) => setSelectedSavedId(event.target.value)} disabled={loadingSaved} sx={{ flex: 1, minWidth: 180 }}>
+              {selectedSavedId && <MenuItem value=""><em>Clear selection</em></MenuItem>}
+              {savedExtractions.map((item) => (
+                <MenuItem key={item.extraction_id} value={item.extraction_id}>
+                  {item.extraction_id} · {item.filename} ({item.page_count}p)
+                </MenuItem>
+              ))}
+            </TextField>
+            <Button size="small" variant="outlined" disabled={loadingSaved || !selectedSavedId}
+              onClick={handleLoadSavedExtraction}>
+              {loadingSaved ? 'Loading…' : 'Open'}
+            </Button>
+          </div>}
           {results.length > 1 && <TextField select fullWidth size="small" label="Processed file" value={resultIndex}
             onChange={(event) => setResultIndex(Number(event.target.value))} sx={{ mb: 1.5 }}>
             {results.map((item, index) => <MenuItem key={index} value={index}>{item.selectionPath}</MenuItem>)}
           </TextField>}
-          {result && <div className="result-content" tabIndex={0} aria-label="Document results"><Results key={resultIndex} result={result} /></div>}
+          {result && <div className="result-content" tabIndex={0} aria-label="Document results">
+            <Results
+              key={`${resultIndex}-${result.diagnostics?.extraction_id || ''}`}
+              result={result}
+              languageCatalog={languageCatalog}
+              onTranslated={(translatedResponse) => {
+                setResults((current) => current.map((entry, idx) => (
+                  idx === resultIndex
+                    ? {
+                        ...entry,
+                        ...translatedResponse,
+                        selectionPath: entry.selectionPath,
+                        original_downloads: entry.original_downloads || entry.downloads,
+                      }
+                    : entry
+                )));
+              }}
+            />
+          </div>}
           {!result && <div className="result-empty">
             <div className="empty-symbol"><DescriptionOutlined /></div>
             <strong>{busy ? 'Processing your document' : progress?.stopped ? 'Extraction stopped' : progress?.attention ? 'Extraction needs attention' : 'Your results will appear here'}</strong>
-            <p>{busy ? 'Extraction can take longer for scanned pages or images.'
+            <p>{busy ? (llmCorrection ? 'Extraction can take longer for scanned pages or images (LLM OCR correction enabled).' : 'Extraction can take longer for scanned pages or images.')
               : progress?.stopped ? 'Select Extract to try again.' : progress?.attention ? 'Check the message in the upload panel, then try again.' : 'Extract a PDF or image to see its text, tables, and available downloads.'}</p>
             {!busy && <div className="format-list">
               <Chip size="small" icon={<TextSnippetOutlined />} label="Text" />

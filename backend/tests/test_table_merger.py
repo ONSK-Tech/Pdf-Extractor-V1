@@ -1,6 +1,13 @@
 """
 Test suite for table_export.table_merger.
 """
+import sys
+from pathlib import Path
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
 from table_export.html_parser import parse_html_tables
 from table_export.table_merger import PageTable, merge_multipage_tables, is_continuation
 

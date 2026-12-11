@@ -7,13 +7,13 @@ chardet==5.2.0
 # Word Document Export (.docx)
 python-docx==1.2.0
 
-# PDF & Image Processing
+# PDF, Text-PDF Export & Image Processing
 pymupdf==2.1
 pypdfium2==5.14.0
 opencv-contrib-python==4.10.0.84
 pillow==12.1.0
 
-# Data & Math Utilities
+# Data, Math & Text Comparison Utilities
 numpy==2.3.5
 pandas==2.2.3
 rapidfuzz==3.14.6
@@ -23,19 +23,28 @@ openpyxl==3.1.5
 lxml==6.1.3
 beautifulsoup4==4.15.0
 
-# Browser Automation
+# Browser Automation (HTML Table Screenshots - run: python -m playwright install chromium)
 playwright==1.65.2
 greenlet==3.5.6
 
-# API Layer
+# API & Validation Layer
 fastapi==0.165.0
+starlette==1.10.0
+pydantic==2.14.2
 uvicorn==0.54.0
 python-multipart==0.0.33
 
-# VLM Server Client (llama-cpp-server / GenAIClient)
+# VLM & Local LLM Clients (llama-cpp-server / Ollama OCR Post-Correction)
 openai==3.46.0
-
-# Progress & API Testing Utilities
-tqdm==4.70.1
 requests==2.34.2
+
+# Offline Neural Machine Translation & Language Detection (CPU INT8 / No PyTorch)
+ctranslate2==4.9.2
+sentencepiece==0.2.0
+py3langid==0.4.0
+minisbd==0.9.5
+sacremoses==0.1.1
+
+# Progress & CLI Utilities
+tqdm==4.70.1
 

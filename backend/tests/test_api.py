@@ -2,15 +2,19 @@
 test_api.py — Quick test script for the PaddleOCR FastAPI server.
 
 Usage:
-    venv\\Scripts\\python test_api.py                      # uses tables.pdf by default
-    venv\\Scripts\\python test_api.py sample8.pdf          # test with a specific PDF
-    venv\\Scripts\\python test_api.py column12.pdf --save  # save the JSON response to file
+    venv\\Scripts\\python tests\\test_api.py                      # uses tables.pdf by default
+    venv\\Scripts\\python tests\\test_api.py sample8.pdf          # test with a specific PDF
+    venv\\Scripts\\python tests\\test_api.py column12.pdf --save  # save the JSON response to file
 """
 
 import sys
 import json
 import time
 from pathlib import Path
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
 
 try:
     import requests
@@ -100,7 +104,7 @@ def test_extract(pdf_path: Path, save_response: bool = False):
             print(f"  Content : {content[:200]}{'...' if len(content) > 200 else ''}")
 
         if save_response:
-            out_path = Path("outputs") / f"api_response_{pdf_path.stem}.json"
+            out_path = _BACKEND_DIR / "outputs" / f"api_response_{pdf_path.stem}.json"
             out_path.parent.mkdir(exist_ok=True)
             out_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
             print(f"\nFull JSON saved to: {out_path}")
@@ -130,7 +134,13 @@ def test_invalid_file():
 
 if __name__ == "__main__":
     # Parse arguments
-    pdf_file = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("tables.pdf")
+    raw_pdf = Path(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else Path("tables.pdf")
+    if not raw_pdf.is_file() and (_BACKEND_DIR / raw_pdf).is_file():
+        pdf_file = _BACKEND_DIR / raw_pdf
+    elif not raw_pdf.is_file() and (_BACKEND_DIR / "sample_pdfs" / raw_pdf).is_file():
+        pdf_file = _BACKEND_DIR / "sample_pdfs" / raw_pdf
+    else:
+        pdf_file = raw_pdf
     save = "--save" in sys.argv
 
     print("=" * 50)

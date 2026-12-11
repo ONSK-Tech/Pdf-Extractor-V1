@@ -1,17 +1,22 @@
 """
 End-to-End Test for Multi-Table and Multi-Page Table Export.
 """
+import sys
 from pathlib import Path
 import openpyxl
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
 
 from pipeline import export_documents_tables_to_excel
 
 
 def test_e2e_multiple_tables_and_multipage():
     # Read real HTML tables extracted from column122.pdf
-    p1_html = Path("outputs/table_html/table_column122_p01_r0.html").read_text(encoding="utf-8")
-    p2_html = Path("outputs/table_html/table_column122_p02_r9.html").read_text(encoding="utf-8")
-    p3_html = Path("outputs/table_html/table_column122_p03_r1.html").read_text(encoding="utf-8")
+    p1_html = (_BACKEND_DIR / "outputs/table_html/table_column122_p01_r0.html").read_text(encoding="utf-8")
+    p2_html = (_BACKEND_DIR / "outputs/table_html/table_column122_p02_r9.html").read_text(encoding="utf-8")
+    p3_html = (_BACKEND_DIR / "outputs/table_html/table_column122_p03_r1.html").read_text(encoding="utf-8")
 
     # Document 1: 3 distinct tables on 3 pages
     doc_distinct = {
@@ -43,7 +48,7 @@ def test_e2e_multiple_tables_and_multipage():
         ]
     }
 
-    out_dir = Path("outputs")
+    out_dir = _BACKEND_DIR / "outputs"
     exported = export_documents_tables_to_excel([doc_distinct, doc_continuation], out_dir)
 
     print(f"\n[OK] Exported {len(exported)} Excel workbooks:")

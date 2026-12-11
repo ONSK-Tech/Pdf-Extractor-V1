@@ -1,8 +1,13 @@
 """
 Test suite for table_export.excel_exporter.
 """
+import sys
 from pathlib import Path
 import openpyxl
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
 
 from table_export.html_parser import parse_html_tables
 from table_export.table_merger import PageTable, merge_multipage_tables
@@ -35,7 +40,7 @@ def test_excel_export_workflow():
     pt1 = PageTable(page_number=1, table=t1, region_id=1)
     pt2 = PageTable(page_number=2, table=t2, region_id=1)
 
-    out_path = Path("outputs/test_report.xlsx")
+    out_path = _BACKEND_DIR / "outputs" / "test_report.xlsx"
     saved_path = export_tables_to_excel([pt1, pt2], out_path)
 
     assert saved_path.exists(), f"File {saved_path} was not created"

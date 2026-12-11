@@ -21,13 +21,16 @@ outputs/
 results/
 output_results/
 *.log
+*.jsonl
 
 # Model / PaddleX local caches & local llama.cpp / GGUF binaries
 .paddlex/
+.huggingface/
 models/
 tools/
 *.gguf
 *.exe
+*.dll
 
 # Environment & secrets
 .env

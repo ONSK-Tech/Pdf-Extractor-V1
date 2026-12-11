@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import os
+import re
 import sys
 import tempfile
 import time
@@ -12,12 +13,14 @@ from pathlib import Path
 
 from layout_sort import (
     build_regions,
+    clean_and_reflow_regions,
     get_result_payload,
     group_adjacent_text_boxes,
     regions_to_text,
     sort_reading_order,
     table_representation,
 )
+from llm_corrector import correct_ocr_blocks
 from vlm_server import (
     create_ocr_pipeline,
     get_active_vl_backend,
@@ -535,7 +538,7 @@ def _extract_page_via_pymupdf(fitz_page, page_no: int, prep_start: float) -> dic
             bbox = None
 
         if btype == 0:
-            lines_text = []
+            lines_info = []
             kept_boxes = []
             for line in block.get("lines", []):
                 line_bbox = line.get("bbox")
@@ -545,13 +548,49 @@ def _extract_page_via_pymupdf(fitz_page, page_no: int, prep_start: float) -> dic
                 span_texts = [s.get("text", "") for s in line.get("spans", [])]
                 line_str = "".join(span_texts).strip()
                 if line_str:
-                    lines_text.append(line_str)
+                    lines_info.append((line_str, line_bbox))
                     if line_bbox and len(line_bbox) == 4:
                         kept_boxes.append(line_bbox)
-            content = "\n".join(lines_text).strip()
-            if not content:
+
+            if not lines_info:
                 continue
-            if kept_boxes and len(lines_text) < len(block.get("lines", [])):
+
+            # Geometry-aware paragraph and wrapped-line reconstruction for digital PDFs
+            block_x0 = min(float(b[0]) for b in kept_boxes) if kept_boxes else 0.0
+            block_x1 = max(float(b[2]) for b in kept_boxes) if kept_boxes else 0.0
+            block_w = max(1.0, block_x1 - block_x0)
+            heights = [float(b[3]) - float(b[1]) for _, b in lines_info if b and len(b) == 4]
+            med_h = sorted(heights)[len(heights) // 2] if heights else 12.0
+
+            parts = [lines_info[0][0]]
+            for (prev_str, prev_box), (curr_str, curr_box) in zip(lines_info, lines_info[1:]):
+                is_para_break = False
+                is_hard_line = bool(
+                    re.match(r"^(?:[•\-\*\u2460-\u2473]|\(?[a-zA-Z0-9]{1,3}[.)]\s+|#{1,6}\s+)", curr_str)
+                )
+                if prev_box and curr_box and len(prev_box) == 4 and len(curr_box) == 4:
+                    dy = float(curr_box[1]) - float(prev_box[3])
+                    line_h = max(med_h, float(prev_box[3]) - float(prev_box[1]), 6.0)
+                    indented = (float(curr_box[0]) - block_x0) > (line_h * 0.9)
+                    prev_short = (block_x1 - float(prev_box[2])) > (block_w * 0.20)
+                    if dy > (line_h * 0.55) or (indented and prev_short):
+                        is_para_break = True
+                elif prev_str.endswith((".", "?", "!")) and curr_str[:1].isupper():
+                    is_para_break = False
+
+                if is_para_break:
+                    parts.append("\n\n" + curr_str)
+                elif is_hard_line or prev_str.endswith(":"):
+                    parts.append("\n" + curr_str)
+                elif prev_str.endswith("-") and len(prev_str) > 2 and curr_str[:1].islower():
+                    parts[-1] = parts[-1][:-1] + curr_str
+                elif not prev_str.endswith((".", "?", "!")) or not curr_str[:1].isupper():
+                    parts.append(" " + curr_str)
+                else:
+                    parts.append(" " + curr_str)
+
+            content = "".join(parts).strip()
+            if kept_boxes and len(lines_info) < len(block.get("lines", [])):
                 bbox = [
                     round(min(b[0] for b in kept_boxes), 2),
                     round(min(b[1] for b in kept_boxes), 2),
@@ -627,6 +666,7 @@ def _process_image_file(
     pages=None,
     progress_callback=None,
     cancel_check=None,
+    enable_llm_correction: bool = False,
 ) -> dict:
     """Process a single image (.png/.jpg/.webp/.bmp/.tif) through the VLM OCR pipeline."""
     image_path = Path(image_path)
@@ -687,7 +727,12 @@ def _process_image_file(
             regions, page_layout = sort_reading_order(
                 original_regions, page_width=width, page_height=height
             )
+            regions = clean_and_reflow_regions(regions, page_width=width, page_height=height)
             after_text = regions_to_text(regions)
+            if enable_llm_correction and regions:
+                if cancel_check is not None and cancel_check():
+                    raise ExtractionStoppedError("Extraction stopped by user.")
+                regions = correct_ocr_blocks(regions)
 
             pages_data.append({
                 "page_number": 1,
@@ -743,6 +788,7 @@ def process_pdf(
     interactive=True,
     progress_callback=None,
     cancel_check=None,
+    enable_llm_correction: bool = False,
 ):
     pdf_path = Path(pdf_path)
     if not pdf_path.is_file():
@@ -755,6 +801,7 @@ def process_pdf(
             pages=pages,
             progress_callback=progress_callback,
             cancel_check=cancel_check,
+            enable_llm_correction=enable_llm_correction,
         )
 
     try:
@@ -849,6 +896,7 @@ def process_pdf(
                         except Exception:
                             pass
 
+                prev_ocr_tail = None
                 for start_idx in range(0, len(scanned_pages), page_batch_size):
                     if cancel_check is not None and cancel_check():
                         raise ExtractionStoppedError("Extraction stopped by user.")
@@ -910,7 +958,21 @@ def process_pdf(
                         regions, page_layout = sort_reading_order(
                             original_regions, page_width=meta["width"], page_height=meta["height"]
                         )
+                        regions = clean_and_reflow_regions(
+                            regions, page_width=meta["width"], page_height=meta["height"]
+                        )
                         after_text = regions_to_text(regions)
+                        if enable_llm_correction and regions:
+                            if cancel_check is not None and cancel_check():
+                                raise ExtractionStoppedError("Extraction stopped by user.")
+                            prev_ctx = prev_ocr_tail
+                            prev_dig = digital_results.get(meta["page_no"] - 1)
+                            if prev_ctx is None and prev_dig:
+                                prev_prose = [r.get("content", "") for r in prev_dig.get("regions", []) if r.get("type") not in {"table", "figure"}]
+                                prev_ctx = prev_prose[-1] if prev_prose else None
+                            regions = correct_ocr_blocks(regions, prev_page_tail=prev_ctx)
+                        prose_tail = [r.get("content", "") for r in regions if r.get("type") not in {"table", "figure"} and r.get("content")]
+                        prev_ocr_tail = prose_tail[-1] if prose_tail else prev_ocr_tail
 
                         pages_data.append({
                             "page_number": meta["page_no"],
@@ -951,6 +1013,11 @@ def process_pdf(
                     before_text = regions_to_text(original_regions)
                     regions, page_layout = sort_reading_order(
                         original_regions,
+                        page_width=result["width"],
+                        page_height=result["height"],
+                    )
+                    regions = clean_and_reflow_regions(
+                        regions,
                         page_width=result["width"],
                         page_height=result["height"],
                     )
@@ -1000,9 +1067,16 @@ def process_pdf(
             pass
 
 
-def process_pdf_safe(pdf, pipeline, out_dir, pages=None, password=None):
+def process_pdf_safe(pdf, pipeline, out_dir, pages=None, password=None, enable_llm_correction: bool = False):
     try:
-        return process_pdf(pdf, pipeline, out_dir, pages=pages, password=password), None
+        return process_pdf(
+            pdf,
+            pipeline,
+            out_dir,
+            pages=pages,
+            password=password,
+            enable_llm_correction=enable_llm_correction,
+        ), None
     except PDFPasswordProtectedError as exc:
         return None, {
             "file": str(pdf),

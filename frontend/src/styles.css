@@ -269,3 +269,67 @@ body { min-width: 320px; }
 .hero-meta .status-dot.connected { background: #77f0bb; }
 .hero-meta .status-dot.offline { background: #ffac91; }
 .upload-controls .progress-card { margin-bottom: 8px; }
+.llm-option {
+  margin-top: 9px;
+  padding: 6px 10px;
+  border: 1px solid #e4e9f3;
+  border-radius: 10px;
+  background: #fafbff;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.llm-option-toggle.MuiFormControlLabel-root {
+  margin-left: -4px;
+  margin-right: 0;
+}
+.llm-option-toggle .MuiFormControlLabel-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #17213b;
+}
+.llm-option-note {
+  font-size: 11px;
+  line-height: 1.35;
+}
+.translate-option {
+  margin-top: 9px;
+  padding: 9px 10px 7px;
+  border: 1px solid #e4e9f3;
+  border-radius: 10px;
+  background: #fafbff;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.translation-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid #e4e9f3;
+  border-radius: 10px;
+  background: #f8faff;
+}
+.translation-bar .MuiToggleButton-root {
+  text-transform: none;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+}
+.translate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.saved-loader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}

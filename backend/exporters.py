@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import html
 import math
+import os
 import re
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from layout_sort import package_version, regions_to_text, rows_to_html
 from vlm_server import get_active_vl_backend
@@ -29,6 +31,15 @@ def format_extracted_text(documents, extra_timings=None):
         dt = doc.get("timings", {})
         pages = doc.get("pages", [])
         lines.append(f"========== {doc['filename']} ==========")
+        trans = doc.get("translation")
+        if isinstance(trans, dict) and trans.get("target_language"):
+            src_lbl = trans.get("source_language_name") or trans.get("source_language") or "auto"
+            tgt_lbl = trans.get("target_language_name") or trans.get("target_language")
+            eng_lbl = trans.get("engine") or "offline"
+            lines.append(
+                f"[TRANSLATION] {src_lbl} -> {tgt_lbl} | Engine: {eng_lbl} | "
+                f"Translation Time: {trans.get('translation_seconds', 0):.2f}s"
+            )
         lines.append(
             f"[TIMING] Pages: {doc.get('page_count', len(pages))} | "
             f"PDF Load: {dt.get('pdf_loading_seconds', 0):.2f}s | "
@@ -115,6 +126,44 @@ a {{ color:#185abd; }}
 </style></head><body><main>{body}</main></body></html>"""
 
 
+def _has_extended_unicode(texts: list[str]) -> bool:
+    for item in texts:
+        for ch in str(item or ""):
+            if ord(ch) > 0x024F:
+                return True
+    return False
+
+
+def _find_unicode_font_path(prefer_non_latin: bool = False) -> Optional[Path]:
+    """Locate a Unicode-capable TrueType/TTC font for Pillow/PyMuPDF rendering."""
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    candidates: list[Path] = []
+    if prefer_non_latin:
+        candidates.extend([
+            win_fonts / "Nirmala.ttc",
+            win_fonts / "segoeui.ttf",
+            win_fonts / "arialuni.ttf",
+            win_fonts / "arial.ttf",
+            Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ])
+    else:
+        candidates.extend([
+            win_fonts / "segoeui.ttf",
+            win_fonts / "arial.ttf",
+            win_fonts / "Nirmala.ttc",
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        ])
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def render_table_to_png(rows, png_path, title=""):
     """Render a table (list of row lists) to a PNG image using Pillow."""
     try:
@@ -125,11 +174,24 @@ def render_table_to_png(rows, png_path, title=""):
     if not rows:
         return False
 
-    try:
-        font_header = ImageFont.truetype("arial.ttf", 15)
-        font_cell = ImageFont.truetype("arial.ttf", 14)
-        font_title = ImageFont.truetype("arial.ttf", 16)
-    except (IOError, OSError):
+    all_cells = [str(title or "")] + [str(cell) for row in rows for cell in row]
+    prefer_unicode = _has_extended_unicode(all_cells)
+    font_path = _find_unicode_font_path(prefer_non_latin=prefer_unicode)
+
+    font_header = font_cell = font_title = None
+    font_candidates: list[str] = []
+    if font_path is not None:
+        font_candidates.append(str(font_path))
+    font_candidates.extend(["arial.ttf", "segoeui.ttf"])
+    for cand in font_candidates:
+        try:
+            font_header = ImageFont.truetype(cand, 15)
+            font_cell = ImageFont.truetype(cand, 14)
+            font_title = ImageFont.truetype(cand, 16)
+            break
+        except (IOError, OSError):
+            continue
+    if font_header is None:
         font_header = ImageFont.load_default()
         font_cell = font_header
         font_title = font_header
@@ -350,6 +412,11 @@ def export_document_to_docx(document: dict, docx_path: Path) -> Path:
     pages = document.get("pages", [])
     word_doc.add_heading(f"Extracted Document: {filename}", level=1)
     word_doc.add_paragraph(f"Pages processed: {document.get('page_count', len(pages))}")
+    trans = document.get("translation")
+    if isinstance(trans, dict) and trans.get("target_language"):
+        src_lbl = trans.get("source_language_name") or trans.get("source_language") or "auto"
+        tgt_lbl = trans.get("target_language_name") or trans.get("target_language")
+        word_doc.add_paragraph(f"Translation: {src_lbl} -> {tgt_lbl} ({trans.get('engine') or 'offline'})")
 
     for page in pages:
         page_no = page.get("page_number", 1)
@@ -381,6 +448,9 @@ def export_document_to_docx(document: dict, docx_path: Path) -> Path:
             text = str(region.get("content") or "").strip()
             if not text:
                 continue
+            if rtype == "figure" and re.search(r"<img\b|<div\b", text, re.I) and not re.sub(r"<[^>]+>", "", text).strip():
+                word_doc.add_paragraph("[Figure / Image]")
+                continue
             if rtype in ("title", "doc_title", "paragraph_title"):
                 heading_text = re.sub(r"^#+\s*", "", text)
                 word_doc.add_heading(heading_text or text, level=3)
@@ -404,6 +474,12 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
     filename = html.escape(str(document.get("filename") or "document.pdf"))
     pages = document.get("pages", [])
     sections = [f"<h1>Extracted Document: {filename}</h1>"]
+    trans = document.get("translation")
+    if isinstance(trans, dict) and trans.get("target_language"):
+        src_lbl = html.escape(str(trans.get("source_language_name") or trans.get("source_language") or "auto"))
+        tgt_lbl = html.escape(str(trans.get("target_language_name") or trans.get("target_language")))
+        eng_lbl = html.escape(str(trans.get("engine") or "offline"))
+        sections.append(f"<p style='color:#4b3cbd;font-size:9.5pt'><b>Translation:</b> {src_lbl} &rarr; {tgt_lbl} ({eng_lbl})</p>")
 
     for page in pages:
         page_no = page.get("page_number", 1)
@@ -426,6 +502,9 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
             text = str(region.get("content") or "").strip()
             if not text:
                 continue
+            if rtype == "figure" and re.search(r"<img\b|<div\b", text, re.I) and not re.sub(r"<[^>]+>", "", text).strip():
+                sections.append("<p><em>[Figure / Image]</em></p>")
+                continue
             if rtype in ("title", "doc_title", "paragraph_title"):
                 clean_title = re.sub(r"^#+\s*", "", text)
                 sections.append(f"<h3>{html.escape(clean_title or text)}</h3>")
@@ -435,9 +514,35 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
                     if clean_para:
                         sections.append(f"<p>{html.escape(clean_para).replace(chr(10), '<br/>')}</p>")
 
+    all_text_samples = [
+        str(region.get("content") or "")
+        for page in pages
+        for region in page.get("regions", [])
+    ] + [
+        str(cell)
+        for page in pages
+        for region in page.get("regions", [])
+        for row in (region.get("table_data") or [])
+        for cell in row
+    ]
+    needs_unicode_font = _has_extended_unicode(all_text_samples)
+    font_path = _find_unicode_font_path(prefer_non_latin=True) if needs_unicode_font else None
+    font_face_css = ""
+    font_family = "sans-serif"
+    archive = None
+    if font_path is not None:
+        try:
+            archive = fitz.Archive(str(font_path.parent))
+            safe_font_name = font_path.name.replace("'", "")
+            font_face_css = f"@font-face{{font-family:ReportUnicode;src:url('{safe_font_name}');}}"
+            font_family = "ReportUnicode,sans-serif"
+        except Exception:
+            archive = None
+
     story_html = (
         "<!doctype html><html><head><meta charset='utf-8'><style>"
-        "body{font-family:sans-serif;font-size:10.5pt;line-height:1.45;color:#17213b}"
+        f"{font_face_css}"
+        f"body{{font-family:{font_family};font-size:10.5pt;line-height:1.45;color:#17213b}}"
         "h1{font-size:15pt;color:#242457;border-bottom:1px solid #cbd3df;padding-bottom:6px}"
         "h2{font-size:12.5pt;color:#3c33a5;margin-top:16px}"
         "h3{font-size:11pt;color:#17213b;margin-top:10px}"
@@ -448,7 +553,7 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
         "</style></head><body>" + "".join(sections) + "</body></html>"
     )
 
-    story = fitz.Story(story_html)
+    story = fitz.Story(story_html, archive=archive) if archive is not None else fitz.Story(story_html)
     writer = fitz.DocumentWriter(str(pdf_path))
     try:
         mediabox = fitz.paper_rect("a4")

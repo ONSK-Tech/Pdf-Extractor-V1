@@ -11,9 +11,15 @@ Tests:
 
 import os
 import shutil
+import sys
 import tempfile
 import pymupdf as fitz
 from pathlib import Path
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
 from pipeline import (
     process_pdf_safe,
     parse_page_range,
@@ -23,8 +29,8 @@ from pipeline import (
     PDFZeroPagesError,
 )
 
-TEST_DIR = Path("outputs") / "test_suite_temp"
-LOG_FILE = Path("outputs") / "ocr_errors.log"
+TEST_DIR = _BACKEND_DIR / "outputs" / "test_suite_temp"
+LOG_FILE = _BACKEND_DIR / "outputs" / "ocr_errors.log"
 
 
 class MockOCRPipeline:

@@ -1,7 +1,13 @@
 """
 Test suite for table_export.html_parser.
 """
+import sys
 from pathlib import Path
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
 from table_export.html_parser import parse_html_tables, html_to_dataframes
 
 def test_merged_and_empty_cells():
@@ -41,7 +47,7 @@ def test_merged_and_empty_cells():
         print("     ", r)
 
 def test_real_ppstructure_html():
-    real_file = Path("outputs/table_html/table_1_p01_r9.html")
+    real_file = _BACKEND_DIR / "outputs" / "table_html" / "table_1_p01_r9.html"
     if real_file.exists():
         content = real_file.read_text(encoding="utf-8")
         tables = parse_html_tables(content, default_title="Real_Table")

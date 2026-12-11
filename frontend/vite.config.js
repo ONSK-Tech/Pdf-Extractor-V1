@@ -5,7 +5,7 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const target = env.OCR_API_TARGET || 'http://127.0.0.1:8000';
   const proxy = {
-    '^/(?:openapi\\.json|docs|health|extract|feedback|diagnostics/.*|downloads/.*)$': { target, changeOrigin: true },
+    '^/(?:openapi\\.json|docs|health|languages|extractions(?:/.*)?|inspect|extract|translate|feedback|progress/.*|diagnostics/.*|downloads/.*)$': { target, changeOrigin: true },
     '^/api(?:/|$)': {
       target,
       changeOrigin: true,

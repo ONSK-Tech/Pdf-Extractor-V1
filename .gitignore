@@ -1,4 +1,57 @@
-frontend/node_modules/
+# Python virtual environments & bytecode caches
 backend/venv/
-backend/outputs/
+venv/
+.venv/
+env/
+ENV/
 __pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.pytest_cache/
+*.egg-info/
+backend/build/
+backend/dist/
+
+# Backend generated outputs, test results & logs
+backend/outputs/
+backend/results/
+backend/output_results/
+*.log
+*.jsonl
+
+# Local models, caches & llama.cpp runtime binaries
+.paddlex/
+.huggingface/
+backend/.paddlex/
+backend/models/
+backend/tools/
+*.gguf
+*.exe
+*.dll
+
+# Frontend dependencies & Vite dev caches
+# Note: frontend/dist/ stays tracked so FastAPI serves /workspace without Node.js
+frontend/node_modules/
+frontend/.vite/
+frontend/*.local
+frontend/.env
+frontend/.env.*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Environment & secrets
+.env
+.env.*
+
+# IDE / Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+desktop.ini
+.DS_Store

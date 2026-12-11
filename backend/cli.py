@@ -11,12 +11,15 @@ from pathlib import Path
 from diagnostics import create_extraction_output_dir
 from exporters import (
     build_structured_result,
+    export_document_to_docx,
+    export_document_to_pdf_report,
     export_documents_tables_to_excel,
     format_extracted_text,
     save_browser_screenshot,
     write_html_outputs,
 )
 from layout_sort import to_builtin
+from translator import get_translation_capabilities, normalize_lang_code, translate_document
 from pdf_extractor import log_ocr_event, process_pdf_safe
 from vlm_server import create_ocr_pipeline, stop_managed_llama_server
 
@@ -44,6 +47,12 @@ def main():
                         help="VLM recognition backend (default: llama-cpp-server; never falls back unless set to auto/native)")
     parser.add_argument("--vl-server-url", type=str, default=None,
                         help="URL of a running llama-cpp-server OpenAI endpoint (e.g. http://127.0.0.1:8080/v1)")
+    parser.add_argument("--llm-correct", action="store_true",
+                        help="Run optional local LLM post-correction on OCR prose text (skips digital PDF pages)")
+    parser.add_argument("--translate", type=str, default=None,
+                        help="Translate extracted content offline to target language code (e.g. 'en', 'pt', 'hi')")
+    parser.add_argument("--source-lang", type=str, default="auto",
+                        help="Source language code for --translate (default: auto)")
     args = parser.parse_args()
 
     pdf_paths = []
@@ -76,6 +85,20 @@ def main():
     print(f"Found {len(pdf_paths)} file(s) for processing.")
     if args.pages:
         print(f"Selected page range filter: '{args.pages}'")
+    if args.llm_correct:
+        print("Optional LLM OCR post-correction: ENABLED (skips digital PDF pages)")
+    if args.translate:
+        tgt_check = normalize_lang_code(args.translate)
+        caps = get_translation_capabilities()
+        supported_targets = {item["code"] for item in caps.get("target_languages", [])}
+        if tgt_check not in supported_targets:
+            print(
+                f"Offline translation target '{args.translate}' is not installed. "
+                "Run `python setup_translation_models.py` first.",
+                file=sys.stderr,
+            )
+            return 2
+        print(f"Offline translation enabled: {args.source_lang} -> {tgt_check}")
     print("Initializing PaddleOCR-VL 1.5 (CPU unless configured otherwise)...")
     init_start = time.perf_counter()
     try:
@@ -109,6 +132,7 @@ def main():
                 out_dir,
                 pages=args.pages,
                 password=args.password,
+                enable_llm_correction=bool(args.llm_correct),
             )
             if doc:
                 documents.append(doc)
@@ -223,6 +247,33 @@ def main():
             print(f"Error/Skip Log : {error_log_path}")
         print(f"Order Compare  : {comparison_path}")
         print(f"HTML Gallery   : {index_path}")
+
+        if args.translate and documents:
+            tgt_lang = normalize_lang_code(args.translate)
+            trans_root = out_dir / "translations" / tgt_lang
+            trans_root.mkdir(parents=True, exist_ok=True)
+            translated_docs = [
+                translate_document(d, target_language=tgt_lang, source_language=args.source_lang)
+                for d in documents
+            ]
+            write_html_outputs(translated_docs, trans_root)
+            if not getattr(args, "no_excel", False):
+                export_documents_tables_to_excel(translated_docs, trans_root)
+            trans_text = format_extracted_text(translated_docs)
+            (trans_root / "extracted_text.txt").write_text(trans_text, encoding="utf-8")
+            trans_json = build_structured_result(documents=translated_docs, errors=errors)
+            (trans_root / "structured_output.json").write_text(
+                json.dumps(to_builtin(trans_json), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            for tdoc in translated_docs:
+                tstem = Path(tdoc.get("filename") or "document").stem
+                try:
+                    export_document_to_docx(tdoc, trans_root / f"{tstem}_extracted.docx")
+                    export_document_to_pdf_report(tdoc, trans_root / f"{tstem}_extracted.pdf")
+                except Exception as exc:
+                    print(f"  [Warning] Translated DOCX/PDF export issue: {exc}")
+            print(f"Translated Out : {trans_root}")
 
         print("\n" + "=" * 58)
         print("PERFORMANCE TIMINGS")
