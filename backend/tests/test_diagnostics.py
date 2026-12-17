@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
 import sys
 import tempfile
 import zipfile
@@ -24,6 +26,7 @@ import diagnostics
 import layout_sort
 import llm_corrector
 import pdf_extractor
+import pipeline
 import vlm_server
 
 
@@ -107,6 +110,11 @@ def run_tests() -> None:
             api.app.state.ocr_pipeline = _DummyPipeline()
             api.app.state.vl_backend = "native"
             api.app.state.ocr_lock = Lock()
+            api._set_progress("test-queued-progress", "waiting", 0, 2)
+            queued_progress = api.get_extract_progress("test-queued-progress")
+            assert queued_progress["fraction"] == 0.0
+            assert queued_progress["indeterminate"] is True
+            api._PROGRESS_STATE.pop("test-queued-progress", None)
 
             # 1. X-Request-ID middleware + GET / + GET /health
             req_mw = _fake_request("custom-trace-77")
@@ -349,7 +357,14 @@ def run_tests() -> None:
             orig_pred_fn = pdf_extractor._predict_with_grouped_text
             orig_rec_fn = pdf_extractor.recover_managed_llama_server
             orig_log_path = vlm_server._MANAGED_LLAMA_LOG_PATH
+            orig_start_fn = vlm_server.start_managed_llama_server
+            orig_stop_fn = vlm_server.stop_managed_llama_server
             try:
+                assert vlm_server._cpu_only_device_args("0") == [
+                    "--device", "none", "--mmproj-device", "none",
+                ]
+                assert vlm_server._cpu_only_device_args("99") == []
+
                 fake_proc = SimpleNamespace(pid=99999, poll=lambda: None)
                 vlm_server._MANAGED_LLAMA_PROC = fake_proc
                 vlm_server._MANAGED_LLAMA_PORT = 8080
@@ -401,7 +416,40 @@ def run_tests() -> None:
                 assert len(preds) == 1
                 assert recovers == [False, True], recovers
                 assert attempts == [450000, 300000, 300000], attempts
-                print("[PASS] Vulkan ErrorDeviceLost detection and mid-PDF GPU->CPU recovery work")
+
+                # Confirmed device loss should skip another GPU restart and retry on CPU.
+                vlm_server._LLAMA_LOG_FILE.write_text(
+                    "=== starting llama-server on port 8080 ===\n"
+                    "ggml_vulkan: device lost on Vulkan0\n"
+                    "vk::Queue::submit: ErrorDeviceLost\n",
+                    encoding="utf-8",
+                )
+                attempts.clear()
+                recovers.clear()
+
+                def _vulkan_failure_then_success(
+                    pipeline, batch_paths, vlm_extra_args, max_new_tokens=1024, max_group_pixels=450000,
+                ):
+                    attempts.append(max_group_pixels)
+                    if len(attempts) == 1:
+                        raise RuntimeError("InternalServerError: failed to process mtmd chunk")
+                    return [{"res": {"parsing_res_list": []}}]
+
+                pdf_extractor._predict_with_grouped_text = _vulkan_failure_then_success
+                preds, _ = pdf_extractor._predict_batch_with_recovery(_DummyPipeline(), ["page_1.png"], {})
+                assert len(preds) == 1
+                assert recovers == [True], recovers
+                assert attempts == [450000, 300000], attempts
+
+                restart_args = []
+                vlm_server.stop_managed_llama_server = lambda: None
+                vlm_server.start_managed_llama_server = lambda **kwargs: (
+                    restart_args.append(kwargs) or "http://127.0.0.1:8080/v1"
+                )
+                vlm_server.recover_managed_llama_server(force_cpu=True)
+                assert restart_args[0]["gpu_layers"] == 0
+                assert restart_args[0]["reuse_existing"] is False
+                print("[PASS] Vulkan ErrorDeviceLost detection and CPU-only multimodal recovery work")
             finally:
                 vlm_server._MANAGED_LLAMA_PROC = orig_proc
                 vlm_server._MANAGED_LLAMA_PORT = orig_port
@@ -409,6 +457,8 @@ def run_tests() -> None:
                 vlm_server._CONFIGURED_VL_SERVER_URL = orig_cfg_url
                 vlm_server._is_llama_server_ready = orig_ready_fn
                 vlm_server._MANAGED_LLAMA_LOG_PATH = orig_log_path
+                vlm_server.start_managed_llama_server = orig_start_fn
+                vlm_server.stop_managed_llama_server = orig_stop_fn
                 pdf_extractor._predict_with_grouped_text = orig_pred_fn
                 pdf_extractor.recover_managed_llama_server = orig_rec_fn
 
@@ -526,19 +576,28 @@ def run_tests() -> None:
                 rejected = llm_corrector.correct_ocr_text("GARBLED_HALLUCINATION original long text block here")
                 assert rejected == "GARBLED_HALLUCINATION original long text block here"
 
-                # c) Block-level helper skips table/figure blocks and batches prose blocks
+                # c) Block-level helper skips table/figure blocks and tracks stats cleanly
                 mixed_blocks = [
                     {"region_id": 0, "type": "title", "content": "Titie: Approved Purchasc 0rder"},
                     {"region_id": 1, "type": "table", "content": "<table><tr><td>lnvoice 01</td></tr></table>", "table_data": [["lnvoice 01"]], "table_html": "<table><tr><td>lnvoice 01</td></tr></table>"},
                     {"region_id": 2, "type": "figure", "content": "[IMAGE_ARTIFACT_TEXT]"},
                     {"region_id": 3, "type": "text", "content": "Handwr1tten Note: 0rder #8841 appr0ved."},
+                    {"region_id": 4, "type": "text", "content": "GARBLED_HALLUCINATION original long text block here"},
                 ]
-                corrected_blocks = llm_corrector.correct_ocr_blocks(mixed_blocks)
+                block_stats = llm_corrector.new_llm_stats()
+                corrected_blocks = llm_corrector.correct_ocr_blocks(mixed_blocks, stats=block_stats)
                 assert corrected_blocks[0]["content"] == "Title: Approved Purchase Order"
                 assert corrected_blocks[1]["content"] == "<table><tr><td>lnvoice 01</td></tr></table>"
                 assert corrected_blocks[1]["table_data"] == [["lnvoice 01"]]
                 assert corrected_blocks[2]["content"] == "[IMAGE_ARTIFACT_TEXT]"
                 assert corrected_blocks[3]["content"] == "Handwritten Note: Order #8841 approved."
+                assert corrected_blocks[4]["content"] == "GARBLED_HALLUCINATION original long text block here"
+                assert block_stats["model"] == "qwen2.5:1.5b"
+                assert block_stats["eligible_blocks"] == 3
+                assert block_stats["attempted_blocks"] == 3
+                assert block_stats["modified_blocks"] == 2
+                assert block_stats["rejected_ratio_blocks"] == 1
+                assert block_stats["skipped_blocks"] == 2
 
                 # d) Connection failure degrades gracefully without crashing
                 def _conn_down(*args, **kwargs):
@@ -587,6 +646,13 @@ def run_tests() -> None:
                     img_llm_body = json.loads(r_img_llm.body)
                     assert img_llm_body["llm_correction_enabled"] is True
                     assert len(llm_calls) == 1
+                    llm_diag = img_llm_body["diagnostics"].get("llm_correction")
+                    assert isinstance(llm_diag, dict)
+                    assert llm_diag["modified_blocks"] == 1
+                    assert llm_diag["rejected_ratio_blocks"] == 0
+                    diag_events = api.get_diagnostics_logs(limit=20, level=None)["recent_events"]
+                    latest_ev = [e for e in diag_events if e.get("request_id") == "req-img-llm"][-1]
+                    assert latest_ev["llm_correction"]["modified_blocks"] == 1
                     regs = img_llm_body["document"]["pages"][0]["regions"]
                     assert regs[0]["content"] == "Invoice total is due on 2026-12-09."
                     assert regs[1]["table_data"][1][0] == "Sens0r"  # table cell left untouched!
@@ -670,7 +736,93 @@ def run_tests() -> None:
                 llm_corrector.requests.post = orig_post2
             print("[PASS] Page-chrome/date-time filtering, paragraph reflow, and LLM neighbor context work")
 
-            print("\nALL 11 OBSERVABILITY, RECOVERY, IMAGE, LLM & PARAGRAPH TESTS PASSED!")
+            # 12. Phase 1 temp-file & upload hardening checks
+            assert pipeline.resolve_safe_temp_path is pdf_extractor.resolve_safe_temp_path
+            assert pipeline.sanitize_upload_filename is pdf_extractor.sanitize_upload_filename
+            assert pipeline.managed_temp_workspace is pdf_extractor.managed_temp_workspace
+            assert pdf_extractor.sanitize_upload_filename("../../etc/evil:doc?.PDF") == "evil_doc_.PDF"
+            assert pdf_extractor.sanitize_upload_filename("..\\..\\Windows\\CON.pdf") == "_CON.pdf"
+            assert pdf_extractor.sanitize_upload_filename("..", default="uploaded.pdf") == "uploaded.pdf"
+            assert pdf_extractor.validate_upload_extension("scan.TIFF") == (True, ".tiff")
+            assert pdf_extractor.validate_upload_extension("script.exe")[0] is False
+
+            orig_temp_env = os.environ.get("PADDLEOCR_TEMP_DIR")
+            orig_keep_env = os.environ.get("DEBUG_KEEP_TEMP")
+            sandbox_temp = tmp_dir / "isolated_temp_uploads"
+            os.environ["PADDLEOCR_TEMP_DIR"] = str(sandbox_temp)
+            try:
+                try:
+                    pdf_extractor.resolve_safe_temp_path(sandbox_temp, ".exe")
+                    raise AssertionError("Expected ValueError for disallowed .exe extension")
+                except ValueError:
+                    pass
+
+                # Default DEBUG_KEEP_TEMP=false: UUID filename on disk, sanitized filename in response, zero leaked temp files
+                os.environ.pop("DEBUG_KEEP_TEMP", None)
+                seen_disk_paths = []
+                prev_proc = api.process_pdf
+
+                def _spy_process(p, pipe, out_d, **kw):
+                    seen_disk_paths.append(Path(p))
+                    assert re.fullmatch(r"[0-9a-f]{32}\.pdf", Path(p).name), Path(p).name
+                    Path(p).relative_to(sandbox_temp.resolve())
+                    return prev_proc(p, pipe, out_d, **kw)
+
+                api.process_pdf = _spy_process
+                try:
+                    trav_name = "../../evil:folder/report final?.pdf"
+                    insp_trav = api.inspect_pdf_upload(file=_make_upload(trav_name, pdf_ok.read_bytes()))
+                    assert insp_trav["filename"] == "report final_.pdf"
+                    assert list(sandbox_temp.iterdir()) == []
+
+                    r_sec = api.extract_pdf(
+                        request=_fake_request("req-sec-008"),
+                        file=_make_upload(trav_name, pdf_ok.read_bytes()),
+                        password=None,
+                    )
+                    assert r_sec.status_code == 200
+                    sec_body = json.loads(r_sec.body)
+                    assert sec_body["filename"] == "report final_.pdf"
+                    assert len(seen_disk_paths) == 1 and not seen_disk_paths[0].exists()
+                    assert list(sandbox_temp.iterdir()) == []
+
+                    # On mid-extraction error, quarantine succeeds and temp upload is still deleted in finally
+                    def _boom_proc(p, pipe, out_d, **kw):
+                        raise RuntimeError("Simulated mid-pipeline boom")
+
+                    api.process_pdf = _boom_proc
+                    r_boom = api.extract_pdf(
+                        request=_fake_request("req-sec-fail"),
+                        file=_make_upload("..\\..\\secret:bad.pdf", pdf_ok.read_bytes()),
+                        password=None,
+                    )
+                    assert r_boom.status_code == 500
+                    assert list(sandbox_temp.iterdir()) == []
+
+                    # DEBUG_KEEP_TEMP=true preserves temp session & UUID upload for debugging
+                    os.environ["DEBUG_KEEP_TEMP"] = "true"
+                    api.process_pdf = _spy_process
+                    r_keep = api.extract_pdf(
+                        request=_fake_request("req-sec-keep"),
+                        file=_make_upload("keep_me.pdf", pdf_ok.read_bytes()),
+                        password=None,
+                    )
+                    assert r_keep.status_code == 200
+                    assert len(seen_disk_paths) == 2 and seen_disk_paths[1].is_file()
+                finally:
+                    api.process_pdf = prev_proc
+            finally:
+                if orig_temp_env is None:
+                    os.environ.pop("PADDLEOCR_TEMP_DIR", None)
+                else:
+                    os.environ["PADDLEOCR_TEMP_DIR"] = orig_temp_env
+                if orig_keep_env is None:
+                    os.environ.pop("DEBUG_KEEP_TEMP", None)
+                else:
+                    os.environ["DEBUG_KEEP_TEMP"] = orig_keep_env
+            print("[PASS] Temp upload UUID naming, traversal blocking, try/finally cleanup & DEBUG_KEEP_TEMP work")
+
+            print("\nALL 12 OBSERVABILITY, RECOVERY, IMAGE, LLM & SECURITY TESTS PASSED!")
         finally:
             api.OUT_DIR = orig_out
             api.LOG_PATH = orig_log

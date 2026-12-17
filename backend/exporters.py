@@ -134,6 +134,22 @@ def _has_extended_unicode(texts: list[str]) -> bool:
     return False
 
 
+def _document_needs_unicode_font(pages: list[dict]) -> bool:
+    """Return True when any page region or table cell contains extended non-Latin characters."""
+    samples = [
+        str(region.get("content") or "")
+        for page in pages
+        for region in page.get("regions", [])
+    ] + [
+        str(cell)
+        for page in pages
+        for region in page.get("regions", [])
+        for row in (region.get("table_data") or [])
+        for cell in row
+    ]
+    return _has_extended_unicode(samples)
+
+
 def _find_unicode_font_path(prefer_non_latin: bool = False) -> Optional[Path]:
     """Locate a Unicode-capable TrueType/TTC font for Pillow/PyMuPDF rendering."""
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
@@ -404,12 +420,31 @@ def export_document_to_docx(document: dict, docx_path: Path) -> Path:
     docx_path.parent.mkdir(parents=True, exist_ok=True)
 
     word_doc = Document()
-    normal_style = word_doc.styles["Normal"]
-    normal_style.font.name = "Calibri"
-    normal_style.font.size = Pt(11)
-
     filename = str(document.get("filename") or "document.pdf")
     pages = document.get("pages", [])
+
+    needs_unicode_font = _document_needs_unicode_font(pages)
+    doc_font_name = "Nirmala UI" if needs_unicode_font else "Calibri"
+
+    normal_style = word_doc.styles["Normal"]
+    normal_style.font.name = doc_font_name
+    normal_style.font.size = Pt(11)
+    if needs_unicode_font:
+        from docx.oxml.ns import qn
+
+        for style_name in ("Normal", "Heading 1", "Heading 2", "Heading 3"):
+            if style_name in word_doc.styles:
+                st = word_doc.styles[style_name]
+                st.font.name = "Nirmala UI"
+                rpr = st.element.get_or_add_rPr()
+                rfonts = rpr.find(qn("w:rFonts"))
+                if rfonts is None:
+                    rfonts = rpr.makeelement(qn("w:rFonts"), {})
+                    rpr.append(rfonts)
+                rfonts.set(qn("w:ascii"), "Nirmala UI")
+                rfonts.set(qn("w:hAnsi"), "Nirmala UI")
+                rfonts.set(qn("w:cs"), "Nirmala UI")
+
     word_doc.add_heading(f"Extracted Document: {filename}", level=1)
     word_doc.add_paragraph(f"Pages processed: {document.get('page_count', len(pages))}")
     trans = document.get("translation")
@@ -464,8 +499,51 @@ def export_document_to_docx(document: dict, docx_path: Path) -> Path:
     return docx_path
 
 
+def _render_html_to_pdf_via_chromium(html_content: str, pdf_path: Path) -> bool:
+    """Render HTML to PDF using Chromium for accurate Indic/Unicode shaping and searchable ToUnicode maps."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content(html_content, wait_until="load")
+                page.pdf(
+                    path=str(pdf_path),
+                    format="A4",
+                    print_background=True,
+                    margin={"top": "14mm", "right": "14mm", "bottom": "14mm", "left": "14mm"},
+                )
+            finally:
+                browser.close()
+        return pdf_path.is_file() and pdf_path.stat().st_size > 0
+    except Exception:
+        return False
+
+
+def _build_report_html(sections: list[str], font_family: str, font_face_css: str = "") -> str:
+    """Wrap report HTML sections with print/Story typography and table styles."""
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'><style>"
+        f"{font_face_css}"
+        f"body{{font-family:{font_family};font-size:10.5pt;line-height:1.45;color:#17213b}}"
+        "h1{font-size:15pt;color:#242457;border-bottom:1px solid #cbd3df;padding-bottom:6px}"
+        "h2{font-size:12.5pt;color:#3c33a5;margin-top:16px}"
+        "h3{font-size:11pt;color:#17213b;margin-top:10px}"
+        "p{margin:6px 0}"
+        "table{border-collapse:collapse;width:100%;margin:10px 0;font-size:9.5pt}"
+        "th,td{border:1px solid #cbd3df;padding:5px 7px;text-align:left;vertical-align:top}"
+        "th{background:#eef2ff;font-weight:bold}"
+        "</style></head><body>" + "".join(sections) + "</body></html>"
+    )
+
+
 def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
-    """Export extracted text and tables to a searchable PDF (.pdf) report via PyMuPDF Story."""
+    """Export extracted text and tables to a searchable PDF (.pdf) report."""
     import pymupdf as fitz
 
     pdf_path = Path(pdf_path)
@@ -514,18 +592,12 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
                     if clean_para:
                         sections.append(f"<p>{html.escape(clean_para).replace(chr(10), '<br/>')}</p>")
 
-    all_text_samples = [
-        str(region.get("content") or "")
-        for page in pages
-        for region in page.get("regions", [])
-    ] + [
-        str(cell)
-        for page in pages
-        for region in page.get("regions", [])
-        for row in (region.get("table_data") or [])
-        for cell in row
-    ]
-    needs_unicode_font = _has_extended_unicode(all_text_samples)
+    needs_unicode_font = _document_needs_unicode_font(pages)
+    if needs_unicode_font:
+        chromium_html = _build_report_html(sections, "'Nirmala UI','Segoe UI',Arial,sans-serif")
+        if _render_html_to_pdf_via_chromium(chromium_html, pdf_path):
+            return pdf_path
+
     font_path = _find_unicode_font_path(prefer_non_latin=True) if needs_unicode_font else None
     font_face_css = ""
     font_family = "sans-serif"
@@ -539,19 +611,7 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
         except Exception:
             archive = None
 
-    story_html = (
-        "<!doctype html><html><head><meta charset='utf-8'><style>"
-        f"{font_face_css}"
-        f"body{{font-family:{font_family};font-size:10.5pt;line-height:1.45;color:#17213b}}"
-        "h1{font-size:15pt;color:#242457;border-bottom:1px solid #cbd3df;padding-bottom:6px}"
-        "h2{font-size:12.5pt;color:#3c33a5;margin-top:16px}"
-        "h3{font-size:11pt;color:#17213b;margin-top:10px}"
-        "p{margin:6px 0}"
-        "table{border-collapse:collapse;width:100%;margin:10px 0;font-size:9.5pt}"
-        "th,td{border:1px solid #cbd3df;padding:5px 7px;text-align:left;vertical-align:top}"
-        "th{background:#eef2ff;font-weight:bold}"
-        "</style></head><body>" + "".join(sections) + "</body></html>"
-    )
+    story_html = _build_report_html(sections, font_family, font_face_css)
 
     story = fitz.Story(story_html, archive=archive) if archive is not None else fitz.Story(story_html)
     writer = fitz.DocumentWriter(str(pdf_path))

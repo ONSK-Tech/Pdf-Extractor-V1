@@ -16,10 +16,16 @@ __pycache__/
 build/
 dist/
 
-# Project generated outputs & logs
+# Project generated outputs, temp uploads & logs
 outputs/
 results/
 output_results/
+tmp/
+temp/
+temp_uploads/
+temp_pages/
+uploads/
+debug.log
 *.log
 *.jsonl
 
@@ -35,6 +41,7 @@ tools/
 # Environment & secrets
 .env
 .env.*
+!.env.example
 
 # IDE / Editor
 .vscode/

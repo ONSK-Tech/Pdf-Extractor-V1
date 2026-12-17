@@ -82,6 +82,13 @@ from pdf_extractor import (
     PDFZeroPagesError,
     ExtractionStoppedError,
     SUPPORTED_IMAGE_EXTENSIONS,
+    ALLOWED_UPLOAD_EXTENSIONS,
+    should_keep_temp_files,
+    validate_upload_extension,
+    sanitize_upload_filename,
+    get_dedicated_temp_dir,
+    resolve_safe_temp_path,
+    managed_temp_workspace,
     is_supported_image_path,
     validate_image_file,
     parse_page_range,
@@ -95,7 +102,14 @@ from pdf_extractor import (
     process_pdf_safe,
     log_ocr_event,
 )
-from llm_corrector import correct_ocr_blocks, correct_ocr_text
+from llm_corrector import correct_ocr_blocks, correct_ocr_text, new_llm_stats
+from post_processor import (
+    extract_numeric_tokens,
+    is_protected_table_or_media_block,
+    preprocess_ocr_text,
+    repair_and_translate_blocks,
+    validate_fidelity,
+)
 from cli import main
 
 __all__ = [
@@ -144,6 +158,17 @@ __all__ = [
     "PDFCorruptError",
     "PDFPasswordProtectedError",
     "PDFZeroPagesError",
+    "ExtractionStoppedError",
+    "SUPPORTED_IMAGE_EXTENSIONS",
+    "ALLOWED_UPLOAD_EXTENSIONS",
+    "should_keep_temp_files",
+    "validate_upload_extension",
+    "sanitize_upload_filename",
+    "get_dedicated_temp_dir",
+    "resolve_safe_temp_path",
+    "managed_temp_workspace",
+    "is_supported_image_path",
+    "validate_image_file",
     "parse_page_range",
     "masked_password_input",
     "_predict_with_grouped_text",
@@ -156,6 +181,12 @@ __all__ = [
     "log_ocr_event",
     "correct_ocr_blocks",
     "correct_ocr_text",
+    "new_llm_stats",
+    "preprocess_ocr_text",
+    "extract_numeric_tokens",
+    "validate_fidelity",
+    "repair_and_translate_blocks",
+    "is_protected_table_or_media_block",
     "TranslationUnavailableError",
     "detect_language",
     "get_translation_capabilities",

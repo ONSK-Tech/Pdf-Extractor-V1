@@ -970,7 +970,9 @@ def translate_document(
             if rtype == "figure" and _is_non_translatable(orig_content):
                 continue
             if orig_content.strip():
-                text_regions.append((region, orig_content))
+                from post_processor import preprocess_ocr_text
+                cleaned_for_trans = preprocess_ocr_text(orig_content)
+                text_regions.append((region, cleaned_for_trans))
 
         if text_regions and page_src != tgt_norm:
             translated_blocks, _, used_eng = translate_batch(

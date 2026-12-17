@@ -105,6 +105,14 @@ function Results({ result, languageCatalog, onTranslated }) {
     })));
   const activeDownloads = showOriginal && result.original_downloads ? result.original_downloads : (result.downloads || []);
   const emptyPages = result.diagnostics?.empty_pages || [];
+  const llmStats = result.diagnostics?.llm_correction;
+  const llmSummary = result.llm_correction_enabled
+    ? (llmStats?.error_blocks > 0
+      ? ' · LLM offline (regex cleanup applied)'
+      : llmStats
+        ? ` · LLM OCR correction (${llmStats.modified_blocks || 0}/${llmStats.attempted_blocks || 0} refined)`
+        : ' · LLM OCR correction enabled')
+    : '';
   const extractionId = result.diagnostics?.extraction_id || result.extraction_id;
   const total = result.summary?.timings?.total_api_seconds;
   const metrics = [
@@ -150,7 +158,7 @@ function Results({ result, languageCatalog, onTranslated }) {
     </div>
     {(result.request_id || hasTranslation) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
       {result.request_id ? `Request ${result.request_id}` : ''}
-      {result.llm_correction_enabled ? ' · LLM OCR correction enabled' : ''}
+      {llmSummary}
       {hasTranslation ? ` · Converted ${result.translation.source_language_name || result.translation.source_language} → ${result.translation.target_language_name || result.translation.target_language}` : ''}
     </Typography>}
     {emptyPages.length > 0 && <Alert severity="warning" sx={{ mt: 1.5 }}>
@@ -396,11 +404,14 @@ export default function App() {
             const current = Math.max(0, Math.min(event.completed_pages || 0, total));
             const fraction = Math.min(0.99, Math.max(0, event.fraction ?? 0));
             const baseDetail = {
-              opening: 'Opening PDF', waiting: 'Waiting for OCR', reading: 'Reading PDF pages',
+              opening: 'Opening PDF', waiting: 'Queued for OCR', reading: 'Reading PDF pages',
+              starting: 'Starting OCR engine',
               extracting: `${current}/${total} pages processed`, layout: 'Organizing extracted content',
               translating: `Translating to ${selectedTargetLang.toUpperCase()} (${current}/${total} pages)`,
               exporting: 'Building Word and PDF', finalizing: 'Final checks',
             }[event.phase] || 'Processing PDF';
+            const indeterminate = Boolean(event.indeterminate);
+            const phaseLabel = event.phase === 'waiting' ? 'Queued' : 'Starting';
             const detail = useLlmCorrection && event.phase === 'extracting'
               ? `${baseDetail} · LLM correction` : baseDetail;
             shownPercent = Math.max(shownPercent,
@@ -408,6 +419,7 @@ export default function App() {
             setProgress({
               value: shownPercent, detail: `${prefix} · ${detail}`,
               extracted: extractedPages + current, total: runPageTotal,
+              indeterminate, phaseLabel,
             });
           }, stop.signal, {
             enableLlmCorrection: useLlmCorrection,
@@ -487,7 +499,7 @@ export default function App() {
             </div>
           </div>
           <h1 id="workspace-title">Extract text and tables from PDFs &amp; images</h1>
-          <p>Upload a digital PDF, scanned PDF, or document image, review the results by page, and download the files you need.</p>
+          <p>Upload a digital PDF, scanned PDF or document image, review the results by page and download the files you need.</p>
         </div>
         <div className="hero-illustration" aria-hidden="true">
           <div className="illustration-sheet sheet-back" />
@@ -602,8 +614,14 @@ export default function App() {
             </div>
             <div className="upload-controls">
               {progress && <div className={`progress-card ${progress.stopped ? 'progress-stopped' : ''}`} aria-live="polite">
-                <div><strong>{progress.value}%</strong><span>{formatDuration(elapsed)} elapsed</span></div>
-                <LinearProgress variant="determinate" color={progress.attention || progress.stopped || stopping ? 'warning' : 'primary'} value={progress.value} aria-label="Extraction progress" aria-valuetext={progress.attention ? `Needs attention at ${progress.value}%` : undefined} />
+                <div><strong>{progress.indeterminate ? progress.phaseLabel : `${progress.value}%`}</strong><span>{formatDuration(elapsed)} elapsed</span></div>
+                <LinearProgress
+                  variant={progress.indeterminate ? 'indeterminate' : 'determinate'}
+                  color={progress.attention || progress.stopped || stopping ? 'warning' : 'primary'}
+                  value={progress.value}
+                  aria-label={progress.indeterminate ? progress.phaseLabel : 'Extraction progress'}
+                  aria-valuetext={progress.attention ? `Needs attention at ${progress.value}%` : undefined}
+                />
                 <div className="progress-detail"><span>{stopping ? 'Stopping after the current step…' : progress.detail}</span><span>{progress.extracted}{progress.total === null ? '' : ` / ${progress.total}`} pages</span></div>
               </div>}
               <div className="upload-action">

@@ -62,12 +62,12 @@ startxref
 %%EOF"""
     zero_pdf.write_bytes(zero_bytes)
 
-    # 3. Encrypted PDF (password: "secret123")
+    # 3. Encrypted PDF (password intentionally contains leading/trailing spaces)
     enc_pdf = TEST_DIR / "encrypted_sample.pdf"
     doc_enc = fitz.open()
     page = doc_enc.new_page()
     page.insert_text((50, 50), "This is protected content.")
-    doc_enc.save(str(enc_pdf), encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="secret123")
+    doc_enc.save(str(enc_pdf), encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=" secret ")
     doc_enc.close()
 
     # 4. Multi-page normal PDF (5 pages)
@@ -119,7 +119,7 @@ def run_tests():
     # Test 3: Password-protected PDF (without password)
     # -------------------------------------------------------------
     print("\n[TEST 3A] Testing Encrypted PDF without password (skip)...")
-    doc, err = process_pdf_safe(enc_pdf, mock_pipeline, TEST_DIR)
+    doc, err = process_pdf_safe(enc_pdf, mock_pipeline, TEST_DIR, interactive=False)
     if doc is None and err and err.get("status") == "skipped" and err.get("reason") == "password_protected":
         print(f"  PASS: Encrypted PDF cleanly skipped -> Status: {err['status']}, Reason: {err['reason']}")
         log_ocr_event(LOG_FILE, "WARNING", enc_pdf.name, err["message"])
@@ -131,7 +131,7 @@ def run_tests():
     # Test 3B: Password-protected PDF (with valid password)
     # -------------------------------------------------------------
     print("\n[TEST 3B] Testing Encrypted PDF with correct password...")
-    doc, err = process_pdf_safe(enc_pdf, mock_pipeline, TEST_DIR, password="secret123")
+    doc, err = process_pdf_safe(enc_pdf, mock_pipeline, TEST_DIR, password=" secret ")
     if doc and doc.get("page_count") == 1:
         print(f"  PASS: Encrypted PDF successfully authenticated and processed -> Pages: {doc['page_count']}")
     else:

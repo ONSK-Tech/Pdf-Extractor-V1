@@ -17,11 +17,14 @@ export default defineConfig(({ mode }) => {
     plugins: [react()],
     server: { proxy },
     preview: { proxy },
-    build: { rollupOptions: { output: { manualChunks(id) {
-      if (id.includes('/node_modules/')) {
-        if (id.includes('/@mui/') || id.includes('/@emotion/')) return 'material-ui';
-        return 'vendor';
-      }
-    } } } },
+    build: {
+      sourcemap: false,
+      rollupOptions: { output: { manualChunks(id) {
+        if (id.includes('/node_modules/')) {
+          if (id.includes('/@mui/') || id.includes('/@emotion/')) return 'material-ui';
+          return 'vendor';
+        }
+      } } },
+    },
   };
 });

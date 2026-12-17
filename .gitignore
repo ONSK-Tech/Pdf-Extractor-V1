@@ -18,8 +18,20 @@ backend/dist/
 backend/outputs/
 backend/results/
 backend/output_results/
+debug.log
 *.log
 *.jsonl
+
+# Temporary upload and intermediate processing directories
+tmp/
+temp/
+temp_uploads/
+temp_pages/
+backend/tmp/
+backend/temp/
+backend/temp_uploads/
+backend/temp_pages/
+backend/uploads/
 
 # Local models, caches & llama.cpp runtime binaries
 .paddlex/
@@ -46,6 +58,7 @@ pnpm-debug.log*
 # Environment & secrets
 .env
 .env.*
+!.env.example
 
 # IDE / Editor & OS files
 .vscode/

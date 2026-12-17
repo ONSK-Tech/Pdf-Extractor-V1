@@ -167,24 +167,39 @@ def get_managed_llama_status() -> dict:
     }
 
 
+def _cpu_only_device_args(gpu_layers: str) -> list[str]:
+    try:
+        cpu_only = int(gpu_layers) == 0
+    except ValueError:
+        cpu_only = False
+    return ["--device", "none", "--mmproj-device", "none"] if cpu_only else []
+
+
 def start_managed_llama_server(
     concurrency: int = 1,
     gpu_layers: int | None = None,
     startup_timeout: float = 180.0,
     preferred_port: int | None = None,
+    reuse_existing: bool = True,
 ) -> str:
     """Start local llama-server (Vulkan iGPU + CPU) if not already running and return /v1 URL."""
     global _MANAGED_LLAMA_PROC, _MANAGED_LLAMA_URL, _MANAGED_LLAMA_PORT
     global _MANAGED_LLAMA_CONCURRENCY, _MANAGED_LLAMA_GPU_LAYERS, _MANAGED_LLAMA_LOG_PATH
 
-    if _MANAGED_LLAMA_PROC is not None and _MANAGED_LLAMA_PROC.poll() is None and _MANAGED_LLAMA_URL:
+    if reuse_existing and _MANAGED_LLAMA_PROC is not None and _MANAGED_LLAMA_PROC.poll() is None and _MANAGED_LLAMA_URL:
         if _is_llama_server_ready(_MANAGED_LLAMA_URL):
             return _MANAGED_LLAMA_URL
 
-    env_port = int(os.environ.get("PADDLEOCR_LLAMA_PORT", "8080"))
+    raw_port = os.environ.get("PADDLEOCR_LLAMA_PORT", "8080").strip()
+    try:
+        env_port = int(raw_port)
+        if not 1 <= env_port <= 65535:
+            raise ValueError
+    except (TypeError, ValueError):
+        env_port = 8080
     target_preferred_port = preferred_port or _MANAGED_LLAMA_PORT or env_port
     preferred_url = f"http://127.0.0.1:{target_preferred_port}/v1"
-    if _is_llama_server_ready(preferred_url):
+    if reuse_existing and _is_llama_server_ready(preferred_url):
         _MANAGED_LLAMA_URL = preferred_url
         return preferred_url
 
@@ -220,6 +235,7 @@ def start_managed_llama_server(
         "-np", str(n_slots),
         "-t", str(threads),
     ]
+    cmd.extend(_cpu_only_device_args(ngl))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     with open(log_path, "ab") as log_file:
         banner = f"\n=== starting llama-server on port {port} ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n".encode("utf-8")
@@ -295,6 +311,7 @@ def recover_managed_llama_server(force_cpu: bool = False) -> dict:
         concurrency=1 if force_cpu else _MANAGED_LLAMA_CONCURRENCY,
         gpu_layers=target_ngl,
         preferred_port=previous_port,
+        reuse_existing=False,
     )
     return {
         "restarted": True,

@@ -23,7 +23,6 @@ Usage:
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Optional
 import copy
@@ -72,8 +71,13 @@ from pdf_extractor import (
     ExtractionStoppedError,
     SUPPORTED_IMAGE_EXTENSIONS,
     is_supported_image_path,
+    managed_temp_workspace,
     process_pdf,
+    resolve_safe_temp_path,
+    sanitize_upload_filename,
+    should_keep_temp_files,
     validate_image_file,
+    validate_upload_extension,
 )
 from layout_sort import to_builtin
 from exporters import (
@@ -108,6 +112,8 @@ def _compute_progress_fraction(phase: str, completed_pages: int, total_pages: in
     if phase == "opening":
         return 0.02
     if phase == "waiting":
+        return 0.0
+    if phase == "starting":
         return 0.05
     if phase == "reading":
         return 0.08
@@ -615,6 +621,13 @@ def _process_and_build_response(
     print(f"VL Backend     : {get_active_vl_backend()}")
     if translation_meta:
         print(f"Translation    : {translation_meta.get('source_language')} -> {translation_meta.get('target_language')} ({translation_meta.get('translation_seconds', 0):.2f}s)")
+    llm_meta = quality.get("llm_correction")
+    if isinstance(llm_meta, dict):
+        print(
+            f"LLM Correction : {llm_meta.get('modified_blocks', 0)}/{llm_meta.get('attempted_blocks', 0)} modified "
+            f"(rejected={llm_meta.get('rejected_ratio_blocks', 0)}, errors={llm_meta.get('error_blocks', 0)}, "
+            f"model={llm_meta.get('model')}, {llm_meta.get('correction_seconds', 0):.2f}s)"
+        )
     print(f"Total Request  : {active_bundle['total_api_seconds']:.2f}s")
     print(f"PDF Loading    : {doc_timings.get('pdf_loading_seconds', 0):.2f}s")
     print(f"Preprocessing  : {doc_timings.get('total_preprocessing_seconds', 0):.2f}s")
@@ -993,10 +1006,51 @@ def submit_feedback(payload: FeedbackRequest, request: Request):
 
 
 def _is_supported_upload(filename: Optional[str]) -> tuple[bool, str]:
-    suffix = Path(filename or "").suffix.lower()
-    if suffix == ".pdf" or suffix in SUPPORTED_IMAGE_EXTENSIONS:
-        return True, suffix
-    return False, suffix
+    return validate_upload_extension(filename)
+
+
+def _handle_extract_exception(
+    request_id: str,
+    filename: str,
+    pdf_path: Optional[Path],
+    stage: str,
+    exc: Exception,
+) -> JSONResponse:
+    """Quarantine failed input while still on disk, log event, and return structured 500."""
+    tb_lines = traceback.format_exc().splitlines()[-12:]
+    llama_tail = get_llama_log_tail(15)
+    quarantine = quarantine_failed_pdf(
+        OUT_DIR,
+        request_id,
+        filename,
+        pdf_path,
+        stage,
+        exc,
+        traceback_lines=tb_lines,
+        llama_log_tail=llama_tail,
+    )
+    _log_status(filename, "ERROR", f"[{request_id}] Failed at {stage}: {exc}")
+    record_api_event(OUT_DIR, {
+        "request_id": request_id,
+        "filename": filename,
+        "level": "ERROR",
+        "stage": stage,
+        "status": "failed",
+        "error_type": type(exc).__name__,
+        "message": str(exc),
+        "quarantine_dir": quarantine.get("quarantine_dir"),
+        "replay_command": quarantine.get("replay_command"),
+    })
+    print(f"[{request_id}] OCR processing failed at {stage}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": f"PDF processing failed at '{stage}': {exc}",
+            "request_id": request_id,
+            "stage": stage,
+            "quarantine": quarantine,
+        },
+    )
 
 
 @app.post("/inspect", summary="Inspect a PDF or image for page count and encryption status")
@@ -1004,55 +1058,70 @@ def inspect_pdf_upload(
     file: UploadFile = File(..., description="PDF or image file to inspect"),
 ):
     """Fast preflight inspection used by the frontend before queueing extractions."""
-    filename = file.filename or "uploaded_file"
-    supported, suffix = _is_supported_upload(file.filename)
+    filename = sanitize_upload_filename(file.filename, default="uploaded_file")
+    supported, suffix = validate_upload_extension(file.filename)
     if not supported:
+        try:
+            file.file.close()
+        except Exception:
+            pass
         return JSONResponse(
             status_code=400,
             content={"detail": "Please upload a valid PDF or image file (.pdf, .png, .jpg, .jpeg, .webp, .bmp, .tif)."},
         )
+    upload_path: Optional[Path] = None
     try:
-        with TemporaryDirectory(prefix="paddleocr_inspect_") as temp_dir:
-            upload_path = Path(temp_dir) / f"inspect_document{suffix}"
-            with upload_path.open("wb") as dest:
-                shutil.copyfileobj(file.file, dest)
-            if upload_path.stat().st_size == 0:
-                return JSONResponse(status_code=400, content={"detail": "Uploaded file is empty."})
+        with managed_temp_workspace(prefix="inspect_") as temp_dir:
+            upload_path = resolve_safe_temp_path(temp_dir, suffix, prefix="inspect_")
+            try:
+                with upload_path.open("wb") as dest:
+                    shutil.copyfileobj(file.file, dest)
+                if upload_path.stat().st_size == 0:
+                    return JSONResponse(status_code=400, content={"detail": "Uploaded file is empty."})
 
-            if suffix in SUPPORTED_IMAGE_EXTENSIONS:
+                if suffix in SUPPORTED_IMAGE_EXTENSIONS:
+                    try:
+                        validate_image_file(upload_path)
+                    except Exception as exc:
+                        return JSONResponse(status_code=400, content={"detail": f"Corrupt or unreadable image: {exc}"})
+                    return {
+                        "filename": filename,
+                        "page_count": 1,
+                        "password_protected": False,
+                        "file_type": "image",
+                    }
+
+                with upload_path.open("rb") as src:
+                    if not src.read(5).startswith(b"%PDF-"):
+                        return JSONResponse(status_code=400, content={"detail": "File does not have a valid PDF signature."})
                 try:
-                    validate_image_file(upload_path)
+                    doc = fitz.open(str(upload_path))
                 except Exception as exc:
-                    return JSONResponse(status_code=400, content={"detail": f"Corrupt or unreadable image: {exc}"})
+                    return JSONResponse(status_code=400, content={"detail": f"Corrupt or unreadable PDF: {exc}"})
+                try:
+                    is_encrypted = bool(getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False))
+                    page_count = int(len(doc))
+                finally:
+                    doc.close()
+                if page_count <= 0:
+                    return JSONResponse(status_code=400, content={"detail": "PDF contains zero pages."})
                 return {
                     "filename": filename,
-                    "page_count": 1,
-                    "password_protected": False,
-                    "file_type": "image",
+                    "page_count": page_count,
+                    "password_protected": is_encrypted,
+                    "file_type": "pdf",
                 }
-
-            with upload_path.open("rb") as src:
-                if not src.read(5).startswith(b"%PDF-"):
-                    return JSONResponse(status_code=400, content={"detail": "File does not have a valid PDF signature."})
-            try:
-                doc = fitz.open(str(upload_path))
-            except Exception as exc:
-                return JSONResponse(status_code=400, content={"detail": f"Corrupt or unreadable PDF: {exc}"})
-            try:
-                is_encrypted = bool(getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False))
-                page_count = int(len(doc))
             finally:
-                doc.close()
-            if page_count <= 0:
-                return JSONResponse(status_code=400, content={"detail": "PDF contains zero pages."})
-            return {
-                "filename": filename,
-                "page_count": page_count,
-                "password_protected": is_encrypted,
-                "file_type": "pdf",
-            }
+                if upload_path is not None and not should_keep_temp_files():
+                    try:
+                        upload_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
     finally:
-        file.file.close()
+        try:
+            file.file.close()
+        except Exception:
+            pass
 
 
 @app.get("/progress/{token}", summary="Poll live page extraction progress for an active upload")
@@ -1066,6 +1135,7 @@ def get_extract_progress(token: str):
         "completed_pages": entry["completed_pages"],
         "total_pages": entry["total_pages"],
         "fraction": entry.get("fraction", 0.0),
+        "indeterminate": entry.get("phase") in {"waiting", "starting"},
         "stop_requested": bool(entry.get("stop_requested", False)),
     }
 
@@ -1104,7 +1174,7 @@ def extract_pdf(
     llm_correction_enabled = _parse_bool_form(enable_llm_correction, default=False)
     clean_target_lang = _clean_lang_param(target_language)
     clean_source_lang = _clean_lang_param(source_language, default="auto") or "auto"
-    filename = file.filename or "uploaded.pdf"
+    filename = sanitize_upload_filename(file.filename, default="uploaded.pdf")
     stage = "upload_validation"
     _set_progress(progress_token, "opening", 0, 0)
 
@@ -1112,6 +1182,10 @@ def extract_pdf(
         caps = get_translation_capabilities()
         supported_targets = {item["code"] for item in caps.get("target_languages", [])}
         if clean_target_lang not in supported_targets:
+            try:
+                file.file.close()
+            except Exception:
+                pass
             return JSONResponse(
                 status_code=400,
                 content={
@@ -1124,8 +1198,12 @@ def extract_pdf(
                 },
             )
 
-    supported, suffix = _is_supported_upload(file.filename)
+    supported, suffix = validate_upload_extension(file.filename)
     if not supported:
+        try:
+            file.file.close()
+        except Exception:
+            pass
         _log_status(filename, "WARNING", f"[{request_id}] Rejected unsupported upload ({suffix or 'no extension'})")
         record_api_event(OUT_DIR, {
             "request_id": request_id,
@@ -1149,251 +1227,258 @@ def extract_pdf(
     # Clean Swagger placeholder "string" or whitespace
     clean_password = None
     if isinstance(password, str):
-        val = password.strip()
-        if val and val.lower() != "string":
-            clean_password = val
+        if password and password.lower() != "string":
+            clean_password = password
 
     pdf_path: Optional[Path] = None
     try:
-        with TemporaryDirectory(prefix="paddleocr_api_") as temp_dir:
-            temp_path = Path(temp_dir)
-            pdf_path = temp_path / f"uploaded_document{suffix}"
+        with managed_temp_workspace(prefix="upload_") as temp_path:
+            pdf_path = resolve_safe_temp_path(temp_path, suffix)
+            try:
+                # 1. Save uploaded file to dedicated temp folder under UUID filename
+                with pdf_path.open("wb") as dest:
+                    shutil.copyfileobj(file.file, dest)
 
-            # 1. Save uploaded file to temp folder
-            with pdf_path.open("wb") as dest:
-                shutil.copyfileobj(file.file, dest)
+                if pdf_path.stat().st_size == 0:
+                    raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-            if pdf_path.stat().st_size == 0:
-                raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
-            is_image = is_supported_image_path(pdf_path)
-            if is_image:
-                stage = "image_validation"
-                try:
-                    validate_image_file(pdf_path)
-                except Exception as exc:
-                    quarantine = quarantine_failed_pdf(
-                        OUT_DIR, request_id, filename, pdf_path, stage, exc,
-                    )
-                    _log_status(filename, "ERROR", f"[{request_id}] Corrupt image at {stage}: {exc}")
-                    record_api_event(OUT_DIR, {
-                        "request_id": request_id,
-                        "filename": filename,
-                        "level": "ERROR",
-                        "stage": stage,
-                        "status": "failed",
-                        "error_type": type(exc).__name__,
-                        "message": str(exc),
-                        "quarantine_dir": quarantine.get("quarantine_dir"),
-                    })
-                    return JSONResponse(
-                        status_code=400,
-                        content={
-                            "detail": f"Corrupt or unreadable image: {exc}",
+                is_image = is_supported_image_path(pdf_path)
+                if is_image:
+                    stage = "image_validation"
+                    try:
+                        validate_image_file(pdf_path)
+                    except Exception as exc:
+                        quarantine = quarantine_failed_pdf(
+                            OUT_DIR, request_id, filename, pdf_path, stage, exc,
+                        )
+                        _log_status(filename, "ERROR", f"[{request_id}] Corrupt image at {stage}: {exc}")
+                        record_api_event(OUT_DIR, {
                             "request_id": request_id,
+                            "filename": filename,
+                            "level": "ERROR",
                             "stage": stage,
-                            "quarantine": quarantine,
-                        },
-                    )
-                is_encrypted = False
-                total_doc_pages = 1
-            else:
-                with pdf_path.open("rb") as src:
-                    if not src.read(5).startswith(b"%PDF-"):
-                        raise HTTPException(status_code=400, detail="File does not have a valid PDF signature.")
+                            "status": "failed",
+                            "error_type": type(exc).__name__,
+                            "message": str(exc),
+                            "quarantine_dir": quarantine.get("quarantine_dir"),
+                        })
+                        return JSONResponse(
+                            status_code=400,
+                            content={
+                                "detail": f"Corrupt or unreadable image: {exc}",
+                                "request_id": request_id,
+                                "stage": stage,
+                                "quarantine": quarantine,
+                            },
+                        )
+                    is_encrypted = False
+                    total_doc_pages = 1
+                else:
+                    with pdf_path.open("rb") as src:
+                        if not src.read(5).startswith(b"%PDF-"):
+                            raise HTTPException(status_code=400, detail="File does not have a valid PDF signature.")
 
-                # 2. Inspect encryption with PyMuPDF
-                stage = "encryption_check"
-                try:
-                    doc = fitz.open(str(pdf_path))
-                    is_encrypted = bool(getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False))
-                except Exception as exc:
-                    quarantine = quarantine_failed_pdf(
-                        OUT_DIR, request_id, filename, pdf_path, stage, exc,
-                    )
-                    _log_status(filename, "ERROR", f"[{request_id}] Corrupt PDF at {stage}: {exc}")
-                    record_api_event(OUT_DIR, {
-                        "request_id": request_id,
-                        "filename": filename,
-                        "level": "ERROR",
-                        "stage": stage,
-                        "status": "failed",
-                        "error_type": type(exc).__name__,
-                        "message": str(exc),
-                        "quarantine_dir": quarantine.get("quarantine_dir"),
-                    })
-                    return JSONResponse(
-                        status_code=400,
-                        content={
-                            "detail": f"Corrupt or unreadable PDF: {exc}",
+                    # 2. Inspect encryption with PyMuPDF
+                    stage = "encryption_check"
+                    try:
+                        doc = fitz.open(str(pdf_path))
+                        is_encrypted = bool(getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False))
+                    except Exception as exc:
+                        quarantine = quarantine_failed_pdf(
+                            OUT_DIR, request_id, filename, pdf_path, stage, exc,
+                        )
+                        _log_status(filename, "ERROR", f"[{request_id}] Corrupt PDF at {stage}: {exc}")
+                        record_api_event(OUT_DIR, {
                             "request_id": request_id,
+                            "filename": filename,
+                            "level": "ERROR",
                             "stage": stage,
-                            "quarantine": quarantine,
-                        },
-                    )
+                            "status": "failed",
+                            "error_type": type(exc).__name__,
+                            "message": str(exc),
+                            "quarantine_dir": quarantine.get("quarantine_dir"),
+                        })
+                        return JSONResponse(
+                            status_code=400,
+                            content={
+                                "detail": f"Corrupt or unreadable PDF: {exc}",
+                                "request_id": request_id,
+                                "stage": stage,
+                                "quarantine": quarantine,
+                            },
+                        )
 
-                # 3. Handle protected PDF
-                if is_encrypted:
-                    if clean_password:
-                        authenticated = bool(doc.authenticate(clean_password))
-                        doc.close()
-                        if not authenticated:
-                            _log_status(filename, "WARNING", f"[{request_id}] Incorrect password provided; file skipped")
+                    # 3. Handle protected PDF
+                    if is_encrypted:
+                        if clean_password:
+                            authenticated = bool(doc.authenticate(clean_password))
+                            doc.close()
+                            if not authenticated:
+                                _log_status(filename, "WARNING", f"[{request_id}] Incorrect password provided; file skipped")
+                                record_api_event(OUT_DIR, {
+                                    "request_id": request_id,
+                                    "filename": filename,
+                                    "level": "WARNING",
+                                    "stage": stage,
+                                    "status": "skipped",
+                                    "reason": "incorrect_password",
+                                })
+                                print(f"[API] Incorrect password for protected PDF '{filename}'. Skipping file.")
+                                return JSONResponse(
+                                    status_code=200,
+                                    content={
+                                        "status": "skipped",
+                                        "request_id": request_id,
+                                        "filename": filename,
+                                        "reason": "incorrect_password",
+                                        "message": f"Password was incorrect for '{filename}'. Skipped from processing.",
+                                    },
+                                )
+                        else:
+                            doc.close()
+                            _log_status(filename, "WARNING", f"[{request_id}] Password-protected PDF skipped (no password provided)")
                             record_api_event(OUT_DIR, {
                                 "request_id": request_id,
                                 "filename": filename,
                                 "level": "WARNING",
                                 "stage": stage,
                                 "status": "skipped",
-                                "reason": "incorrect_password",
+                                "reason": "password_protected",
                             })
-                            print(f"[API] Incorrect password for protected PDF '{filename}'. Skipping file.")
+                            print(f"[API] Protected PDF '{filename}' skipped because no password was provided.")
                             return JSONResponse(
                                 status_code=200,
                                 content={
                                     "status": "skipped",
                                     "request_id": request_id,
                                     "filename": filename,
-                                    "reason": "incorrect_password",
-                                    "message": f"Password was incorrect for '{filename}'. Skipped from processing.",
+                                    "reason": "password_protected",
+                                    "message": f"PDF '{filename}' is password-protected. Skipped from processing because no password was provided.",
                                 },
                             )
                     else:
+                        total_doc_pages = int(len(doc))
                         doc.close()
-                        _log_status(filename, "WARNING", f"[{request_id}] Password-protected PDF skipped (no password provided)")
-                        record_api_event(OUT_DIR, {
-                            "request_id": request_id,
-                            "filename": filename,
-                            "level": "WARNING",
-                            "stage": stage,
-                            "status": "skipped",
-                            "reason": "password_protected",
-                        })
-                        print(f"[API] Protected PDF '{filename}' skipped because no password was provided.")
-                        return JSONResponse(
-                            status_code=200,
-                            content={
-                                "status": "skipped",
-                                "request_id": request_id,
-                                "filename": filename,
-                                "reason": "password_protected",
-                                "message": f"PDF '{filename}' is password-protected. Skipped from processing because no password was provided.",
-                            },
-                        )
-                else:
-                    total_doc_pages = int(len(doc))
-                    doc.close()
 
-                if is_encrypted:
-                    try:
-                        tmp_doc = fitz.open(str(pdf_path))
-                        total_doc_pages = int(len(tmp_doc))
-                        tmp_doc.close()
-                    except Exception:
-                        total_doc_pages = 0
+                    if is_encrypted:
+                        try:
+                            tmp_doc = fitz.open(str(pdf_path))
+                            total_doc_pages = int(len(tmp_doc))
+                            tmp_doc.close()
+                        except Exception:
+                            total_doc_pages = 0
 
-            # 4. Verify VLM health + run OCR pipeline
-            stage = "ocr_extraction"
-            _set_progress(progress_token, "waiting", 0, total_doc_pages)
-            if _is_stop_requested(progress_token):
-                raise ExtractionStoppedError("Extraction stopped by user.")
-            print(f"\n[{request_id}] Processing: {filename}")
-            with app.state.ocr_lock:
+                # 4. Verify VLM health + run OCR pipeline
+                stage = "ocr_extraction"
+                _set_progress(progress_token, "waiting", 0, total_doc_pages)
                 if _is_stop_requested(progress_token):
                     raise ExtractionStoppedError("Extraction stopped by user.")
-                _set_progress(progress_token, "extracting", 0, total_doc_pages)
-                vlm_health = ensure_vlm_healthy(auto_restart=True)
-                if vlm_health.get("port_changed") or getattr(app.state, "ocr_pipeline", None) is None:
-                    app.state.ocr_pipeline = create_ocr_pipeline()
-                pre_url = get_managed_llama_status().get("server_url")
-                proc_params = inspect.signature(process_pdf).parameters
-                extract_kwargs = {
-                    "password": clean_password,
-                    "interactive": False,
-                }
-                if progress_token and "progress_callback" in proc_params:
-                    extract_kwargs["progress_callback"] = lambda done, tot: _set_progress(
-                        progress_token, "extracting", done, tot
+                print(f"\n[{request_id}] Processing: {filename}")
+                with app.state.ocr_lock:
+                    if _is_stop_requested(progress_token):
+                        raise ExtractionStoppedError("Extraction stopped by user.")
+                    _set_progress(progress_token, "starting", 0, total_doc_pages)
+                    vlm_health = ensure_vlm_healthy(auto_restart=True)
+                    if vlm_health.get("port_changed") or getattr(app.state, "ocr_pipeline", None) is None:
+                        app.state.ocr_pipeline = create_ocr_pipeline()
+                    pre_url = get_managed_llama_status().get("server_url")
+                    proc_params = inspect.signature(process_pdf).parameters
+                    extract_kwargs = {
+                        "password": clean_password,
+                        "interactive": False,
+                    }
+                    if progress_token and "progress_callback" in proc_params:
+                        extract_kwargs["progress_callback"] = lambda done, tot: _set_progress(
+                            progress_token, "extracting", done, tot
+                        )
+                    if progress_token and "cancel_check" in proc_params:
+                        extract_kwargs["cancel_check"] = lambda: _is_stop_requested(progress_token)
+                    if "enable_llm_correction" in proc_params:
+                        extract_kwargs["enable_llm_correction"] = llm_correction_enabled
+                    _set_progress(progress_token, "extracting", 0, total_doc_pages)
+                    document = process_pdf(
+                        pdf_path,
+                        app.state.ocr_pipeline,
+                        temp_path,
+                        **extract_kwargs,
                     )
-                if progress_token and "cancel_check" in proc_params:
-                    extract_kwargs["cancel_check"] = lambda: _is_stop_requested(progress_token)
-                if "enable_llm_correction" in proc_params:
-                    extract_kwargs["enable_llm_correction"] = llm_correction_enabled
-                document = process_pdf(
-                    pdf_path,
-                    app.state.ocr_pipeline,
-                    temp_path,
-                    **extract_kwargs,
-                )
-                post_status = get_managed_llama_status()
-                post_url = post_status.get("server_url")
-                if post_status.get("backend") == "llama-cpp-server" and post_url and post_url != pre_url:
-                    app.state.ocr_pipeline = create_ocr_pipeline(
-                        vl_backend="llama-cpp-server",
-                        vl_server_url=post_url,
+                    post_status = get_managed_llama_status()
+                    post_url = post_status.get("server_url")
+                    if post_status.get("backend") == "llama-cpp-server" and post_url and post_url != pre_url:
+                        app.state.ocr_pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server")
+
+                if _is_stop_requested(progress_token):
+                    raise ExtractionStoppedError("Extraction stopped by user.")
+
+                # 5. Build and return structured response (with optional offline translation)
+                stage = "export_formatting"
+                _set_progress(progress_token, "exporting", total_doc_pages, total_doc_pages)
+
+                try:
+                    response_data = _process_and_build_response(
+                        filename,
+                        document,
+                        request_start=request_start,
+                        request_id=request_id,
+                        llm_correction_enabled=llm_correction_enabled,
+                        target_language=clean_target_lang,
+                        source_language=clean_source_lang,
+                        progress_callback=(
+                            (lambda done, tot: _set_progress(progress_token, "translating", done, tot))
+                            if clean_target_lang
+                            else None
+                        ),
+                        progress_token=progress_token,
+                    )
+                except TranslationUnavailableError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
+
+                stage = "export_formatting"
+                _set_progress(progress_token, "finalizing", total_doc_pages, total_doc_pages)
+
+                quality = response_data.get("diagnostics", {})
+                if quality.get("empty_pages") and len(quality["empty_pages"]) == response_data["summary"]["page_count"]:
+                    quarantine_failed_pdf(
+                        OUT_DIR,
+                        request_id,
+                        filename,
+                        pdf_path,
+                        "empty_extraction",
+                        "All pages returned 0 regions",
+                        traceback_lines=[],
+                        llama_log_tail=get_llama_log_tail(15),
                     )
 
-            if _is_stop_requested(progress_token):
-                raise ExtractionStoppedError("Extraction stopped by user.")
-
-            # 5. Build and return structured response (with optional offline translation)
-            stage = "export_formatting"
-            _set_progress(progress_token, "exporting", total_doc_pages, total_doc_pages)
-
-            try:
-                response_data = _process_and_build_response(
-                    filename,
-                    document,
-                    request_start=request_start,
-                    request_id=request_id,
-                    llm_correction_enabled=llm_correction_enabled,
-                    target_language=clean_target_lang,
-                    source_language=clean_source_lang,
-                    progress_callback=(
-                        (lambda done, tot: _set_progress(progress_token, "translating", done, tot))
-                        if clean_target_lang
-                        else None
-                    ),
-                    progress_token=progress_token,
-                )
-            except TranslationUnavailableError as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
-
-            stage = "export_formatting"
-            _set_progress(progress_token, "finalizing", total_doc_pages, total_doc_pages)
-
-            quality = response_data.get("diagnostics", {})
-            if quality.get("empty_pages") and len(quality["empty_pages"]) == response_data["summary"]["page_count"]:
-                quarantine_failed_pdf(
-                    OUT_DIR,
-                    request_id,
-                    filename,
-                    pdf_path,
-                    "empty_extraction",
-                    "All pages returned 0 regions",
-                    traceback_lines=[],
-                    llama_log_tail=get_llama_log_tail(15),
-                )
-
-            record_api_event(OUT_DIR, {
-                "request_id": request_id,
-                "extraction_id": quality.get("extraction_id"),
-                "extraction_dir": quality.get("extraction_dir"),
-                "filename": filename,
-                "level": "WARNING" if quality.get("warnings") else "INFO",
-                "stage": "completed",
-                "status": "success",
-                "page_count": response_data["summary"]["page_count"],
-                "region_count": response_data["summary"]["region_count"],
-                "table_count": response_data["summary"]["table_count"],
-                "pymupdf_pages": quality.get("pymupdf_pages", 0),
-                "vlm_pages": quality.get("vlm_pages", 0),
-                "llm_correction_enabled": llm_correction_enabled,
-                "target_language": clean_target_lang or None,
-                "warning_count": len(quality.get("warnings", [])),
-                "total_seconds": round(time.perf_counter() - request_start, 2),
-            })
-            return JSONResponse(content=to_builtin(response_data))
+                record_api_event(OUT_DIR, {
+                    "request_id": request_id,
+                    "extraction_id": quality.get("extraction_id"),
+                    "extraction_dir": quality.get("extraction_dir"),
+                    "filename": filename,
+                    "level": "WARNING" if quality.get("warnings") else "INFO",
+                    "stage": "completed",
+                    "status": "success",
+                    "page_count": response_data["summary"]["page_count"],
+                    "region_count": response_data["summary"]["region_count"],
+                    "table_count": response_data["summary"]["table_count"],
+                    "pymupdf_pages": quality.get("pymupdf_pages", 0),
+                    "vlm_pages": quality.get("vlm_pages", 0),
+                    "llm_correction_enabled": llm_correction_enabled,
+                    "llm_correction": quality.get("llm_correction"),
+                    "target_language": clean_target_lang or None,
+                    "warning_count": len(quality.get("warnings", [])),
+                    "total_seconds": round(time.perf_counter() - request_start, 2),
+                })
+                return JSONResponse(content=to_builtin(response_data))
+            except (ExtractionStoppedError, HTTPException):
+                raise
+            except Exception as exc:
+                return _handle_extract_exception(request_id, filename, pdf_path, stage, exc)
+            finally:
+                if pdf_path is not None and not should_keep_temp_files():
+                    try:
+                        pdf_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
     except ExtractionStoppedError:
         _log_status(filename, "INFO", f"[{request_id}] Stopped by user at {stage}")
@@ -1433,42 +1518,12 @@ def extract_pdf(
             },
         )
     except Exception as exc:
-        tb_lines = traceback.format_exc().splitlines()[-12:]
-        llama_tail = get_llama_log_tail(15)
-        quarantine = quarantine_failed_pdf(
-            OUT_DIR,
-            request_id,
-            filename,
-            pdf_path,
-            stage,
-            exc,
-            traceback_lines=tb_lines,
-            llama_log_tail=llama_tail,
-        )
-        _log_status(filename, "ERROR", f"[{request_id}] Failed at {stage}: {exc}")
-        record_api_event(OUT_DIR, {
-            "request_id": request_id,
-            "filename": filename,
-            "level": "ERROR",
-            "stage": stage,
-            "status": "failed",
-            "error_type": type(exc).__name__,
-            "message": str(exc),
-            "quarantine_dir": quarantine.get("quarantine_dir"),
-            "replay_command": quarantine.get("replay_command"),
-        })
-        print(f"[{request_id}] OCR processing failed at {stage}: {exc}")
-        return JSONResponse(
-            status_code=500,
-            content={
-                "detail": f"PDF processing failed at '{stage}': {exc}",
-                "request_id": request_id,
-                "stage": stage,
-                "quarantine": quarantine,
-            },
-        )
+        return _handle_extract_exception(request_id, filename, pdf_path, stage, exc)
     finally:
-        file.file.close()
+        try:
+            file.file.close()
+        except Exception:
+            pass
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8000):

@@ -6,10 +6,16 @@ import logging
 import os
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import requests
+
+from post_processor import (
+    is_protected_table_or_media_block,
+    preprocess_ocr_text,
+    validate_fidelity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +51,22 @@ _CORRECTABLE_BLOCK_TYPES = frozenset({
 })
 
 _SINGLE_BLOCK_SYSTEM_PROMPT = (
-    "You are an OCR post-corrector. Fix ONLY clear OCR typos, misread letters "
-    "(0/O, 1/l, u/n, c/e, rn/m), and broken or merged words. "
-    "Join mid-sentence line wraps into smooth lines, while preserving blank-line paragraph breaks, "
-    "headings, bullets, list labels (a), d), 1.), numbers, dates, and math symbols untouched. "
-    "Keep the exact input language (never translate Marathi/Devanagari into Hindi or English). "
-    "Output ONLY the corrected text without quotes, commentary, or markdown fences."
+    "You are a conservative OCR post-corrector. Fix:\n"
+    "1. Clear OCR character typos, broken or merged words (0/O, 1/l, u/n, c/e, rn/m).\n"
+    "2. Obvious context-wrong OCR word misreads in prose when the sentence makes the intended word certain "
+    "(for example: 'argued few' -> 'argued for', 'walk four' -> 'work for', "
+    "'closet friend' -> 'closest friend').\n"
+    "3. When nearby prose clearly establishes a technical domain, correct OCR-corrupted domain terms and acronyms "
+    "only when context strongly supports the canonical form. For time-series text, recognize ACF, PACF, "
+    "AR/MA models, and lag/lagged values (for example, 'Arm model' -> 'AR model' and "
+    "'intermediate logs' -> 'intermediate lags'). Preserve valid or unfamiliar technical wording rather than guessing.\n"
+    "Strict rules:\n"
+    "- Keep ALL original headings, titles, blank-line paragraph breaks, bullets, numbered list markers (1., a), d)), "
+    "proper nouns/person names, numbers, dates, valid technical acronyms, and math symbols verbatim; "
+    "NEVER delete a heading or merge a numbered item into its heading.\n"
+    "- Do NOT rephrase, paraphrase, or invent new sentences.\n"
+    "- Keep the exact input language (never translate Marathi/Devanagari into Hindi or English).\n"
+    "- Output ONLY the corrected text without quotes, commentary, or markdown fences."
 )
 
 _BOILERPLATE_LINE_RE = re.compile(
@@ -78,6 +94,21 @@ def _get_llm_url(url: str | None = None) -> str:
 def _get_llm_model(model: str | None = None) -> str:
     raw = (model if model is not None else os.environ.get("LLM_CORRECTOR_MODEL", "")).strip()
     return raw or DEFAULT_LLM_MODEL
+
+
+def new_llm_stats(model: str | None = None) -> dict[str, Any]:
+    """Create a mutable telemetry counter dictionary for an LLM correction run."""
+    return {
+        "model": _get_llm_model(model),
+        "eligible_blocks": 0,
+        "attempted_blocks": 0,
+        "modified_blocks": 0,
+        "unchanged_blocks": 0,
+        "rejected_ratio_blocks": 0,
+        "error_blocks": 0,
+        "skipped_blocks": 0,
+        "correction_seconds": 0.0,
+    }
 
 
 def _get_llm_timeout(timeout: float | None = None) -> float:
@@ -140,17 +171,19 @@ def _call_chat_completion(
     url: str | None = None,
     model: str | None = None,
     timeout: float | None = None,
+    temperature: float = 0.0,
 ) -> str:
     endpoint = _get_llm_url(url)
     model_name = _get_llm_model(model)
     timeout_s = _get_llm_timeout(timeout)
+    req_timeout = (min(3.0, timeout_s), timeout_s) if timeout_s > 3.0 else timeout_s
 
     # Bound max_tokens safely for both Latin and UTF-8 Devanagari (~1 char/token),
     # while preventing short headers from rambling.
     max_tokens = max(48, min(1536, len(user_text) + 64))
     payload: dict[str, Any] = {
         "model": model_name,
-        "temperature": 0.0,
+        "temperature": float(temperature),
         "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -159,7 +192,7 @@ def _call_chat_completion(
     }
 
     api_key = os.environ.get("LLM_CORRECTOR_API_KEY", "").strip()
-    post_kwargs: dict[str, Any] = {"json": payload, "timeout": timeout_s}
+    post_kwargs: dict[str, Any] = {"json": payload, "timeout": req_timeout}
     if api_key:
         post_kwargs["headers"] = {"Authorization": f"Bearer {api_key}"}
 
@@ -211,20 +244,35 @@ def _prepare_chunk_case(stripped: str) -> tuple[str, bool]:
     return cased, True
 
 
-def _validate_candidate(original: str, candidate: str, *, restore_upper: bool = False) -> str:
+def _validate_candidate(
+    original: str,
+    candidate: str,
+    *,
+    restore_upper: bool = False,
+    min_ratio: float = MIN_LENGTH_RATIO,
+    max_ratio: float = MAX_LENGTH_RATIO,
+    enforce_numbers: bool = True,
+    same_language: bool = True,
+    _outcome: dict[str, bool] | None = None,
+) -> str:
     orig_stripped = original.strip()
     cand_stripped = candidate.strip()
     if restore_upper:
         cand_stripped = cand_stripped.upper()
     cand_stripped = _restore_leading_marker(orig_stripped, cand_stripped)
 
-    if not _is_valid_length_ratio(orig_stripped, cand_stripped):
-        orig_len = max(1, len(orig_stripped))
-        ratio = len(cand_stripped) / orig_len
-        _warn(
-            f"LLM OCR correction rejected due to length ratio {ratio:.2f} "
-            f"(allowed {MIN_LENGTH_RATIO:.2f}..{MAX_LENGTH_RATIO:.2f}); keeping raw OCR text."
-        )
+    ok, reason = validate_fidelity(
+        orig_stripped,
+        cand_stripped,
+        min_ratio=min_ratio,
+        max_ratio=max_ratio,
+        check_numbers=enforce_numbers,
+        same_language=same_language,
+    )
+    if not ok:
+        if _outcome is not None:
+            _outcome["rejected_ratio"] = True
+        _warn(f"LLM OCR correction rejected ({reason}); keeping cleaned OCR text.")
         return original
     return _preserve_outer_whitespace(original, cand_stripped)
 
@@ -286,14 +334,19 @@ def _strip_echoed_prefix(orig_stripped: str, cand_stripped: str, context_before:
     return cand_stripped
 
 
-def _build_system_prompt(context_before: str | None = None, context_after: str | None = None) -> str:
+def _build_system_prompt(
+    context_before: str | None = None,
+    context_after: str | None = None,
+    system_prompt_override: str | None = None,
+) -> str:
+    base_prompt = system_prompt_override or _SINGLE_BLOCK_SYSTEM_PROMPT
     prev_snip = _clip_context_tail(context_before)
     next_snip = _clip_context_head(context_after)
     if not prev_snip and not next_snip:
-        return _SINGLE_BLOCK_SYSTEM_PROMPT
+        return base_prompt
 
     lines = [
-        _SINGLE_BLOCK_SYSTEM_PROMPT,
+        base_prompt,
         "\nRead-only neighboring context (DO NOT repeat in output):",
     ]
     if prev_snip:
@@ -329,7 +382,14 @@ def _correct_single_chunk(
     timeout: float | None = None,
     context_before: str | None = None,
     context_after: str | None = None,
+    temperature: float = 0.0,
+    min_ratio: float = MIN_LENGTH_RATIO,
+    max_ratio: float = MAX_LENGTH_RATIO,
+    enforce_numbers: bool = True,
+    same_language: bool = True,
+    system_prompt_override: str | None = None,
     _abort_on_transport_error: bool = False,
+    _outcome: dict[str, bool] | None = None,
 ) -> str:
     stripped = chunk.strip()
     if _is_math_or_boilerplate(stripped):
@@ -337,7 +397,11 @@ def _correct_single_chunk(
 
     active_before, active_after = _select_active_context(stripped, context_before, context_after)
     prepared_input, is_all_caps = _prepare_chunk_case(stripped)
-    system_prompt = _build_system_prompt(context_before=active_before, context_after=active_after)
+    system_prompt = _build_system_prompt(
+        context_before=active_before,
+        context_after=active_after,
+        system_prompt_override=system_prompt_override,
+    )
     try:
         candidate = _call_chat_completion(
             system_prompt,
@@ -345,18 +409,32 @@ def _correct_single_chunk(
             url=url,
             model=model,
             timeout=timeout,
+            temperature=temperature,
         )
     except requests.exceptions.RequestException as exc:
-        _warn(f"LLM OCR correction server unreachable/failed ({exc}); keeping raw OCR text.")
+        if _outcome is not None:
+            _outcome["error"] = True
+        _warn(f"LLM OCR correction server unreachable/failed ({exc}); keeping cleaned OCR text.")
         if _abort_on_transport_error:
             raise
         return chunk
     except Exception as exc:
-        _warn(f"LLM OCR correction failed ({exc}); keeping raw OCR text.")
+        if _outcome is not None:
+            _outcome["error"] = True
+        _warn(f"LLM OCR correction failed ({exc}); keeping cleaned OCR text.")
         return chunk
 
     candidate = _strip_echoed_prefix(stripped, candidate.strip(), active_before)
-    return _validate_candidate(chunk, candidate, restore_upper=is_all_caps)
+    return _validate_candidate(
+        chunk,
+        candidate,
+        restore_upper=is_all_caps,
+        min_ratio=min_ratio,
+        max_ratio=max_ratio,
+        enforce_numbers=enforce_numbers,
+        same_language=same_language,
+        _outcome=_outcome,
+    )
 
 
 def correct_ocr_text(
@@ -367,36 +445,59 @@ def correct_ocr_text(
     timeout: float | None = None,
     context_before: str | None = None,
     context_after: str | None = None,
+    temperature: float = 0.0,
+    min_ratio: float = MIN_LENGTH_RATIO,
+    max_ratio: float = MAX_LENGTH_RATIO,
+    enforce_numbers: bool = True,
+    same_language: bool = True,
+    system_prompt_override: str | None = None,
+    skip_preprocess: bool = False,
     _abort_on_transport_error: bool = False,
+    _outcome: dict[str, bool] | None = None,
 ) -> str:
     """Fix OCR errors in a single string via a local OpenAI-compatible LLM, or fall back safely."""
     if not isinstance(text, str):
         return text
-    stripped = text.strip()
+    cleaned_input = text if skip_preprocess else preprocess_ocr_text(text)
+    stripped = cleaned_input.strip()
     if _is_math_or_boilerplate(stripped):
-        return text
+        return cleaned_input
 
     if len(stripped) <= MAX_CHUNK_CHARS:
         return _correct_single_chunk(
-            text,
+            cleaned_input,
             url=url,
             model=model,
             timeout=timeout,
             context_before=context_before,
             context_after=context_after,
+            temperature=temperature,
+            min_ratio=min_ratio,
+            max_ratio=max_ratio,
+            enforce_numbers=enforce_numbers,
+            same_language=same_language,
+            system_prompt_override=system_prompt_override,
             _abort_on_transport_error=_abort_on_transport_error,
+            _outcome=_outcome,
         )
 
     chunks = _split_paragraphs_bounded(stripped, max_chars=MAX_CHUNK_CHARS)
     if len(chunks) <= 1:
         return _correct_single_chunk(
-            text,
+            cleaned_input,
             url=url,
             model=model,
             timeout=timeout,
             context_before=context_before,
             context_after=context_after,
+            temperature=temperature,
+            min_ratio=min_ratio,
+            max_ratio=max_ratio,
+            enforce_numbers=enforce_numbers,
+            same_language=same_language,
+            system_prompt_override=system_prompt_override,
             _abort_on_transport_error=_abort_on_transport_error,
+            _outcome=_outcome,
         )
 
     corrected_parts: list[str] = []
@@ -417,7 +518,14 @@ def correct_ocr_text(
                     timeout=timeout,
                     context_before=chunk_prev,
                     context_after=chunk_next,
+                    temperature=temperature,
+                    min_ratio=min_ratio,
+                    max_ratio=max_ratio,
+                    enforce_numbers=enforce_numbers,
+                    same_language=same_language,
+                    system_prompt_override=system_prompt_override,
                     _abort_on_transport_error=True,
+                    _outcome=_outcome,
                 )
             )
         except requests.exceptions.RequestException:
@@ -425,7 +533,7 @@ def correct_ocr_text(
                 raise
             aborted = True
             corrected_parts.append(chunk)
-    return _preserve_outer_whitespace(text, "\n\n".join(corrected_parts))
+    return _preserve_outer_whitespace(cleaned_input, "\n\n".join(corrected_parts))
 
 
 def correct_ocr_blocks(
@@ -435,6 +543,15 @@ def correct_ocr_blocks(
     model: str | None = None,
     timeout: float | None = None,
     prev_page_tail: str | None = None,
+    stats: dict[str, Any] | None = None,
+    temperature: float = 0.0,
+    min_ratio: float = MIN_LENGTH_RATIO,
+    max_ratio: float = MAX_LENGTH_RATIO,
+    enforce_numbers: bool = True,
+    same_language: bool = True,
+    system_prompt_override: str | None = None,
+    skip_preprocess: bool = False,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Apply LLM OCR post-correction to eligible prose regions on a page.
 
@@ -449,25 +566,47 @@ def correct_ocr_blocks(
     t_start = time.perf_counter()
     updated = [copy.deepcopy(b) for b in blocks]
     eligible: list[tuple[int, str]] = []
+    skipped_here = 0
     for idx, block in enumerate(updated):
         if not isinstance(block, dict):
             continue
+        if is_protected_table_or_media_block(block):
+            skipped_here += 1
+            continue
         btype = str(block.get("type") or "").strip().lower()
         if btype not in _CORRECTABLE_BLOCK_TYPES:
+            skipped_here += 1
             continue
         content = block.get("content")
-        if not isinstance(content, str) or _is_math_or_boilerplate(content):
+        if not isinstance(content, str):
+            skipped_here += 1
+            continue
+        if not skip_preprocess:
+            content = preprocess_ocr_text(content)
+            block["content"] = content
+        if _is_math_or_boilerplate(content):
+            skipped_here += 1
             continue
         eligible.append((idx, content))
+
+    if stats is not None:
+        stats.setdefault("model", _get_llm_model(model))
+        stats["skipped_blocks"] = int(stats.get("skipped_blocks", 0)) + skipped_here
+        stats["eligible_blocks"] = int(stats.get("eligible_blocks", 0)) + len(eligible)
 
     if not eligible:
         return updated
 
     changed_count = 0
+    rejected_count = 0
+    error_count = 0
     total_eligible = len(eligible)
     for pos, (orig_idx, orig_content) in enumerate(eligible):
         prev_ctx = updated[eligible[pos - 1][0]]["content"] if pos > 0 else prev_page_tail
         next_ctx = eligible[pos + 1][1] if (pos + 1) < total_eligible else None
+        outcome: dict[str, bool] = {"rejected_ratio": False, "error": False}
+        if stats is not None:
+            stats["attempted_blocks"] = int(stats.get("attempted_blocks", 0)) + 1
         try:
             fixed = correct_ocr_text(
                 orig_content,
@@ -476,17 +615,57 @@ def correct_ocr_blocks(
                 timeout=timeout,
                 context_before=prev_ctx,
                 context_after=next_ctx,
+                temperature=temperature,
+                min_ratio=min_ratio,
+                max_ratio=max_ratio,
+                enforce_numbers=enforce_numbers,
+                same_language=same_language,
+                system_prompt_override=system_prompt_override,
+                skip_preprocess=True,
                 _abort_on_transport_error=True,
+                _outcome=outcome,
             )
         except requests.exceptions.RequestException:
+            error_count += 1
+            if stats is not None:
+                stats["error_blocks"] = int(stats.get("error_blocks", 0)) + 1
+            if progress_callback is not None:
+                try:
+                    progress_callback(total_eligible, total_eligible)
+                except Exception:
+                    pass
             break
+
+        if outcome["rejected_ratio"]:
+            rejected_count += 1
+            if stats is not None:
+                stats["rejected_ratio_blocks"] = int(stats.get("rejected_ratio_blocks", 0)) + 1
+        if outcome["error"]:
+            error_count += 1
+            if stats is not None:
+                stats["error_blocks"] = int(stats.get("error_blocks", 0)) + 1
+
         if fixed != orig_content:
             changed_count += 1
+            if stats is not None:
+                stats["modified_blocks"] = int(stats.get("modified_blocks", 0)) + 1
+        elif not outcome["rejected_ratio"] and not outcome["error"]:
+            if stats is not None:
+                stats["unchanged_blocks"] = int(stats.get("unchanged_blocks", 0)) + 1
+
         updated[orig_idx]["content"] = fixed
+        if progress_callback is not None:
+            try:
+                progress_callback(pos + 1, total_eligible)
+            except Exception:
+                pass
 
     elapsed = time.perf_counter() - t_start
+    if stats is not None:
+        stats["correction_seconds"] = round(float(stats.get("correction_seconds", 0.0)) + elapsed, 3)
     print(
         f"  [LLM] Corrected {changed_count}/{len(eligible)} prose block(s) "
+        f"(rejected={rejected_count}, errors={error_count}) "
         f"in {elapsed:.2f}s (model={_get_llm_model(model)})",
         flush=True,
     )

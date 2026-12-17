@@ -139,7 +139,30 @@ def inspect_extraction_quality(
             "message": str(err),
         })
 
-    return {
+    llm_stats = document.get("llm_correction")
+    if isinstance(llm_stats, dict):
+        rejected = int(llm_stats.get("rejected_ratio_blocks", 0) or 0)
+        err_cnt = int(llm_stats.get("error_blocks", 0) or 0)
+        if rejected > 0:
+            warnings.append({
+                "code": "llm_rejected_blocks",
+                "page_number": None,
+                "message": (
+                    f"LLM OCR correction rejected {rejected} prose block(s) due to length-ratio guard; "
+                    "raw OCR kept."
+                ),
+            })
+        if err_cnt > 0:
+            warnings.append({
+                "code": "llm_server_error",
+                "page_number": None,
+                "message": (
+                    f"LLM OCR correction server unreachable or errored on {err_cnt} prose block(s); "
+                    "raw OCR kept."
+                ),
+            })
+
+    summary = {
         "warnings": warnings,
         "empty_pages": empty_pages,
         "low_text_pages": low_text_pages,
@@ -147,6 +170,9 @@ def inspect_extraction_quality(
         "pymupdf_pages": pymupdf_pages,
         "vlm_pages": vlm_pages,
     }
+    if isinstance(llm_stats, dict):
+        summary["llm_correction"] = llm_stats
+    return summary
 
 
 def quarantine_failed_pdf(
@@ -167,12 +193,18 @@ def quarantine_failed_pdf(
     try:
         job_dir.mkdir(parents=True, exist_ok=True)
         fallback_name = pdf_path.name if pdf_path is not None else "input.pdf"
-        safe_name = Path(filename or fallback_name).name
+        try:
+            from pdf_extractor import sanitize_upload_filename
+            safe_name = sanitize_upload_filename(filename or fallback_name, default="input.pdf")
+        except Exception:
+            safe_name = Path(str(filename or fallback_name).replace("\\", "/")).name or "input.pdf"
         if not Path(safe_name).suffix and pdf_path is not None and pdf_path.suffix:
             safe_name = f"{safe_name}{pdf_path.suffix}"
 
         if save_pdf_flag and pdf_path is not None and pdf_path.is_file():
-            dest_pdf = job_dir / safe_name
+            job_resolved = job_dir.resolve()
+            dest_pdf = (job_resolved / safe_name).resolve()
+            dest_pdf.relative_to(job_resolved)
             shutil.copy2(pdf_path, dest_pdf)
             saved_pdf = str(dest_pdf)
 

@@ -4,12 +4,15 @@ from __future__ import annotations
 import html
 import os
 import re
+import shutil
 import sys
-import tempfile
 import time
 import traceback
+import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Iterator
 
 from layout_sort import (
     build_regions,
@@ -20,7 +23,8 @@ from layout_sort import (
     sort_reading_order,
     table_representation,
 )
-from llm_corrector import correct_ocr_blocks
+from llm_corrector import new_llm_stats
+from post_processor import repair_and_translate_blocks
 from vlm_server import (
     create_ocr_pipeline,
     get_active_vl_backend,
@@ -64,6 +68,83 @@ class ExtractionStoppedError(PDFError):
 
 
 SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
+ALLOWED_UPLOAD_EXTENSIONS = frozenset({".pdf"}) | SUPPORTED_IMAGE_EXTENSIONS
+
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_SAFE_TEMP_PREFIX_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def should_keep_temp_files() -> bool:
+    """Return True when DEBUG_KEEP_TEMP explicitly disables temporary file cleanup."""
+    return os.environ.get("DEBUG_KEEP_TEMP", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def validate_upload_extension(filename: str | None) -> tuple[bool, str]:
+    """Validate an uploaded filename's lowercase extension against the strict allowlist."""
+    normalized = str(filename or "").replace("\\", "/").strip()
+    suffix = Path(normalized).suffix.lower()
+    if suffix in ALLOWED_UPLOAD_EXTENSIONS and bool(re.fullmatch(r"\.[a-z0-9]{1,8}", suffix)):
+        return True, suffix
+    return False, suffix
+
+
+def sanitize_upload_filename(filename: str | None, default: str = "uploaded.pdf") -> str:
+    """Return a safe display/export leaf filename without path traversal or OS-illegal chars."""
+    raw = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = _INVALID_FILENAME_CHARS_RE.sub("_", raw).strip().rstrip(".")
+    while cleaned.startswith("."):
+        cleaned = cleaned[1:].strip()
+    if not cleaned or cleaned in {".", ".."}:
+        return default
+    parsed = Path(cleaned)
+    stem = parsed.stem.strip() or "document"
+    suffix = parsed.suffix
+    if stem.upper() in _WINDOWS_RESERVED_STEMS:
+        stem = f"_{stem}"
+    return f"{stem}{suffix}"
+
+
+def get_dedicated_temp_dir(subdir: str | None = None) -> Path:
+    """Resolve and create a dedicated temporary working directory safely via pathlib.Path."""
+    override = os.environ.get("PADDLEOCR_TEMP_DIR", "").strip()
+    base = Path(override) if override else (Path(__file__).resolve().parent / "temp_uploads")
+    base_resolved = base.resolve()
+    if subdir:
+        safe_sub = _SAFE_TEMP_PREFIX_RE.sub("_", str(subdir)).strip("_") or "session"
+        target = (base_resolved / f"{safe_sub[:24]}_{uuid.uuid4().hex[:12]}").resolve()
+        target.relative_to(base_resolved)
+    else:
+        target = base_resolved
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def resolve_safe_temp_path(temp_dir: Path, extension: str, prefix: str = "") -> Path:
+    """Allocate a UUID temp filepath with validated lowercase extension strictly inside `temp_dir`."""
+    ext = str(extension or "").strip().lower()
+    if not ext.startswith(".") or not re.fullmatch(r"\.[a-z0-9]{1,8}", ext) or ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise ValueError(f"Unsupported or invalid temporary file extension: {extension!r}")
+    clean_prefix = _SAFE_TEMP_PREFIX_RE.sub("_", str(prefix or ""))[:32]
+    base = Path(temp_dir).resolve()
+    candidate = (base / f"{clean_prefix}{uuid.uuid4().hex}{ext}").resolve()
+    candidate.relative_to(base)
+    return candidate
+
+
+@contextmanager
+def managed_temp_workspace(prefix: str = "job_") -> Iterator[Path]:
+    """Yield an isolated temporary directory and guarantee cleanup unless DEBUG_KEEP_TEMP=true."""
+    session_dir = get_dedicated_temp_dir(prefix)
+    try:
+        yield session_dir
+    finally:
+        if not should_keep_temp_files():
+            shutil.rmtree(session_dir, ignore_errors=True)
 
 
 def is_supported_image_path(path: str | Path) -> bool:
@@ -323,14 +404,33 @@ def _predict_batch_with_recovery(
         if not status.get("managed"):
             raise
 
+        retry_pixels = min(max_group_pixels, 300000)
+        if status.get("vulkan_device_lost"):
+            print(
+                f"\n  [Recovery] Vulkan device lost ({first_exc}); "
+                "restarting llama-server with all model and projector offloading disabled..."
+            )
+            rec = recover_managed_llama_server(force_cpu=True)
+            if not rec.get("restarted"):
+                raise
+            if rec.get("port_changed"):
+                pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server")
+            preds = _predict_with_grouped_text(
+                pipeline,
+                batch_paths,
+                vlm_extra_args=vlm_extra_args,
+                max_new_tokens=max_new_tokens,
+                max_group_pixels=retry_pixels,
+            )
+            return preds, pipeline
+
         print(f"\n  [Recovery] VLM error ({first_exc}); restarting llama-server and retrying batch...")
         rec1 = recover_managed_llama_server(force_cpu=False)
         if not rec1.get("restarted"):
             raise
         if rec1.get("port_changed"):
-            pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server", vl_server_url=rec1["server_url"])
+            pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server")
 
-        retry_pixels = min(max_group_pixels, 300000)
         try:
             preds = _predict_with_grouped_text(
                 pipeline,
@@ -345,13 +445,13 @@ def _predict_batch_with_recovery(
                 raise
             print(
                 f"\n  [Recovery] Vulkan GPU error persisted ({second_exc}); "
-                "restarting llama-server in CPU-safe mode (ngl=0) to finish PDF..."
+                "restarting llama-server with all model and projector offloading disabled..."
             )
             rec2 = recover_managed_llama_server(force_cpu=True)
             if not rec2.get("restarted"):
                 raise
             if rec2.get("port_changed"):
-                pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server", vl_server_url=rec2["server_url"])
+                pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server")
             preds = _predict_with_grouped_text(
                 pipeline,
                 batch_paths,
@@ -693,26 +793,34 @@ def _process_image_file(
     pages_data = []
     total_prep_time = 0.0
     total_inf_time = 0.0
+    llm_stats = new_llm_stats() if enable_llm_correction else None
 
-    with tempfile.TemporaryDirectory() as temp_dir:
+    with managed_temp_workspace(prefix="img_pages_") as temp_dir:
         with tqdm(total=len(target_pages), desc="Extracting image", unit="image", leave=True) as pbar:
             if cancel_check is not None and cancel_check():
                 raise ExtractionStoppedError("Extraction stopped by user.")
 
             prep_start = time.perf_counter()
-            prepared_png = Path(temp_dir) / "input_page_1.png"
+            prepared_png = resolve_safe_temp_path(temp_dir, ".png", prefix="input_page_1_")
             width, height = _prepare_image_for_ocr(image_path, prepared_png)
             prep_time = time.perf_counter() - prep_start
             total_prep_time += prep_time
 
             inf_start = time.perf_counter()
-            predictions, pipeline = _predict_batch_with_recovery(
-                pipeline,
-                [str(prepared_png)],
-                vlm_extra_args=vlm_extra_args,
-                max_new_tokens=1024,
-                max_group_pixels=450000,
-            )
+            try:
+                predictions, pipeline = _predict_batch_with_recovery(
+                    pipeline,
+                    [str(prepared_png)],
+                    vlm_extra_args=vlm_extra_args,
+                    max_new_tokens=1024,
+                    max_group_pixels=450000,
+                )
+            finally:
+                if not should_keep_temp_files():
+                    try:
+                        prepared_png.unlink(missing_ok=True)
+                    except Exception:
+                        pass
             inf_time = time.perf_counter() - inf_start
             total_inf_time += inf_time
 
@@ -729,10 +837,15 @@ def _process_image_file(
             )
             regions = clean_and_reflow_regions(regions, page_width=width, page_height=height)
             after_text = regions_to_text(regions)
-            if enable_llm_correction and regions:
+            if regions:
                 if cancel_check is not None and cancel_check():
                     raise ExtractionStoppedError("Extraction stopped by user.")
-                regions = correct_ocr_blocks(regions)
+                regions = repair_and_translate_blocks(
+                    regions,
+                    target_lang=None,
+                    use_llm=enable_llm_correction,
+                    stats=llm_stats if enable_llm_correction else None,
+                )
 
             pages_data.append({
                 "page_number": 1,
@@ -762,7 +875,7 @@ def _process_image_file(
                     pass
 
     elapsed = time.perf_counter() - doc_start
-    return {
+    doc_payload = {
         "filename": image_path.name,
         "source_path": str(image_path.resolve()),
         "input_type": "image",
@@ -777,6 +890,9 @@ def _process_image_file(
         },
         "pages": pages_data,
     }
+    if llm_stats is not None:
+        doc_payload["llm_correction"] = llm_stats
+    return doc_payload
 
 
 def process_pdf(
@@ -821,8 +937,10 @@ def process_pdf(
             authenticated = bool(doc.authenticate(password))
         elif interactive and sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
             try:
-                entered_pwd = masked_password_input(f"\n[PASSWORD REQUIRED] Enter password for '{pdf_path.name}' (or press Enter to skip): ").strip()
-                if entered_pwd:
+                entered_pwd = masked_password_input(
+                    f"\n[PASSWORD REQUIRED] Enter password for '{pdf_path.name}' (or press Enter to skip): "
+                )
+                if entered_pwd != "":
                     authenticated = bool(doc.authenticate(entered_pwd))
             except (EOFError, KeyboardInterrupt):
                 authenticated = False
@@ -871,7 +989,7 @@ def process_pdf(
             )
             print(f"  [Speed] {method_summary}")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with managed_temp_workspace(prefix="pdf_pages_") as temp_dir:
             with tqdm(total=len(target_pages), desc="Extracting pages", unit="page", leave=True) as pbar:
                 completed_count = 0
                 total_target_pages = len(target_pages)
@@ -897,6 +1015,7 @@ def process_pdf(
                             pass
 
                 prev_ocr_tail = None
+                llm_stats = new_llm_stats() if enable_llm_correction else None
                 for start_idx in range(0, len(scanned_pages), page_batch_size):
                     if cancel_check is not None and cancel_check():
                         raise ExtractionStoppedError("Extraction stopped by user.")
@@ -912,7 +1031,7 @@ def process_pdf(
                         zoom = 2.0 if page_images else 1.5
                         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
 
-                        img_path = Path(temp_dir) / f"page_{page_no}.png"
+                        img_path = resolve_safe_temp_path(temp_dir, ".png", prefix=f"page_{page_no}_")
                         if _PREPROCESSING_AVAILABLE:
                             raw = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
                             if pix.n == 3:
@@ -962,15 +1081,23 @@ def process_pdf(
                             regions, page_width=meta["width"], page_height=meta["height"]
                         )
                         after_text = regions_to_text(regions)
-                        if enable_llm_correction and regions:
+                        if regions:
                             if cancel_check is not None and cancel_check():
                                 raise ExtractionStoppedError("Extraction stopped by user.")
-                            prev_ctx = prev_ocr_tail
-                            prev_dig = digital_results.get(meta["page_no"] - 1)
-                            if prev_ctx is None and prev_dig:
-                                prev_prose = [r.get("content", "") for r in prev_dig.get("regions", []) if r.get("type") not in {"table", "figure"}]
-                                prev_ctx = prev_prose[-1] if prev_prose else None
-                            regions = correct_ocr_blocks(regions, prev_page_tail=prev_ctx)
+                            prev_ctx = None
+                            if enable_llm_correction:
+                                prev_ctx = prev_ocr_tail
+                                prev_dig = digital_results.get(meta["page_no"] - 1)
+                                if prev_ctx is None and prev_dig:
+                                    prev_prose = [r.get("content", "") for r in prev_dig.get("regions", []) if r.get("type") not in {"table", "figure"}]
+                                    prev_ctx = prev_prose[-1] if prev_prose else None
+                            regions = repair_and_translate_blocks(
+                                regions,
+                                target_lang=None,
+                                use_llm=enable_llm_correction,
+                                prev_page_tail=prev_ctx,
+                                stats=llm_stats if enable_llm_correction else None,
+                            )
                         prose_tail = [r.get("content", "") for r in regions if r.get("type") not in {"table", "figure"} and r.get("content")]
                         prev_ocr_tail = prose_tail[-1] if prose_tail else prev_ocr_tail
 
@@ -1003,10 +1130,11 @@ def process_pdf(
                             except Exception:
                                 pass
 
-                        try:
-                            meta["img_path"].unlink(missing_ok=True)
-                        except Exception:
-                            pass
+                        if not should_keep_temp_files():
+                            try:
+                                meta["img_path"].unlink(missing_ok=True)
+                            except Exception:
+                                pass
 
                 for page_no, result in digital_results.items():
                     original_regions = result["regions"]
@@ -1046,7 +1174,7 @@ def process_pdf(
 
         elapsed = time.perf_counter() - doc_start
 
-        return {
+        doc_payload = {
             "filename": pdf_path.name,
             "source_path": str(pdf_path.resolve()),
             "page_count": len(pages_data),
@@ -1060,6 +1188,9 @@ def process_pdf(
             },
             "pages": pages_data,
         }
+        if llm_stats is not None:
+            doc_payload["llm_correction"] = llm_stats
+        return doc_payload
     finally:
         try:
             doc.close()
@@ -1067,7 +1198,15 @@ def process_pdf(
             pass
 
 
-def process_pdf_safe(pdf, pipeline, out_dir, pages=None, password=None, enable_llm_correction: bool = False):
+def process_pdf_safe(
+    pdf,
+    pipeline,
+    out_dir,
+    pages=None,
+    password=None,
+    enable_llm_correction: bool = False,
+    interactive: bool = True,
+):
     try:
         return process_pdf(
             pdf,
@@ -1075,6 +1214,7 @@ def process_pdf_safe(pdf, pipeline, out_dir, pages=None, password=None, enable_l
             out_dir,
             pages=pages,
             password=password,
+            interactive=interactive,
             enable_llm_correction=enable_llm_correction,
         ), None
     except PDFPasswordProtectedError as exc:

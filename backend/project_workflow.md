@@ -43,7 +43,7 @@ flowchart TD
         E["detect_columns() + sort_reading_order()<br/>1-3 columns with spanning anchors"]
         F["clean_and_reflow_regions()<br/>Drop PAGE No./DATE// &amp; date-time chrome;<br/>unwrap lines &amp; merge split paragraphs"]
         LLM{"Optional LLM Correction<br/>(--llm-correct / toggle ON)<br/>OCR pages only?"}
-        L1["llm_corrector.py (qwen2.5:1.5b)<br/>Prose only, ALL-CAPS normalization,<br/>neighbor context, 0.75..1.25 guard"]
+        L1["llm_corrector.py (qwen2.5:1.5b)<br/>Prose only, context-word fixes,<br/>heading preservation, 0.75..1.25 guard + stats"]
         G["Table Parsing & Merging<br/>table_export/ (HTML/Markdown -> grid + merges)"]
         TR{"Optional Offline Translation<br/>(--translate / target_language / POST /translate)?"}
         T1["translator.py (CPU CTranslate2 + py3langid)<br/>Romance->en: opus-mt-roa-en (INT8)<br/>Other pairs & 1-hop pivots: .argosmodel"]
@@ -95,7 +95,7 @@ flowchart TD
 
 | Step | What Happens | Tech / Library |
 |------|-------------|---------------|
-| **1. Input & Validation** | Accepts PDFs (magic bytes, corrupt/0-page/password checks) and images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tif`, `.tiff`) with preflight inspection via `POST /inspect` | `PyMuPDF` (`pymupdf==2.1`) + `Pillow==12.1.0` |
+| **1. Input & Validation** | Accepts PDFs (magic bytes, corrupt/0-page/password checks) and images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tif`, `.tiff`) via `POST /inspect` and `POST /extract`; writes uploads & intermediate page images strictly under a dedicated git-ignored temp folder using `uuid.uuid4().hex` + validated lowercase extensions (`pathlib.Path.resolve()` containment), deletes them in `try ... finally` unless `DEBUG_KEEP_TEMP=true`, and preserves sanitized display/export filenames | `PyMuPDF` (`pymupdf==2.1`) + `Pillow==12.1.0` |
 | **1b. Digital vs. Scanned Routing** | PDF pages with `>= 50` selectable characters bypass VLM via `_extract_page_via_pymupdf()` (extracting geometry-reflowed paragraphs, images, and `find_tables()` tables in 0s VLM); scanned pages and images enter OCR | `PyMuPDF` (`fitz`) |
 | **1c. Rasterization** | Scanned PDF pages rendered at `2.0×` zoom (with embedded images) or `1.5×` zoom (text-only scans) with `page_batch_size = 1` for low peak RAM | `PyMuPDF` `page.get_pixmap(Matrix(...))` |
 | **1d. Image Preprocessing** | EXIF auto-orient & alpha flattening (images), grayscale → `fastNlMeansDenoising` → CLAHE contrast boost → row-projection deskew (`±5°`, binarize OFF) | `OpenCV` (`cv2==4.10.0.84`) + `NumPy==2.3.5` via `pdf_to_images.py` |
@@ -103,10 +103,10 @@ flowchart TD
 | **2b. VLM Inference & Recovery** | Runs `PaddleOCR-VL-1.5-0.9B` (`BF16` GGUF + `mmproj`) via managed `llama-server.exe` (`-ngl 99`, `--temp 0`, `-np 1`), with mid-PDF Vulkan `ErrorDeviceLost` detection and automatic CPU (`ngl=0`) recovery; falls back to native CPU if `--vl-backend native`/`auto` | `llama.cpp` + `openai==3.46.0` (`vlm_server.py`) |
 | **3. Column & Reading Order** | Extracts normalized region metadata (`build_regions()`), clusters x-centers into 1–3 columns (`detect_columns()`), and sorts sections L→R, top-to-bottom (`sort_reading_order()`) | Python (`layout_sort.py`) |
 | **4. Chrome Filter & Paragraph Reflow** | Removes standalone `PAGE No.`, `DATE / /`, typed date/time stamps & `[NUMBER]` chrome; unwraps mid-sentence line wraps & merges split same-column prose (`clean_and_reflow_regions()`) | Python (`layout_sort.py` + `pdf_extractor.py`) |
-| **5. Optional LLM OCR Correction** | When enabled (`--llm-correct` / `enable_llm_correction=True`), cleans OCR typos via local Ollama (`qwen2.5:1.5b` default) on OCR pages only (skips digital PDF pages, tables, figures, boilerplate & math); normalizes ALL-CAPS handwriting, includes read-only neighbor context, and guards length ratio (`0.75..1.25`) | `requests==2.34.2` → OpenAI-compatible Ollama (`llm_corrector.py`) |
+| **5. OCR Post-Processing & Optional LLM** | Always runs `<1ms` deterministic regex cleanup (`preprocess_ocr_text()`: line-wrap hyphens, trailing syllable echoes, stray `|~^` symbols, false punctuation spacing & bullet normalization) on OCR prose; when `enable_llm_correction=True`, adds context-aware, domain-term repair (for example ACF/PACF, AR/MA and lag terms when time-series context is clear) via local Ollama (`qwen2.5:1.5b` default), enforces `validate_fidelity()` (length ratio + numeric/date/currency token preservation) with automatic regex fallback, skips tables/digital pages, and logs stats to `api_events.jsonl` & `diagnostics` | `post_processor.py` + `llm_corrector.py` (`requests==2.34.2`) |
 | **5b. Optional Offline Translation** | When `--translate` / `target_language` is set (or post-OCR via `POST /translate`), auto-detects source language via `py3langid`, routes Romance (`pt/es/fr/it/ro/ca/gl`) → `en` to `opus-mt-roa-en-ct2` (CTranslate2 INT8) and other pairs/pivots to local `.argosmodel` archives on CPU; preserves `#` headings, multi-word ALL-CAPS headings, URLs/numbers, HTML figure tags, `<br/>`, and `colspan`/`rowspan` table merges | `ctranslate2==4.9.2`, `sentencepiece==0.2.0`, `py3langid==0.4.0`, `minisbd==0.9.5`, `sacremoses==0.1.1` (`translator.py`) |
 | **6. Table Parsing & Merging** | Parses HTML `<table>` / Markdown tables into 2D grids with `rowspan`/`colspan` merges and combines multi-page continuation tables | `beautifulsoup4==4.15.0` + `lxml==6.1.3` + `pandas==2.2.3` via `table_export/` |
-| **7. Exports & Telemetry** | Generates TXT, structured JSON, multi-sheet Excel (`openpyxl`), styled HTML gallery + Pillow PNGs / Playwright Chromium screenshots, API Word (`.docx`) & Unicode-font PDF (`.pdf`) reports (`Nirmala.ttc`/`segoeui.ttf` for non-Latin scripts like Hindi), plus per-request JSONL telemetry & quarantined failed jobs | `openpyxl==3.1.5`, `python-docx==1.2.0`, `PyMuPDF Story`, `Playwright==1.65.2`, `diagnostics.py` |
+| **7. Exports & Telemetry** | Generates TXT, structured JSON, multi-sheet Excel (`openpyxl`), styled HTML gallery + Pillow PNGs / Playwright Chromium screenshots, API Word (`.docx` with `Nirmala UI` Complex Script fonts for Indic/non-Latin scripts) & searchable PDF (`.pdf`) reports (via Playwright Chromium DirectWrite/HarfBuzz shaping for Indic/extended-Unicode scripts, or `PyMuPDF Story`), plus per-request JSONL telemetry & quarantined failed jobs | `openpyxl==3.1.5`, `python-docx==1.2.0`, `PyMuPDF Story`, `Playwright==1.65.2`, `diagnostics.py` |
 | **8. API & Frontend Workspace** | FastAPI + Uvicorn server with live per-page `/progress/{token}` polling, stop cancellation, `/languages`, `/extractions`, `/translate`, `/downloads/{path}`, and bundled React 19 + MUI 7 + Vite 6 workspace at `/workspace` (with saved-extraction loader, Convert button, and Original/Translated toggle) | `FastAPI==0.165.0`, `starlette==1.10.0`, `pydantic==2.14.2`, `Uvicorn==0.54.0`, `React 19.1`, `MUI 7.3`, `Vite 6.4` |
 
 ---
@@ -118,11 +118,11 @@ flowchart TD
 | **Managed `llama-cpp-server` (`ngl=99`, `-np 1`) + auto recovery** | Accelerates model init and inference on Intel Vulkan iGPU while preventing concurrent slot timeouts; mid-PDF `ErrorDeviceLost` triggers clean restart and `ngl=0` CPU fallback so large 20–40+ page PDFs still finish |
 | **Hybrid PyMuPDF fast-path + line geometry reflow** | Digital PDFs skip VLM OCR (`0s` VLM) and use exact bounding boxes to separate wrapped lines from real paragraph gaps |
 | **Page-chrome/date-time cleanup & paragraph reflow** | Removes repetitive notebook headers (`PAGE No.`, `DATE / /`) and margin timestamps while joining accidental mid-sentence breaks without touching real dates in body prose or tables |
-| **Optional LLM OCR corrector (`OFF` by default)** | Runs only when requested, skips PyMuPDF digital pages/tables/math, normalizes ALL-CAPS scans before `qwen2.5:1.5b`, and falls back safely to raw OCR on timeouts or ratio violations |
+| **Always-on regex OCR cleanup + optional LLM (`OFF` by default)** | `post_processor.py` runs `<1ms` regex cleanup (`preprocess_ocr_text()`) on all OCR prose; optional `qwen2.5:1.5b` LLM repair (`enable_llm_correction=True`, `temperature=0.1` via post-processor) enforces `validate_fidelity()` (0.70–1.35× ratio + numeric/date/currency token preservation) and skips tables/digital pages, failing over to regex-cleaned OCR within `<=3s` connect timeout |
 | **Dual offline translation (`CTranslate2 INT8` + `.argosmodel`, no `torch`/`stanza`)** | Delivers fast CPU translation (`pt/es/fr/it/ro -> en` specialist + `en<->pt`/`en<->hi` Argos packs & 1-hop pivots) without PyTorch DLL bloat, imports `ctranslate2` before `paddle` for Windows OpenMP safety, caches original OCR cleanly in `extraction_NNN/`, and writes converted deliverables under `translations/<lang>/` |
-| **Unicode font embedding for non-Latin PDF/PNG exports** | Attaches `Nirmala.ttc` / `segoeui.ttf` dynamically in `PyMuPDF Story` and `Pillow` whenever extended Unicode scripts (e.g., Devanagari Hindi) appear so exports render without missing `□` glyphs |
+| **Unicode font shaping for non-Latin Word/PDF/PNG exports** | Binds `Nirmala UI` Complex Script fonts (`w:cs`) in `.docx`, routes extended-Unicode PDF reports through Playwright Chromium `page.pdf()` (HarfBuzz/DirectWrite shaping + valid ToUnicode maps, falling back to `PyMuPDF Story` with `Nirmala.ttc`), and uses `Nirmala.ttc` in `Pillow` PNGs so Indic/Hindi exports render and copy cleanly without missing `□` glyphs |
 | **Sequential `outputs/extraction_NNN/` folders** | Each API/CLI extraction allocates an isolated numbered folder so prior results are never overwritten |
-| **Bundled React UI at `/workspace`** | Building `frontend/dist` lets FastAPI serve both the web workspace and backend API from a single `http://127.0.0.1:8000` server (with no Node process required at runtime) |
+| **Bundled React UI at `/workspace`** | Building `frontend/dist` (with `sourcemap: false`) lets FastAPI serve both the web workspace and backend API from a single `http://127.0.0.1:8000` server (with no Node process required at runtime) |
 
 ---
 
@@ -146,6 +146,7 @@ Pdf-Extractor-V1/
     ├── pipeline.py                    ← Backwards-compatible facade re-exporting all core modules
     ├── vlm_server.py                  ← Managed llama.cpp Vulkan server lifecycle, health & GPU->CPU recovery
     ├── layout_sort.py                 ← Region normalization, column sort, chrome filter & paragraph reflow
+    ├── post_processor.py              ← Deterministic OCR regex cleanup, numeric/ratio fidelity validator & repair coordinator
     ├── llm_corrector.py               ← Optional local OpenAI-compatible LLM OCR post-correction
     ├── translator.py                  ← Offline CTranslate2 (OPUS-MT roa-en INT8 + Argos) translation & py3langid detection
     ├── setup_translation_models.py    ← One-time downloader/converter for OPUS-MT, Argos pairs & MiniSBD models
@@ -183,6 +184,7 @@ Pdf-Extractor-V1/
     ├── run_ocr.py                     ← Standalone Word (.docx) export script
     ├── tests/                         ← Automated test suites
     │   ├── test_api.py                ← Live HTTP test script for api.py
+    │   ├── test_post_processor.py     ← Regex cleanup, numeric/ratio fidelity, table safety, offline fallback & Devanagari export tests
     │   ├── test_translation.py        ← Offline dual translation, table & /translate API suite
     │   ├── test_diagnostics.py        ← Observability, recovery, image, LLM & paragraph reflow suite
     │   ├── test_robustness.py         ← Corrupt, 0-page, encrypted & page-range tests
