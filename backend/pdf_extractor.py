@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import math
 import os
 import re
 import shutil
@@ -17,6 +18,7 @@ from typing import Iterator
 from layout_sort import (
     build_regions,
     clean_and_reflow_regions,
+    deduplicate_repeated_page_chrome,
     get_result_payload,
     group_adjacent_text_boxes,
     regions_to_text,
@@ -24,6 +26,14 @@ from layout_sort import (
     table_representation,
 )
 from llm_corrector import new_llm_stats
+from marathi_ocr import (
+    OCR_ENGINE_MARATHI,
+    OCR_ENGINE_VL,
+    get_marathi_ocr_pipeline,
+    get_ocr_engine_display_name,
+    normalize_ocr_engine,
+    predict_marathi_batch,
+)
 from post_processor import repair_and_translate_blocks
 from vlm_server import (
     create_ocr_pipeline,
@@ -41,9 +51,14 @@ except ImportError:
 try:
     import cv2
     import numpy as np
-    from pdf_to_images import preprocess as _preprocess_image, save_png as _save_png
+    from pdf_to_images import (
+        OUTPUT_WHITE_MARGIN as _OCR_WHITE_MARGIN,
+        preprocess as _preprocess_image,
+        save_png as _save_png,
+    )
     _PREPROCESSING_AVAILABLE = True
 except ImportError:
+    _OCR_WHITE_MARGIN = 30
     _PREPROCESSING_AVAILABLE = False
 
 
@@ -69,6 +84,9 @@ class ExtractionStoppedError(PDFError):
 
 SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
 ALLOWED_UPLOAD_EXTENSIONS = frozenset({".pdf"}) | SUPPORTED_IMAGE_EXTENSIONS
+OCR_RENDER_ZOOM = 3.0
+OCR_MIN_LONGEST_IMAGE_PX = 2000
+OCR_MAX_UPSCALE_FACTOR = 3.0
 
 _WINDOWS_RESERVED_STEMS = frozenset({
     "CON", "PRN", "AUX", "NUL",
@@ -134,6 +152,36 @@ def resolve_safe_temp_path(temp_dir: Path, extension: str, prefix: str = "") -> 
     candidate = (base / f"{clean_prefix}{uuid.uuid4().hex}{ext}").resolve()
     candidate.relative_to(base)
     return candidate
+
+
+_MANAGED_TEMP_PREFIXES = ("upload_", "inspect_", "pdf_pages_", "img_pages_", "job_")
+
+
+def cleanup_stale_temp_workspaces(max_age_seconds: float = 0.0) -> int:
+    """Remove leftover managed session folders in dedicated temp dir unless DEBUG_KEEP_TEMP=true."""
+    if should_keep_temp_files():
+        return 0
+    temp_root = get_dedicated_temp_dir()
+    root_resolved = temp_root.resolve()
+    now = time.time()
+    removed = 0
+    for entry in temp_root.iterdir():
+        if not entry.is_dir() or not entry.name.startswith(_MANAGED_TEMP_PREFIXES):
+            continue
+        try:
+            entry_resolved = entry.resolve()
+            entry_resolved.relative_to(root_resolved)
+            if entry_resolved == root_resolved:
+                continue
+            if max_age_seconds > 0.0:
+                age = max(0.0, now - entry.stat().st_mtime)
+                if age < max_age_seconds:
+                    continue
+            shutil.rmtree(entry_resolved, ignore_errors=False)
+            removed += 1
+        except Exception:
+            shutil.rmtree(entry, ignore_errors=True)
+    return removed
 
 
 @contextmanager
@@ -462,6 +510,38 @@ def _predict_batch_with_recovery(
             return preds, pipeline
 
 
+def _predict_scanned_batch(
+    pipeline,
+    batch_paths: list[str],
+    ocr_engine: str,
+    vlm_extra_args: dict,
+    max_new_tokens: int = 1024,
+    max_group_pixels: int = 450000,
+):
+    """Run either PaddleOCR-VL 1.5 or Marathi PaddleOCR across `batch_paths`."""
+    if ocr_engine == OCR_ENGINE_MARATHI:
+        marathi_pipe = (
+            pipeline
+            if pipeline is not None and getattr(pipeline, "is_marathi_ocr", False)
+            else get_marathi_ocr_pipeline()
+        )
+        per_page_regions = predict_marathi_batch(marathi_pipe, batch_paths)
+        return per_page_regions, pipeline, "paddleocr_mr"
+
+    predictions, pipeline = _predict_batch_with_recovery(
+        pipeline,
+        batch_paths,
+        vlm_extra_args=vlm_extra_args,
+        max_new_tokens=max_new_tokens,
+        max_group_pixels=max_group_pixels,
+    )
+    per_page_regions = [
+        build_regions(get_result_payload(pred)) if pred is not None else []
+        for pred in predictions
+    ]
+    return per_page_regions, pipeline, "paddleocr_vl"
+
+
 def _page_has_extractable_text(fitz_page, min_chars: int = 50) -> bool:
     """Return True if the page contains enough selectable text to skip VLM OCR."""
     try:
@@ -735,8 +815,59 @@ def _extract_page_via_pymupdf(fitz_page, page_no: int, prep_start: float) -> dic
     }
 
 
+DEFAULT_MAX_PAGE_DIM = 1440
+DEFAULT_MAX_PAGE_PIXELS = 1_450_000
+
+
+def _get_page_pixel_limits() -> tuple[int, int]:
+    """Read optional max edge / pixel budget for scanned OCR inputs."""
+    raw_dim = os.environ.get("PADDLEOCR_MAX_PAGE_DIM", "").strip()
+    raw_px = os.environ.get("PADDLEOCR_MAX_PAGE_PIXELS", "").strip()
+    try:
+        max_dim = max(512, int(raw_dim)) if raw_dim else DEFAULT_MAX_PAGE_DIM
+    except ValueError:
+        max_dim = DEFAULT_MAX_PAGE_DIM
+    try:
+        max_px = max(250_000, int(raw_px)) if raw_px else DEFAULT_MAX_PAGE_PIXELS
+    except ValueError:
+        max_px = DEFAULT_MAX_PAGE_PIXELS
+    return max_dim, max_px
+
+
+def _compute_downscale_factor(width: float, height: float) -> float:
+    """Return a <= 1.0 scale that reserves room for preprocessing's white margin."""
+    w = max(1.0, float(width))
+    h = max(1.0, float(height))
+    return min(1.0, _compute_page_scale(w, h, 1.0))
+
+
+def _compute_page_scale(width: float, height: float, requested_scale: float) -> float:
+    """Fit a requested scale to final OCR dimension/pixel limits, including white padding."""
+    w = max(1.0, float(width))
+    h = max(1.0, float(height))
+    requested = max(0.0, float(requested_scale))
+    max_dim, max_px = _get_page_pixel_limits()
+    padding = 2 * _OCR_WHITE_MARGIN if _PREPROCESSING_AVAILABLE else 0
+
+    def fits(scale: float) -> bool:
+        final_w = math.ceil(w * scale) + padding
+        final_h = math.ceil(h * scale) + padding
+        return max(final_w, final_h) <= max_dim and final_w * final_h <= max_px
+
+    if fits(requested):
+        return requested
+    low, high = 0.0, requested
+    for _ in range(32):
+        middle = (low + high) / 2.0
+        if fits(middle):
+            low = middle
+        else:
+            high = middle
+    return low
+
+
 def _prepare_image_for_ocr(image_path: Path, target_png: Path) -> tuple[int, int]:
-    """Decode, fix EXIF orientation, flatten alpha on white, and preprocess an image."""
+    """Decode, fix EXIF orientation, cap oversized dimensions, flatten alpha, and preprocess."""
     from PIL import Image, ImageOps
 
     with Image.open(str(image_path)) as raw_im:
@@ -750,14 +881,62 @@ def _prepare_image_for_ocr(image_path: Path, target_png: Path) -> tuple[int, int
             im = im.convert("RGB")
 
         width, height = im.size
+        scale = _compute_downscale_factor(width, height)
+        if scale < 0.999999:
+            new_w = max(1, int(round(width * scale)))
+            new_h = max(1, int(round(height * scale)))
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+            im = im.resize((new_w, new_h), resample=resample)
+            width, height = im.size
+        else:
+            longest = max(width, height)
+            if longest < OCR_MIN_LONGEST_IMAGE_PX:
+                upscale = OCR_MIN_LONGEST_IMAGE_PX / float(longest)
+                # Avoid excessive enlargement that can create synthetic OCR artifacts.
+                upscale = min(upscale, OCR_MAX_UPSCALE_FACTOR)
+                upscale = _compute_page_scale(width, height, upscale)
+                if upscale > 1.001:
+                    new_w = max(1, int(round(width * upscale)))
+                    new_h = max(1, int(round(height * upscale)))
+                    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+                    im = im.resize((new_w, new_h), resample=resample)
+                    width, height = im.size
+
         if _PREPROCESSING_AVAILABLE:
             rgb = np.array(im)
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             processed, _ = _preprocess_image(bgr, binarize=False)
             _save_png(target_png, processed)
+            height, width = processed.shape[:2]
         else:
             im.save(str(target_png), "PNG")
         return int(width), int(height)
+
+
+def _prepare_pdf_page_for_ocr(page, target_png: Path) -> tuple[int, int]:
+    """Render and preprocess one PDF page using the exact path used for OCR."""
+    import pymupdf as fitz
+
+    rect = page.rect
+    scale = _compute_downscale_factor(
+        rect.width * OCR_RENDER_ZOOM,
+        rect.height * OCR_RENDER_ZOOM,
+    )
+    zoom = max(0.25, OCR_RENDER_ZOOM * scale)
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+    if _PREPROCESSING_AVAILABLE:
+        raw = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        if pix.n == 3:
+            raw = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
+        elif pix.n == 4:
+            raw = cv2.cvtColor(raw, cv2.COLOR_RGBA2BGR)
+        processed, _ = _preprocess_image(raw, binarize=False)
+        _save_png(target_png, processed)
+        height, width = processed.shape[:2]
+    else:
+        pix.save(str(target_png))
+        width, height = pix.width, pix.height
+    return int(width), int(height)
 
 
 def _process_image_file(
@@ -767,8 +946,10 @@ def _process_image_file(
     progress_callback=None,
     cancel_check=None,
     enable_llm_correction: bool = False,
+    ocr_engine: str = OCR_ENGINE_VL,
 ) -> dict:
-    """Process a single image (.png/.jpg/.webp/.bmp/.tif) through the VLM OCR pipeline."""
+    """Process a single image (.png/.jpg/.webp/.bmp/.tif) through the selected OCR pipeline."""
+    engine = normalize_ocr_engine(ocr_engine)
     image_path = Path(image_path)
     if not image_path.is_file():
         raise FileNotFoundError(f"Image not found: {image_path}")
@@ -780,15 +961,15 @@ def _process_image_file(
     target_pages = parse_page_range(pages, 1)
     doc_start = time.perf_counter()
 
-    if get_active_vl_backend() == "llama-cpp-server":
-        vlm_extra_args = {}
-    else:
+    if engine == OCR_ENGINE_VL and get_active_vl_backend() != "llama-cpp-server":
         vlm_extra_args = {
             "ocr_min_pixels": 25088,
             "ocr_max_pixels": 600000,
             "table_min_pixels": 112896,
             "table_max_pixels": 1003520,
         }
+    else:
+        vlm_extra_args = {}
 
     pages_data = []
     total_prep_time = 0.0
@@ -808,9 +989,10 @@ def _process_image_file(
 
             inf_start = time.perf_counter()
             try:
-                predictions, pipeline = _predict_batch_with_recovery(
+                per_page_regions, pipeline, method_name = _predict_scanned_batch(
                     pipeline,
                     [str(prepared_png)],
+                    ocr_engine=engine,
                     vlm_extra_args=vlm_extra_args,
                     max_new_tokens=1024,
                     max_group_pixels=450000,
@@ -824,12 +1006,7 @@ def _process_image_file(
             inf_time = time.perf_counter() - inf_start
             total_inf_time += inf_time
 
-            pred = predictions[0] if predictions else None
-            if pred is not None:
-                payload = get_result_payload(pred)
-                original_regions = build_regions(payload)
-            else:
-                original_regions = []
+            original_regions = per_page_regions[0] if per_page_regions else []
 
             before_text = regions_to_text(original_regions)
             regions, page_layout = sort_reading_order(
@@ -849,7 +1026,7 @@ def _process_image_file(
 
             pages_data.append({
                 "page_number": 1,
-                "extraction_method": "paddleocr_vl",
+                "extraction_method": method_name,
                 "status": "ok" if regions else "empty",
                 "layout": {
                     "column_count": page_layout["column_count"],
@@ -879,6 +1056,8 @@ def _process_image_file(
         "filename": image_path.name,
         "source_path": str(image_path.resolve()),
         "input_type": "image",
+        "ocr_engine": engine,
+        "ocr_model": get_ocr_engine_display_name(engine),
         "page_count": len(pages_data),
         "total_document_pages": 1,
         "selected_pages": target_pages,
@@ -905,7 +1084,9 @@ def process_pdf(
     progress_callback=None,
     cancel_check=None,
     enable_llm_correction: bool = False,
+    ocr_engine: str = OCR_ENGINE_VL,
 ):
+    engine = normalize_ocr_engine(ocr_engine)
     pdf_path = Path(pdf_path)
     if not pdf_path.is_file():
         raise FileNotFoundError(f"Input file not found: {pdf_path}")
@@ -918,6 +1099,7 @@ def process_pdf(
             progress_callback=progress_callback,
             cancel_check=cancel_check,
             enable_llm_correction=enable_llm_correction,
+            ocr_engine=engine,
         )
 
     try:
@@ -962,18 +1144,19 @@ def process_pdf(
         doc_start = time.perf_counter()
 
         pages_data = []
+        page_dimensions = {}
         total_prep_time = 0.0
         total_inf_time = 0.0
 
-        if get_active_vl_backend() == "llama-cpp-server":
-            vlm_extra_args = {}
-        else:
+        if engine == OCR_ENGINE_VL and get_active_vl_backend() != "llama-cpp-server":
             vlm_extra_args = {
                 "ocr_min_pixels": 25088,
                 "ocr_max_pixels": 600000,
                 "table_min_pixels": 112896,
                 "table_max_pixels": 1003520,
             }
+        else:
+            vlm_extra_args = {}
         page_batch_size = 1
 
         digital_pages = set()
@@ -983,9 +1166,10 @@ def process_pdf(
 
         scanned_pages = [p for p in target_pages if p not in digital_pages]
         if digital_pages:
+            ocr_label = "VLM (PaddleOCR-VL)" if engine == OCR_ENGINE_VL else get_ocr_engine_display_name(engine)
             method_summary = (
                 f"Fast-path (PyMuPDF): {len(digital_pages)} page(s), "
-                f"VLM (PaddleOCR-VL): {len(scanned_pages)} page(s)"
+                f"{ocr_label}: {len(scanned_pages)} page(s)"
             )
             print(f"  [Speed] {method_summary}")
 
@@ -1004,6 +1188,7 @@ def process_pdf(
                     page_obj = doc[page_no - 1]
                     result = _extract_page_via_pymupdf(page_obj, page_no, prep_start)
                     digital_results[page_no] = result
+                    page_dimensions[page_no] = (result["width"], result["height"])
                     total_prep_time += result["prep_time"]
                     completed_count += 1
                     pbar.set_postfix({"method": "pymupdf", "regions": len(result["regions"])})
@@ -1027,36 +1212,25 @@ def process_pdf(
                         prep_start = time.perf_counter()
                         page = doc[page_no - 1]
 
-                        page_images = page.get_images(full=False)
-                        zoom = 2.0 if page_images else 1.5
-                        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
-
                         img_path = resolve_safe_temp_path(temp_dir, ".png", prefix=f"page_{page_no}_")
-                        if _PREPROCESSING_AVAILABLE:
-                            raw = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-                            if pix.n == 3:
-                                raw = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
-                            elif pix.n == 4:
-                                raw = cv2.cvtColor(raw, cv2.COLOR_RGBA2BGR)
-                            processed, _ = _preprocess_image(raw, binarize=False)
-                            _save_png(img_path, processed)
-                        else:
-                            pix.save(str(img_path))
+                        width, height = _prepare_pdf_page_for_ocr(page, img_path)
                         prep_time = time.perf_counter() - prep_start
                         total_prep_time += prep_time
                         batch_meta.append({
                             "page_no": page_no,
-                            "width": pix.width,
-                            "height": pix.height,
+                            "width": width,
+                            "height": height,
                             "prep_time": prep_time,
                             "img_path": img_path,
                         })
+                        page_dimensions[page_no] = (width, height)
                         batch_paths.append(str(img_path))
 
                     inf_start = time.perf_counter()
-                    predictions, pipeline = _predict_batch_with_recovery(
+                    per_page_regions, pipeline, method_name = _predict_scanned_batch(
                         pipeline,
                         batch_paths,
+                        ocr_engine=engine,
                         vlm_extra_args=vlm_extra_args,
                         max_new_tokens=1024,
                         max_group_pixels=450000,
@@ -1066,12 +1240,7 @@ def process_pdf(
                     per_page_inf = inf_time / len(batch_meta)
 
                     for idx, meta in enumerate(batch_meta):
-                        pred = predictions[idx] if idx < len(predictions) else None
-                        if pred is not None:
-                            payload = get_result_payload(pred)
-                            original_regions = build_regions(payload)
-                        else:
-                            original_regions = []
+                        original_regions = per_page_regions[idx] if idx < len(per_page_regions) else []
 
                         before_text = regions_to_text(original_regions)
                         regions, page_layout = sort_reading_order(
@@ -1085,12 +1254,24 @@ def process_pdf(
                             if cancel_check is not None and cancel_check():
                                 raise ExtractionStoppedError("Extraction stopped by user.")
                             prev_ctx = None
-                            if enable_llm_correction:
+                            if enable_llm_correction and page_layout["column_count"] == 1:
                                 prev_ctx = prev_ocr_tail
                                 prev_dig = digital_results.get(meta["page_no"] - 1)
                                 if prev_ctx is None and prev_dig:
-                                    prev_prose = [r.get("content", "") for r in prev_dig.get("regions", []) if r.get("type") not in {"table", "figure"}]
-                                    prev_ctx = prev_prose[-1] if prev_prose else None
+                                    previous_regions, previous_layout = sort_reading_order(
+                                        [dict(region) for region in prev_dig.get("regions", [])],
+                                        page_width=prev_dig["width"],
+                                        page_height=prev_dig["height"],
+                                    )
+                                    if previous_layout["column_count"] == 1:
+                                        previous_prose = [
+                                            str(region.get("content") or "")
+                                            for region in previous_regions
+                                            if region.get("type") == "text"
+                                            and region.get("column") == 1
+                                            and region.get("content")
+                                        ]
+                                        prev_ctx = previous_prose[-1] if previous_prose else None
                             regions = repair_and_translate_blocks(
                                 regions,
                                 target_lang=None,
@@ -1098,12 +1279,22 @@ def process_pdf(
                                 prev_page_tail=prev_ctx,
                                 stats=llm_stats if enable_llm_correction else None,
                             )
-                        prose_tail = [r.get("content", "") for r in regions if r.get("type") not in {"table", "figure"} and r.get("content")]
-                        prev_ocr_tail = prose_tail[-1] if prose_tail else prev_ocr_tail
+                        prose_tail = [
+                            str(region.get("content") or "")
+                            for region in regions
+                            if region.get("type") == "text"
+                            and region.get("column") == 1
+                            and region.get("content")
+                        ]
+                        prev_ocr_tail = (
+                            prose_tail[-1]
+                            if page_layout["column_count"] == 1 and prose_tail
+                            else None
+                        )
 
                         pages_data.append({
                             "page_number": meta["page_no"],
-                            "extraction_method": "paddleocr_vl",
+                            "extraction_method": method_name,
                             "status": "ok" if regions else "empty",
                             "layout": {
                                 "column_count": page_layout["column_count"],
@@ -1171,12 +1362,15 @@ def process_pdf(
                     })
 
         pages_data.sort(key=lambda p: p["page_number"])
+        deduplicate_repeated_page_chrome(pages_data, page_dimensions)
 
         elapsed = time.perf_counter() - doc_start
 
         doc_payload = {
             "filename": pdf_path.name,
             "source_path": str(pdf_path.resolve()),
+            "ocr_engine": engine,
+            "ocr_model": get_ocr_engine_display_name(engine),
             "page_count": len(pages_data),
             "total_document_pages": page_count,
             "selected_pages": target_pages,
@@ -1205,6 +1399,7 @@ def process_pdf_safe(
     pages=None,
     password=None,
     enable_llm_correction: bool = False,
+    ocr_engine: str = OCR_ENGINE_VL,
     interactive: bool = True,
 ):
     try:
@@ -1216,6 +1411,7 @@ def process_pdf_safe(
             password=password,
             interactive=interactive,
             enable_llm_correction=enable_llm_correction,
+            ocr_engine=ocr_engine,
         ), None
     except PDFPasswordProtectedError as exc:
         return None, {

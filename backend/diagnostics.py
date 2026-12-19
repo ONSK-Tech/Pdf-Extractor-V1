@@ -110,6 +110,7 @@ def inspect_extraction_quality(
                 "message": f"Page {page_no} returned zero extracted regions ({method}).",
             })
         elif method != "pymupdf":
+            engine_label = "Marathi OCR" if method == "paddleocr_mr" else "VLM"
             has_table = any(r.get("type") == "table" for r in regions)
             text_chars = sum(len(str(r.get("content") or "").strip()) for r in regions)
             if not has_table and text_chars < 15:
@@ -118,18 +119,19 @@ def inspect_extraction_quality(
                     "code": "low_text_vlm_page",
                     "page_number": page_no,
                     "message": (
-                        f"Page {page_no} extracted only {text_chars} characters via VLM; "
+                        f"Page {page_no} extracted only {text_chars} characters via {engine_label}; "
                         "scan may be blurry, rotated, or low-contrast."
                     ),
                 })
 
         inf_s = float((page.get("timings") or {}).get("inference_seconds", 0.0) or 0.0)
         if inf_s > slow_page_threshold:
+            engine_label = "Marathi OCR" if method == "paddleocr_mr" else "VLM"
             slow_pages.append({"page_number": page_no, "inference_seconds": round(inf_s, 2)})
             warnings.append({
                 "code": "slow_vlm_page",
                 "page_number": page_no,
-                "message": f"Page {page_no} VLM inference took {inf_s:.1f}s (> {slow_page_threshold:.0f}s).",
+                "message": f"Page {page_no} {engine_label} inference took {inf_s:.1f}s (> {slow_page_threshold:.0f}s).",
             })
 
     for err in screenshot_errors or []:

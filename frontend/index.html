@@ -4,6 +4,15 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#f5f7fc" />
+    <script>
+      try {
+        if (localStorage.getItem('pdf_extractor_theme') === 'dark') {
+          document.documentElement.dataset.theme = 'dark';
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.setAttribute('content', '#0c111d');
+        }
+      } catch (e) {}
+    </script>
     <title>PDF Extractor Workspace</title>
   </head>
   <body>

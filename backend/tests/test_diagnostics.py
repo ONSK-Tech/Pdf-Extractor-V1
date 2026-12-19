@@ -7,9 +7,10 @@ import os
 import re
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from types import SimpleNamespace
 from urllib.parse import unquote
 
@@ -686,6 +687,129 @@ def run_tests() -> None:
             # Wrapped mid-sentence lines across region 3 + region 4 merged smoothly, while keeping bullet separate
             assert any("using a language that defines data manipulation operations reliably.\n\n• Supports relational views." in t for t in cleaned_texts), cleaned_texts
 
+            column_regions = [
+                {"type": "text", "bbox": [40, 100, 430, 130], "content": "Left column starts here."},
+                {"type": "text", "bbox": [40, 150, 430, 180], "content": "Left column continues here."},
+                {"type": "text", "bbox": [570, 100, 960, 130], "content": "Right column starts here."},
+                {"type": "text", "bbox": [570, 150, 960, 180], "content": "Right column continues here."},
+            ]
+            column_order, column_layout = layout_sort.sort_reading_order(column_regions, 1000, 1000)
+            assert column_layout["column_count"] == 2, column_layout
+            assert [r["content"] for r in column_order] == [
+                "Left column starts here.",
+                "Left column continues here.",
+                "Right column starts here.",
+                "Right column continues here.",
+            ], column_order
+            assert [r["column"] for r in column_order] == [1, 1, 2, 2], column_order
+
+            title_region = layout_sort.clean_and_reflow_regions(
+                [
+                    {
+                        "type": "title",
+                        "column": 1,
+                        "bbox": [40, 40, 430, 90],
+                        "content": "पहिला विभाग\nमहत्त्वाचे मुद्दे",
+                    }
+                ],
+                page_width=1000,
+                page_height=1000,
+            )
+            assert title_region[0]["content"] == "पहिला विभाग\nमहत्त्वाचे मुद्दे"
+            assert layout_sort.reflow_text_lines("पहिले वाक्य आहे।\nदुसरे वाक्य आहे।") == (
+                "पहिले वाक्य आहे।\nदुसरे वाक्य आहे।"
+            )
+
+            continuation_regions = layout_sort.clean_and_reflow_regions(
+                [
+                    {"type": "text", "column": 1, "bbox": [40, 100, 430, 120], "content": "वाक्य पुढे चालू"},
+                    {"type": "text", "column": 1, "bbox": [40, 128, 430, 148], "content": "राहते."},
+                ],
+                page_width=1000,
+                page_height=1000,
+            )
+            assert len(continuation_regions) == 1
+            assert continuation_regions[0]["content"] == "वाक्य पुढे चालू राहते."
+
+            separate_paragraphs = layout_sort.clean_and_reflow_regions(
+                [
+                    {"type": "text", "column": 1, "bbox": [40, 100, 430, 120], "content": "This thought continues"},
+                    {"type": "text", "column": 1, "bbox": [40, 170, 430, 190], "content": "new paragraph starts here."},
+                ],
+                page_width=1000,
+                page_height=1000,
+            )
+            assert len(separate_paragraphs) == 2, separate_paragraphs
+
+            close_boxes = [
+                {"label": "text", "coordinate": [40, 100, 430, 130]},
+                {"label": "text", "coordinate": [45, 138, 430, 168]},
+            ]
+            assert len(layout_sort.group_adjacent_text_boxes(close_boxes, 1000, 1000)) == 1
+            mixed_label_boxes = [
+                {"label": "text", "coordinate": [40, 100, 430, 130]},
+                {"label": "paragraph", "coordinate": [45, 138, 430, 168]},
+            ]
+            assert len(layout_sort.group_adjacent_text_boxes(mixed_label_boxes, 1000, 1000)) == 2
+
+            # Scanned pages keep independent column order and suppress only repeated edge chrome.
+            scanned_pdf = tmp_dir / "scanned_columns.pdf"
+            scanned_doc = fitz.open()
+            scanned_doc.new_page(width=595, height=842)
+            scanned_doc.new_page(width=595, height=842)
+            scanned_doc.save(str(scanned_pdf))
+            scanned_doc.close()
+            scan_payload = {
+                "parsing_res_list": [
+                    {"block_label": "header", "block_bbox": [40, 10, 300, 35], "block_content": "Study Notes"},
+                    {"block_label": "text", "block_bbox": [40, 45, 300, 70], "block_content": "Course Workbook"},
+                    {"block_label": "text", "block_bbox": [40, 100, 430, 130], "block_content": "Left column starts here."},
+                    {"block_label": "text", "block_bbox": [40, 150, 430, 180], "block_content": "Left column continues here."},
+                    {"block_label": "text", "block_bbox": [570, 100, 960, 130], "block_content": "Right column starts here."},
+                    {"block_label": "text", "block_bbox": [570, 150, 960, 180], "block_content": "Right column continues here."},
+                ]
+            }
+            orig_prepare_page = pdf_extractor._prepare_pdf_page_for_ocr
+            orig_predict_batch = pdf_extractor._predict_batch_with_recovery
+            try:
+                def _mock_prepare_page(_page, target_png):
+                    target_png.write_bytes(b"mock image")
+                    return 1000, 1000
+
+                def _mock_predict_batch(current_pipeline, batch_paths, **_kwargs):
+                    predictions = [
+                        SimpleNamespace(json=lambda: scan_payload)
+                        for _path in batch_paths
+                    ]
+                    return predictions, current_pipeline
+
+                pdf_extractor._prepare_pdf_page_for_ocr = _mock_prepare_page
+                pdf_extractor._predict_batch_with_recovery = _mock_predict_batch
+                scanned_result = pdf_extractor.process_pdf(
+                    scanned_pdf,
+                    _DummyPipeline(),
+                    tmp_dir,
+                    interactive=False,
+                )
+            finally:
+                pdf_extractor._prepare_pdf_page_for_ocr = orig_prepare_page
+                pdf_extractor._predict_batch_with_recovery = orig_predict_batch
+
+            scanned_pages = scanned_result["pages"]
+            assert [page["layout"]["column_count"] for page in scanned_pages] == [2, 2]
+            assert [r["content"] for r in scanned_pages[0]["regions"] if r["type"] == "header"] == ["Study Notes"]
+            assert any(r["content"] == "Course Workbook" for r in scanned_pages[0]["regions"])
+            assert not any(r["type"] == "header" for r in scanned_pages[1]["regions"])
+            assert not any(r["content"] == "Course Workbook" for r in scanned_pages[1]["regions"])
+            assert [
+                r["content"] for r in scanned_pages[1]["regions"] if r["type"] == "text"
+            ] == [
+                "Left column starts here.",
+                "Left column continues here.",
+                "Right column starts here.",
+                "Right column continues here.",
+            ]
+
             # Verify digital PDF PyMuPDF paragraph gap vs wrapped line unwrapping
             para_pdf = tmp_dir / "reflow_digital.pdf"
             rdoc = fitz.open()
@@ -701,7 +825,7 @@ def run_tests() -> None:
             assert "This is a long sentence that wraps across two lines cleanly without breaking." in reflow_regs[0]["content"], repr(reflow_regs)
             assert "\n\nThis is a second paragraph below a gap." in joined_para, repr(joined_para)
 
-            # Verify LLM corrector sends read-only neighboring context in system prompt
+            # Verify LLM context stays within adjacent same-type regions, not headings.
             ctx_calls = []
             orig_post2 = llm_corrector.requests.post
             try:
@@ -721,10 +845,12 @@ def run_tests() -> None:
                         {"region_id": 2, "type": "text", "content": "stored cleanly and queried by authorized users."},
                     ],
                     prev_page_tail="Previous page ended cleanly.",
+                    batch_blocks=False,
                 )
                 assert out_ctx[1]["content"] == "the structure description of the entire database must be"
                 sys_msg_mid = ctx_calls[1][0]["content"]
-                assert "Previous:" in sys_msg_mid and "Rule 4: Active Online Catalog Rule" in sys_msg_mid
+                assert "Previous:" not in sys_msg_mid
+                assert "Rule 4: Active Online Catalog Rule" not in sys_msg_mid
                 assert "Next:" in sys_msg_mid and "stored cleanly" in sys_msg_mid
                 assert "Previous:" not in ctx_calls[0][0]["content"]
                 assert llm_corrector._strip_echoed_prefix(
@@ -809,6 +935,46 @@ def run_tests() -> None:
                     )
                     assert r_keep.status_code == 200
                     assert len(seen_disk_paths) == 2 and seen_disk_paths[1].is_file()
+
+                    # Test cleanup_stale_temp_workspaces respects DEBUG_KEEP_TEMP and cleans orphan sessions
+                    assert pipeline.cleanup_stale_temp_workspaces is pdf_extractor.cleanup_stale_temp_workspaces
+                    (sandbox_temp / "custom_keep_dir").mkdir(exist_ok=True)
+                    assert pdf_extractor.cleanup_stale_temp_workspaces() == 0  # DEBUG_KEEP_TEMP=true preserves all
+                    os.environ.pop("DEBUG_KEEP_TEMP", None)
+                    removed_stale = pdf_extractor.cleanup_stale_temp_workspaces()
+                    assert removed_stale >= 1
+                    assert not any(p.name.startswith("upload_") for p in sandbox_temp.iterdir())
+                    assert (sandbox_temp / "custom_keep_dir").is_dir()
+
+                    # Queued /extract exits immediately (<1.5s) when Stop is requested while ocr_lock is held
+                    held_lock = api.app.state.ocr_lock
+                    assert held_lock.acquire(timeout=1.0)
+                    queued_results = []
+                    queued_tok = "tok-queued-cancel-12"
+                    try:
+                        def _run_queued():
+                            queued_results.append(
+                                api.extract_pdf(
+                                    request=_fake_request("req-q-cancel"),
+                                    file=_make_upload("queued.pdf", pdf_ok.read_bytes()),
+                                    password=None,
+                                    progress_token=queued_tok,
+                                )
+                            )
+
+                        qt = Thread(target=_run_queued, daemon=True)
+                        t_q0 = time.perf_counter()
+                        qt.start()
+                        time.sleep(0.15)
+                        api.stop_extract_progress(queued_tok)
+                        qt.join(timeout=3.0)
+                        q_elapsed = time.perf_counter() - t_q0
+                        assert not qt.is_alive(), "Queued thread stayed blocked after Stop request"
+                        assert q_elapsed < 2.0, f"Queued stop took too long: {q_elapsed:.2f}s"
+                        assert len(queued_results) == 1 and queued_results[0].status_code == 200
+                        assert json.loads(queued_results[0].body)["status"] == "stopped"
+                    finally:
+                        held_lock.release()
                 finally:
                     api.process_pdf = prev_proc
             finally:
@@ -820,7 +986,7 @@ def run_tests() -> None:
                     os.environ.pop("DEBUG_KEEP_TEMP", None)
                 else:
                     os.environ["DEBUG_KEEP_TEMP"] = orig_keep_env
-            print("[PASS] Temp upload UUID naming, traversal blocking, try/finally cleanup & DEBUG_KEEP_TEMP work")
+            print("[PASS] Temp upload UUID naming, queued stop cancel, stale cleanup & DEBUG_KEEP_TEMP work")
 
             print("\nALL 12 OBSERVABILITY, RECOVERY, IMAGE, LLM & SECURITY TESTS PASSED!")
         finally:

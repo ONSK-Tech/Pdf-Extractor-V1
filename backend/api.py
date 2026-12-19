@@ -9,6 +9,7 @@ Endpoints:
     GET  /extractions            → list saved extraction folders for quick reload/translation
     GET  /extractions/{id}       → load a cached extraction without re-running OCR
     POST /inspect                → fast preflight PDF check (page count + encryption flag)
+    POST /preprocess-preview     → preview preprocessed pages before starting OCR
     GET  /progress/{token}       → live per-page extraction progress for active uploads
     POST /extract                → upload a PDF or image with optional password & translation
     POST /translate              → translate a cached extraction_NNN offline without re-running OCR
@@ -22,9 +23,11 @@ Usage:
 
 from contextlib import asynccontextmanager
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from threading import Lock
 from typing import Optional
+import base64
 import copy
 import inspect
 import json
@@ -59,6 +62,16 @@ from translator import (
     translate_document,
 )
 # Reuse existing OCR processing functions — no second implementation
+from marathi_ocr import (
+    OCR_ENGINE_MARATHI,
+    OCR_ENGINE_VL,
+    clear_marathi_ocr_cache,
+    get_marathi_ocr_pipeline,
+    get_ocr_engine_display_name,
+    get_supported_ocr_engines,
+    is_marathi_pipeline_loaded,
+    normalize_ocr_engine,
+)
 from vlm_server import (
     create_ocr_pipeline,
     ensure_vlm_healthy,
@@ -70,9 +83,12 @@ from vlm_server import (
 from pdf_extractor import (
     ExtractionStoppedError,
     SUPPORTED_IMAGE_EXTENSIONS,
+    cleanup_stale_temp_workspaces,
     is_supported_image_path,
     managed_temp_workspace,
     process_pdf,
+    _prepare_image_for_ocr,
+    _prepare_pdf_page_for_ocr,
     resolve_safe_temp_path,
     sanitize_upload_filename,
     should_keep_temp_files,
@@ -220,6 +236,9 @@ async def lifespan(app: FastAPI):
     print("Initializing PaddleOCR-VL 1.5 ...")
     print("=" * 55)
     try:
+        cleaned_temp = cleanup_stale_temp_workspaces(max_age_seconds=0.0)
+        if cleaned_temp:
+            print(f"  [Startup] Cleaned {cleaned_temp} stale temporary workspace folder(s).")
         app.state.ocr_pipeline = create_ocr_pipeline()
         app.state.vl_backend = get_active_vl_backend()
         # Serialise concurrent requests — OCR model is not thread-safe
@@ -256,6 +275,7 @@ async def lifespan(app: FastAPI):
         print("Shutting down PaddleOCR API server...")
         if hasattr(app.state, "ocr_pipeline"):
             app.state.ocr_pipeline = None
+        clear_marathi_ocr_cache()
         stop_managed_llama_server()
 
 
@@ -326,6 +346,16 @@ def _clean_lang_param(value: object, default: str = "") -> str:
     if not cleaned or cleaned.lower() in ("string", "none", "null", "original"):
         return default
     return normalize_lang_code(cleaned)
+
+
+def _clean_ocr_engine_param(value: object) -> str:
+    """Safely parse Form ocr_engine parameter (handles FastAPI Form defaults in direct calls)."""
+    if not isinstance(value, str):
+        return OCR_ENGINE_VL
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() in ("string", "none", "null", "default"):
+        return OCR_ENGINE_VL
+    return normalize_ocr_engine(cleaned)
 
 
 def _export_document_bundle(
@@ -554,6 +584,7 @@ def _process_and_build_response(
     request_start: Optional[float] = None,
     request_id: Optional[str] = None,
     llm_correction_enabled: bool = False,
+    ocr_engine: str = OCR_ENGINE_VL,
     target_language: str = "",
     source_language: str = "auto",
     progress_callback=None,
@@ -611,6 +642,10 @@ def _process_and_build_response(
 
     doc_timings = active_bundle["doc_timings"]
 
+    clean_engine = normalize_ocr_engine(document.get("ocr_engine") or ocr_engine)
+    model_display = get_ocr_engine_display_name(clean_engine)
+    active_vl_backend = "paddleocr-mr-cpu" if clean_engine == OCR_ENGINE_MARATHI else get_active_vl_backend()
+
     # Print timing breakdown to API terminal
     print("\n" + "=" * 58)
     print("PERFORMANCE TIMINGS (API)")
@@ -618,7 +653,8 @@ def _process_and_build_response(
     if request_id:
         print(f"Request ID     : {request_id}")
     print(f"File           : {filename}")
-    print(f"VL Backend     : {get_active_vl_backend()}")
+    print(f"OCR Engine     : {model_display}")
+    print(f"VL Backend     : {active_vl_backend}")
     if translation_meta:
         print(f"Translation    : {translation_meta.get('source_language')} -> {translation_meta.get('target_language')} ({translation_meta.get('translation_seconds', 0):.2f}s)")
     llm_meta = quality.get("llm_correction")
@@ -640,8 +676,9 @@ def _process_and_build_response(
         "status": "success",
         "request_id": request_id,
         "filename": filename,
-        "model": "PaddleOCR-VL 1.5",
-        "vl_backend": get_active_vl_backend(),
+        "model": model_display,
+        "ocr_engine": clean_engine,
+        "vl_backend": active_vl_backend,
         "llm_correction_enabled": bool(llm_correction_enabled),
         "translation": translation_meta,
         "summary": {
@@ -724,14 +761,17 @@ def _serve_workspace_entry(rel_path: str = ""):
             ),
         )
     cleaned = rel_path.strip("/")
+    no_cache_headers = {"Cache-Control": "no-store, must-revalidate"}
     if not cleaned:
-        return FileResponse(path=str(index_file))
+        return FileResponse(path=str(index_file), headers=no_cache_headers)
     candidate = _safe_resolve_under(dist_dir, cleaned)
     if candidate.is_file():
+        if candidate.name == "index.html":
+            return FileResponse(path=str(candidate), headers=no_cache_headers)
         return FileResponse(path=str(candidate))
     # Fallback to SPA index.html for client-side paths without file extensions
     if "." not in Path(cleaned).name:
-        return FileResponse(path=str(index_file))
+        return FileResponse(path=str(index_file), headers=no_cache_headers)
     raise HTTPException(status_code=404, detail="Frontend asset not found.")
 
 
@@ -773,6 +813,8 @@ def health_check(
         "status": "healthy" if healthy else "degraded",
         "model": "PaddleOCR-VL 1.5",
         "model_loaded": model_loaded,
+        "marathi_ocr_loaded": is_marathi_pipeline_loaded(),
+        "ocr_engines": get_supported_ocr_engines(),
         "output_dir_writable": output_writable,
         "storage_error": storage_error,
         "vlm": vlm_status,
@@ -782,7 +824,9 @@ def health_check(
 
 @app.get("/languages", summary="List available offline translation models and supported language pairs")
 def list_languages():
-    return get_translation_capabilities()
+    caps = dict(get_translation_capabilities())
+    caps["ocr_engines"] = get_supported_ocr_engines()
+    return caps
 
 
 def _collect_existing_downloads(job_dir: Path, url_prefix: str, filename: str) -> list[dict]:
@@ -835,6 +879,8 @@ def list_extractions(limit: int = Query(default=25, ge=1, le=100)):
                 "filename": doc0.get("filename") or folder.name,
                 "page_count": int(doc0.get("page_count") or len(pages)),
                 "table_count": sum(1 for p in pages for r in p.get("regions", []) if r.get("type") == "table"),
+                "ocr_engine": (data.get("run") or {}).get("ocr_engine", OCR_ENGINE_VL),
+                "model": (data.get("run") or {}).get("model", "PaddleOCR-VL 1.5"),
                 "started_at": (data.get("run") or {}).get("started_at"),
                 "translations": trans_langs,
             })
@@ -872,6 +918,7 @@ def load_saved_extraction(extraction_id: str, request: Request):
         "extraction_id": job_dir.name,
         "filename": filename,
         "model": (structured.get("run") or {}).get("model", "PaddleOCR-VL 1.5"),
+        "ocr_engine": (structured.get("run") or {}).get("ocr_engine", OCR_ENGINE_VL),
         "translation": doc.get("translation"),
         "summary": {
             "page_count": int(doc.get("page_count") or len(pages)),
@@ -1005,6 +1052,23 @@ def submit_feedback(payload: FeedbackRequest, request: Request):
     }
 
 
+def _acquire_ocr_lock_cancellable(
+    lock: Lock,
+    progress_token: Optional[str],
+    poll_interval: float = 0.4,
+) -> bool:
+    """Acquire `lock` in short slices so queued jobs exit immediately when Stop is requested."""
+    while True:
+        if _is_stop_requested(progress_token):
+            return False
+        try:
+            acquired = lock.acquire(timeout=poll_interval)
+        except TypeError:
+            acquired = lock.acquire()
+        if acquired:
+            return True
+
+
 def _is_supported_upload(filename: Optional[str]) -> tuple[bool, str]:
     return validate_upload_extension(filename)
 
@@ -1124,6 +1188,87 @@ def inspect_pdf_upload(
             pass
 
 
+@app.post("/preprocess-preview", summary="Preview preprocessed pages before OCR")
+def preview_preprocessing(
+    file: UploadFile = File(..., description="PDF or image file to preview"),
+    password: Optional[str] = Form(default=None, description="Password for a protected PDF"),
+):
+    """Return visual previews produced by the same preprocessing functions used for OCR."""
+    filename = sanitize_upload_filename(file.filename, default="uploaded_file")
+    supported, suffix = validate_upload_extension(file.filename)
+    if not supported:
+        raise HTTPException(status_code=400, detail="Please upload a valid PDF or image file.")
+
+    clean_password = password if isinstance(password, str) and password.strip() else None
+    try:
+        with managed_temp_workspace(prefix="preview_") as temp_dir:
+            source_path = resolve_safe_temp_path(temp_dir, suffix, prefix="source_")
+            with source_path.open("wb") as dest:
+                shutil.copyfileobj(file.file, dest)
+            if source_path.stat().st_size == 0:
+                raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+            preview_pages = []
+            if is_supported_image_path(source_path):
+                try:
+                    validate_image_file(source_path)
+                    image_path = resolve_safe_temp_path(temp_dir, ".png", prefix="processed_")
+                    width, height = _prepare_image_for_ocr(source_path, image_path)
+                    preview_pages.append((1, image_path, width, height))
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"Could not preprocess image: {exc}") from exc
+            else:
+                with source_path.open("rb") as src:
+                    if not src.read(5).startswith(b"%PDF-"):
+                        raise HTTPException(status_code=400, detail="File does not have a valid PDF signature.")
+                try:
+                    doc = fitz.open(str(source_path))
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"Corrupt or unreadable PDF: {exc}") from exc
+                try:
+                    if getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False):
+                        if not clean_password or not doc.authenticate(clean_password):
+                            raise HTTPException(status_code=400, detail="PDF password is missing or incorrect.")
+                    if len(doc) <= 0:
+                        raise HTTPException(status_code=400, detail="PDF contains zero pages.")
+                    for index, page in enumerate(doc):
+                        image_path = resolve_safe_temp_path(
+                            temp_dir, ".png", prefix=f"processed_{index + 1}_"
+                        )
+                        width, height = _prepare_pdf_page_for_ocr(page, image_path)
+                        preview_pages.append((index + 1, image_path, width, height))
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"Could not preprocess PDF: {exc}") from exc
+                finally:
+                    doc.close()
+
+            pages = []
+            for page_number, image_path, width, height in preview_pages:
+                from PIL import Image
+
+                with Image.open(str(image_path)) as image:
+                    preview = image.convert("RGB")
+                    resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+                    preview.thumbnail((1600, 1600), resampling)
+                    buffer = BytesIO()
+                    preview.save(buffer, format="JPEG", quality=90, optimize=True)
+                encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+                pages.append({
+                    "page_number": page_number,
+                    "width": width,
+                    "height": height,
+                    "image": f"data:image/jpeg;base64,{encoded}",
+                })
+            return {"filename": filename, "page_count": len(pages), "pages": pages}
+    finally:
+        try:
+            file.file.close()
+        except Exception:
+            pass
+
+
 @app.get("/progress/{token}", summary="Poll live page extraction progress for an active upload")
 def get_extract_progress(token: str):
     with _PROGRESS_LOCK:
@@ -1160,6 +1305,10 @@ def extract_pdf(
         default=False,
         description="Run optional local LLM post-correction on OCR prose text (slower on CPU)",
     ),
+    ocr_engine: str = Form(
+        default=OCR_ENGINE_VL,
+        description="OCR engine mode: 'vl' (default PaddleOCR-VL 1.5) or 'marathi' (fast PaddleOCR Devanagari/Marathi OCR)",
+    ),
     target_language: Optional[str] = Form(
         default=None,
         description="Optional target language code (e.g. 'en', 'pt', 'hi') for offline translation after OCR",
@@ -1172,6 +1321,21 @@ def extract_pdf(
     """Single, simple endpoint to extract a PDF or image with request-level tracing and diagnostics."""
     request_id = getattr(request.state, "request_id", None) or new_request_id()
     llm_correction_enabled = _parse_bool_form(enable_llm_correction, default=False)
+    try:
+        clean_ocr_engine = _clean_ocr_engine_param(ocr_engine)
+    except ValueError as exc:
+        try:
+            file.file.close()
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": str(exc),
+                "request_id": request_id,
+                "stage": "ocr_engine_validation",
+            },
+        )
     clean_target_lang = _clean_lang_param(target_language)
     clean_source_lang = _clean_lang_param(source_language, default="auto") or "auto"
     filename = sanitize_upload_filename(file.filename, default="uploaded.pdf")
@@ -1374,14 +1538,21 @@ def extract_pdf(
                 if _is_stop_requested(progress_token):
                     raise ExtractionStoppedError("Extraction stopped by user.")
                 print(f"\n[{request_id}] Processing: {filename}")
-                with app.state.ocr_lock:
+                if not _acquire_ocr_lock_cancellable(app.state.ocr_lock, progress_token):
+                    raise ExtractionStoppedError("Extraction stopped by user.")
+                try:
                     if _is_stop_requested(progress_token):
                         raise ExtractionStoppedError("Extraction stopped by user.")
                     _set_progress(progress_token, "starting", 0, total_doc_pages)
-                    vlm_health = ensure_vlm_healthy(auto_restart=True)
-                    if vlm_health.get("port_changed") or getattr(app.state, "ocr_pipeline", None) is None:
-                        app.state.ocr_pipeline = create_ocr_pipeline()
-                    pre_url = get_managed_llama_status().get("server_url")
+                    if clean_ocr_engine == OCR_ENGINE_MARATHI:
+                        active_ocr_pipeline = get_marathi_ocr_pipeline()
+                        pre_url = None
+                    else:
+                        vlm_health = ensure_vlm_healthy(auto_restart=True)
+                        if vlm_health.get("port_changed") or getattr(app.state, "ocr_pipeline", None) is None:
+                            app.state.ocr_pipeline = create_ocr_pipeline()
+                        active_ocr_pipeline = app.state.ocr_pipeline
+                        pre_url = get_managed_llama_status().get("server_url")
                     proc_params = inspect.signature(process_pdf).parameters
                     extract_kwargs = {
                         "password": clean_password,
@@ -1395,17 +1566,22 @@ def extract_pdf(
                         extract_kwargs["cancel_check"] = lambda: _is_stop_requested(progress_token)
                     if "enable_llm_correction" in proc_params:
                         extract_kwargs["enable_llm_correction"] = llm_correction_enabled
+                    if "ocr_engine" in proc_params:
+                        extract_kwargs["ocr_engine"] = clean_ocr_engine
                     _set_progress(progress_token, "extracting", 0, total_doc_pages)
                     document = process_pdf(
                         pdf_path,
-                        app.state.ocr_pipeline,
+                        active_ocr_pipeline,
                         temp_path,
                         **extract_kwargs,
                     )
-                    post_status = get_managed_llama_status()
-                    post_url = post_status.get("server_url")
-                    if post_status.get("backend") == "llama-cpp-server" and post_url and post_url != pre_url:
-                        app.state.ocr_pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server")
+                    if clean_ocr_engine == OCR_ENGINE_VL:
+                        post_status = get_managed_llama_status()
+                        post_url = post_status.get("server_url")
+                        if post_status.get("backend") == "llama-cpp-server" and post_url and post_url != pre_url:
+                            app.state.ocr_pipeline = create_ocr_pipeline(vl_backend="llama-cpp-server")
+                finally:
+                    app.state.ocr_lock.release()
 
                 if _is_stop_requested(progress_token):
                     raise ExtractionStoppedError("Extraction stopped by user.")
@@ -1421,6 +1597,7 @@ def extract_pdf(
                         request_start=request_start,
                         request_id=request_id,
                         llm_correction_enabled=llm_correction_enabled,
+                        ocr_engine=clean_ocr_engine,
                         target_language=clean_target_lang,
                         source_language=clean_source_lang,
                         progress_callback=(
@@ -1464,6 +1641,7 @@ def extract_pdf(
                     "vlm_pages": quality.get("vlm_pages", 0),
                     "llm_correction_enabled": llm_correction_enabled,
                     "llm_correction": quality.get("llm_correction"),
+                    "ocr_engine": clean_ocr_engine,
                     "target_language": clean_target_lang or None,
                     "warning_count": len(quality.get("warnings", [])),
                     "total_seconds": round(time.perf_counter() - request_start, 2),

@@ -48,11 +48,30 @@ export async function inspectPdf(file, signal) {
   return data;
 }
 
+export async function preprocessPreview(file, password, signal) {
+  const body = new FormData();
+  body.set('file', file);
+  if (password) body.set('password', password);
+  let response;
+  try {
+    response = await fetch(apiUrl('/preprocess-preview'), { method: 'POST', body, signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    throw new Error('Could not reach the preprocessing preview endpoint. Check that the backend is running.');
+  }
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !Array.isArray(data?.pages)) {
+    throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not create preprocessing preview.');
+  }
+  return data;
+}
+
 export async function extractPdf(file, password, onProgress, stopSignal, options = {}) {
   const body = new FormData();
   body.set('file', file);
   if (password) body.set('password', password);
   body.set('enable_llm_correction', String(Boolean(options?.enableLlmCorrection)));
+  body.set('ocr_engine', String(options?.ocrEngine || 'vl'));
   if (options?.targetLanguage) {
     body.set('target_language', String(options.targetLanguage));
     body.set('source_language', String(options?.sourceLanguage || 'auto'));
@@ -60,18 +79,35 @@ export async function extractPdf(file, password, onProgress, stopSignal, options
 
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
   body.set('progress_token', token);
+  const stopUrl = apiUrl(`/progress/${token}/stop`);
   const controller = new AbortController();
   let pollTimer;
   let stopAccepted = false;
 
   async function requestStop() {
     try {
-      const reply = await fetch(apiUrl(`/progress/${token}/stop`), {
+      const reply = await fetch(stopUrl, {
         method: 'POST', signal: controller.signal,
       });
       stopAccepted = reply.ok;
     } catch {
       // Retry from the polling loop while the active file is still present.
+    }
+  }
+
+  function handlePageUnload() {
+    stopAccepted = true;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        if (navigator.sendBeacon(stopUrl, '')) return;
+      }
+    } catch {
+      // Fall back to keepalive POST below.
+    }
+    try {
+      fetch(stopUrl, { method: 'POST', keepalive: true }).catch(() => {});
+    } catch {
+      // Ignore best-effort teardown errors.
     }
   }
 
@@ -92,6 +128,10 @@ export async function extractPdf(file, password, onProgress, stopSignal, options
 
   let response;
   stopSignal.addEventListener('abort', requestStop, { once: true });
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', handlePageUnload);
+    window.addEventListener('beforeunload', handlePageUnload);
+  }
   try {
     pollTimer = window.setTimeout(poll, 100);
     response = await fetch(apiUrl('/extract'), { method: 'POST', body });
@@ -99,6 +139,10 @@ export async function extractPdf(file, password, onProgress, stopSignal, options
     throw new Error('Could not reach the OCR server. Check that the backend is running and try again.');
   } finally {
     stopSignal.removeEventListener('abort', requestStop);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', handlePageUnload);
+      window.removeEventListener('beforeunload', handlePageUnload);
+    }
     window.clearTimeout(pollTimer);
     controller.abort();
   }

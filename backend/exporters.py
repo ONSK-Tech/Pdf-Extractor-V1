@@ -31,6 +31,8 @@ def format_extracted_text(documents, extra_timings=None):
         dt = doc.get("timings", {})
         pages = doc.get("pages", [])
         lines.append(f"========== {doc['filename']} ==========")
+        if doc.get("ocr_engine") and doc.get("ocr_engine") != "vl":
+            lines.append(f"[OCR ENGINE] {doc.get('ocr_model') or doc.get('ocr_engine')}")
         trans = doc.get("translation")
         if isinstance(trans, dict) and trans.get("target_language"):
             src_lbl = trans.get("source_language_name") or trans.get("source_language") or "auto"
@@ -77,11 +79,17 @@ def build_structured_result(
     empty_pages = sum(1 for d in documents for p in d.get("pages", []) if not p.get("regions"))
     all_regions = [r for d in documents for p in d.get("pages", []) for r in p.get("regions", [])]
     table_count = sum(1 for r in all_regions if r.get("type") == "table")
+    doc_engines = {d.get("ocr_engine") for d in documents if d.get("ocr_engine")}
+    doc_models = {d.get("ocr_model") for d in documents if d.get("ocr_model")}
+    run_engine = next(iter(doc_engines)) if len(doc_engines) == 1 else "vl"
+    run_model = next(iter(doc_models)) if len(doc_models) == 1 else "PaddleOCR-VL 1.5"
+    vl_backend = "paddleocr-mr-cpu" if run_engine == "marathi" else get_active_vl_backend()
 
     return {
         "run": {
-            "model": "PaddleOCR-VL 1.5",
-            "vl_backend": get_active_vl_backend(),
+            "model": run_model,
+            "ocr_engine": run_engine,
+            "vl_backend": vl_backend,
             "layout_detection": True,
             "reading_order_correction": "bbox_column_clustering_with_spanning_regions",
             "started_at": datetime.now().isoformat(timespec="seconds"),

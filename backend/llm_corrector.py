@@ -6,12 +6,14 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import requests
 
 from post_processor import (
+    extract_numeric_tokens,
     is_protected_table_or_media_block,
     preprocess_ocr_text,
     validate_fidelity,
@@ -21,11 +23,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LLM_URL = "http://localhost:11434/v1/chat/completions"
 DEFAULT_LLM_MODEL = "qwen2.5:1.5b"
+DEFAULT_INDIC_LLM_MODEL = "qwen3.5:4b"
 DEFAULT_LLM_TIMEOUT = 120.0
 MIN_TEXT_LENGTH = 10
 MIN_LENGTH_RATIO = 0.75
 MAX_LENGTH_RATIO = 1.25
 MAX_CHUNK_CHARS = 550
+MAX_BATCH_CHARS = 1500
+MAX_BATCH_BLOCKS = 8
+_BATCH_HEADER_RE = re.compile(r"(?m)^\s*<<<\s*BLOCK\s+(\d+)\s*>>>\s*$")
 
 # Normalized and common prose region labels eligible for OCR post-correction.
 # Tables (`table`) and figures (`figure`) are intentionally excluded.
@@ -69,6 +75,29 @@ _SINGLE_BLOCK_SYSTEM_PROMPT = (
     "- Output ONLY the corrected text without quotes, commentary, or markdown fences."
 )
 
+_DEVANAGARI_SYSTEM_PROMPT = (
+    "You are a conservative OCR corrector for Hindi or Marathi written in Devanagari. "
+    "First identify the language already present and preserve that exact language; never translate "
+    "between Hindi and Marathi or into English. Correct only clear OCR character or matra errors. "
+    "Do not rewrite, paraphrase, summarize, add, or remove words or sentences. Preserve names, "
+    "numbers, dates, headings, punctuation, bullets, blank lines, and every line break exactly. "
+    "If a word is uncertain, leave it unchanged. Return only the corrected text."
+)
+_HINDI_SYSTEM_PROMPT = (
+    "आप एक सावधान हिंदी OCR सुधारक हैं। केवल स्पष्ट OCR अक्षर या मात्रा की गलतियाँ ठीक करें। "
+    "मूल हिंदी भाषा, अर्थ और वाक्य-रचना बनाए रखें; मराठी या अंग्रेज़ी में अनुवाद न करें। "
+    "वाक्य न जोड़ें, न हटाएँ, न दोबारा लिखें और सारांश न बनाएँ। नाम, अंक, तारीखें, शीर्षक, "
+    "विराम-चिह्न, बुलेट, खाली पंक्तियाँ और प्रत्येक पंक्ति-विराम ज्यों का त्यों रखें। "
+    "संदेह होने पर शब्द न बदलें। केवल सुधारा हुआ पाठ दें।"
+)
+_MARATHI_SYSTEM_PROMPT = (
+    "तुम्ही मराठी OCR मजकूराचे सावध दुरुस्तीकर्ते आहात. फक्त स्पष्ट OCR मुळे झालेल्या अक्षर "
+    "किंवा मात्रांच्या चुका दुरुस्त करा. मूळ मराठी भाषा, अर्थ आणि वाक्यरचना तशीच ठेवा; हिंदी "
+    "किंवा इंग्रजीत भाषांतर करू नका. वाक्ये जोडू, काढू, नव्याने लिहू किंवा सारांशित करू नका. "
+    "नावे, अंक, तारखा, शीर्षके, विरामचिन्हे, बुलेट, रिकाम्या ओळी आणि प्रत्येक ओळीची रचना जशीच्या "
+    "तशी ठेवा. शंका असल्यास शब्द बदलू नका. फक्त दुरुस्त मजकूर द्या."
+)
+
 _BOILERPLATE_LINE_RE = re.compile(
     r"^(?:page\s*no\.?|page\s*\d+(?:\s*(?:of|/)\s*\d+)?|date\s*[:/\-_\s]*)$",
     re.IGNORECASE,
@@ -96,10 +125,28 @@ def _get_llm_model(model: str | None = None) -> str:
     return raw or DEFAULT_LLM_MODEL
 
 
+def _get_llm_model_for_text(
+    text: str,
+    model: str | None = None,
+    *,
+    same_language: bool = True,
+) -> str:
+    if model is not None and model.strip():
+        return model.strip()
+    configured_model = os.environ.get("LLM_CORRECTOR_MODEL", "").strip()
+    if configured_model:
+        return configured_model
+    if same_language and _is_mostly_devanagari_script(text):
+        indic_model = os.environ.get("LLM_CORRECTOR_INDIC_MODEL", "").strip()
+        return indic_model or DEFAULT_INDIC_LLM_MODEL
+    return DEFAULT_LLM_MODEL
+
+
 def new_llm_stats(model: str | None = None) -> dict[str, Any]:
     """Create a mutable telemetry counter dictionary for an LLM correction run."""
     return {
         "model": _get_llm_model(model),
+        "models_used": [],
         "eligible_blocks": 0,
         "attempted_blocks": 0,
         "modified_blocks": 0,
@@ -156,6 +203,45 @@ def _is_math_or_boilerplate(text: str) -> bool:
     return False
 
 
+def _is_mostly_non_latin_script(text: str) -> bool:
+    """Return True when alphabetic text is predominantly outside the Latin script."""
+    alpha_chars = [ch for ch in text if ch.isalpha()]
+    if len(alpha_chars) < 5:
+        return False
+    non_latin = sum(1 for ch in alpha_chars if ord(ch) > 0x024F)
+    return non_latin >= 3 and (non_latin / len(alpha_chars)) > 0.30
+
+
+def _is_mostly_devanagari_script(text: str) -> bool:
+    alpha_chars = [ch for ch in text if ch.isalpha()]
+    devanagari = sum(1 for ch in alpha_chars if "\u0900" <= ch <= "\u097f")
+    return len(alpha_chars) >= 5 and devanagari >= 3 and devanagari / len(alpha_chars) > 0.30
+
+
+def _detect_devanagari_language(text: str) -> str | None:
+    from translator import detect_language
+
+    return detect_language(text)
+
+
+def _get_devanagari_system_prompt(text: str) -> str:
+    language = _detect_devanagari_language(text)
+    if language == "hi":
+        return _HINDI_SYSTEM_PROMPT
+    if language == "mr":
+        return _MARATHI_SYSTEM_PROMPT
+    return _DEVANAGARI_SYSTEM_PROMPT
+
+
+def _record_llm_model(stats: dict[str, Any] | None, model: str) -> None:
+    if stats is None:
+        return
+    models_used = stats.setdefault("models_used", [])
+    if model not in models_used:
+        models_used.append(model)
+    stats["model"] = model if len(models_used) == 1 else "mixed"
+
+
 def _is_valid_length_ratio(original: str, corrected: str) -> bool:
     orig_len = len(original.strip())
     corr_len = len(corrected.strip())
@@ -163,6 +249,57 @@ def _is_valid_length_ratio(original: str, corrected: str) -> bool:
         return False
     ratio = corr_len / orig_len
     return MIN_LENGTH_RATIO <= ratio <= MAX_LENGTH_RATIO
+
+
+def _validate_devanagari_structure(original: str, candidate: str) -> tuple[bool, str]:
+    char_ratio = len(candidate) / max(1, len(original))
+    if not MIN_LENGTH_RATIO <= char_ratio <= MAX_LENGTH_RATIO:
+        return False, f"Indic char ratio {char_ratio:.2f} outside 0.75..1.25"
+
+    original_lines = original.split("\n")
+    candidate_lines = candidate.split("\n")
+    if len(original_lines) != len(candidate_lines) or [
+        not line.strip() for line in original_lines
+    ] != [not line.strip() for line in candidate_lines]:
+        return False, "line or paragraph structure changed"
+
+    for original_line, candidate_line in zip(original_lines, candidate_lines):
+        original_punctuation = [
+            ch for ch in original_line if unicodedata.category(ch).startswith("P")
+        ]
+        candidate_punctuation = [
+            ch for ch in candidate_line if unicodedata.category(ch).startswith("P")
+        ]
+        if original_punctuation != candidate_punctuation:
+            return False, "punctuation changed"
+        if extract_numeric_tokens(original_line) != extract_numeric_tokens(candidate_line):
+            return False, "numeric tokens changed or moved between lines"
+
+        original_words = original_line.split()
+        candidate_words = candidate_line.split()
+        if len(original_words) >= 4:
+            word_ratio = len(candidate_words) / len(original_words)
+            if not 0.75 <= word_ratio <= 1.25:
+                return False, f"Indic line word ratio {word_ratio:.2f} outside 0.75..1.25"
+
+    original_letters = [ch for ch in original if ch.isalpha()]
+    candidate_letters = [ch for ch in candidate if ch.isalpha()]
+    if original_letters and candidate_letters:
+        original_ratio = sum("\u0900" <= ch <= "\u097f" for ch in original_letters) / len(original_letters)
+        candidate_ratio = sum("\u0900" <= ch <= "\u097f" for ch in candidate_letters) / len(candidate_letters)
+        if abs(original_ratio - candidate_ratio) > 0.10:
+            return False, "Devanagari script ratio changed"
+
+    original_language = _detect_devanagari_language(original)
+    candidate_language = _detect_devanagari_language(candidate)
+    if (
+        original_language in {"hi", "mr"}
+        and candidate_language
+        and original_language != candidate_language
+    ):
+        return False, f"detected language changed from {original_language} to {candidate_language}"
+
+    return True, "ok"
 
 
 def _call_chat_completion(
@@ -178,9 +315,37 @@ def _call_chat_completion(
     timeout_s = _get_llm_timeout(timeout)
     req_timeout = (min(3.0, timeout_s), timeout_s) if timeout_s > 3.0 else timeout_s
 
-    # Bound max_tokens safely for both Latin and UTF-8 Devanagari (~1 char/token),
-    # while preventing short headers from rambling.
-    max_tokens = max(48, min(1536, len(user_text) + 64))
+    # Bound max_tokens safely for single or batched blocks without rambling.
+    max_tokens = max(48, min(2048, len(user_text) + 128))
+    parsed_endpoint = urlsplit(endpoint)
+    if (
+        model_name.startswith("qwen3.5")
+        and parsed_endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
+        and parsed_endpoint.port == 11434
+    ):
+        native_endpoint = f"{parsed_endpoint.scheme}://{parsed_endpoint.netloc}/api/chat"
+        native_payload: dict[str, Any] = {
+            "model": model_name,
+            "stream": False,
+            "think": False,
+            "options": {"temperature": float(temperature), "num_predict": max_tokens},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
+            ],
+        }
+        post_kwargs: dict[str, Any] = {"json": native_payload, "timeout": req_timeout}
+        api_key = os.environ.get("LLM_CORRECTOR_API_KEY", "").strip()
+        if api_key:
+            post_kwargs["headers"] = {"Authorization": f"Bearer {api_key}"}
+        resp = requests.post(native_endpoint, **post_kwargs)
+        resp.raise_for_status()
+        message = resp.json().get("message") or {}
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Ollama response missing message.content")
+        return content
+
     payload: dict[str, Any] = {
         "model": model_name,
         "temperature": float(temperature),
@@ -274,6 +439,13 @@ def _validate_candidate(
             _outcome["rejected_ratio"] = True
         _warn(f"LLM OCR correction rejected ({reason}); keeping cleaned OCR text.")
         return original
+    if same_language and _is_mostly_devanagari_script(orig_stripped):
+        ok, reason = _validate_devanagari_structure(orig_stripped, cand_stripped)
+        if not ok:
+            if _outcome is not None:
+                _outcome["rejected_ratio"] = True
+            _warn(f"LLM OCR correction rejected ({reason}); keeping cleaned OCR text.")
+            return original
     return _preserve_outer_whitespace(original, cand_stripped)
 
 
@@ -455,19 +627,29 @@ def correct_ocr_text(
     _abort_on_transport_error: bool = False,
     _outcome: dict[str, bool] | None = None,
 ) -> str:
-    """Fix OCR errors in a single string via a local OpenAI-compatible LLM, or fall back safely."""
+    """Fix OCR errors in a single string via a local LLM, or fall back safely."""
     if not isinstance(text, str):
         return text
     cleaned_input = text if skip_preprocess else preprocess_ocr_text(text)
     stripped = cleaned_input.strip()
     if _is_math_or_boilerplate(stripped):
         return cleaned_input
+    is_devanagari = _is_mostly_devanagari_script(stripped)
+    if same_language and _is_mostly_non_latin_script(stripped) and not is_devanagari:
+        return cleaned_input
+    active_model = _get_llm_model_for_text(stripped, model, same_language=same_language)
+    active_prompt = system_prompt_override
+    if same_language and is_devanagari:
+        prompt_context = "\n".join(
+            part for part in (context_before, stripped, context_after) if part
+        )
+        active_prompt = _get_devanagari_system_prompt(prompt_context)
 
     if len(stripped) <= MAX_CHUNK_CHARS:
         return _correct_single_chunk(
             cleaned_input,
             url=url,
-            model=model,
+            model=active_model,
             timeout=timeout,
             context_before=context_before,
             context_after=context_after,
@@ -476,7 +658,7 @@ def correct_ocr_text(
             max_ratio=max_ratio,
             enforce_numbers=enforce_numbers,
             same_language=same_language,
-            system_prompt_override=system_prompt_override,
+            system_prompt_override=active_prompt,
             _abort_on_transport_error=_abort_on_transport_error,
             _outcome=_outcome,
         )
@@ -486,7 +668,7 @@ def correct_ocr_text(
         return _correct_single_chunk(
             cleaned_input,
             url=url,
-            model=model,
+            model=active_model,
             timeout=timeout,
             context_before=context_before,
             context_after=context_after,
@@ -495,7 +677,7 @@ def correct_ocr_text(
             max_ratio=max_ratio,
             enforce_numbers=enforce_numbers,
             same_language=same_language,
-            system_prompt_override=system_prompt_override,
+            system_prompt_override=active_prompt,
             _abort_on_transport_error=_abort_on_transport_error,
             _outcome=_outcome,
         )
@@ -514,7 +696,7 @@ def correct_ocr_text(
                 _correct_single_chunk(
                     chunk,
                     url=url,
-                    model=model,
+                    model=active_model,
                     timeout=timeout,
                     context_before=chunk_prev,
                     context_after=chunk_next,
@@ -523,7 +705,7 @@ def correct_ocr_text(
                     max_ratio=max_ratio,
                     enforce_numbers=enforce_numbers,
                     same_language=same_language,
-                    system_prompt_override=system_prompt_override,
+                    system_prompt_override=active_prompt,
                     _abort_on_transport_error=True,
                     _outcome=_outcome,
                 )
@@ -534,6 +716,132 @@ def correct_ocr_text(
             aborted = True
             corrected_parts.append(chunk)
     return _preserve_outer_whitespace(cleaned_input, "\n\n".join(corrected_parts))
+
+
+def _parse_batch_response(response_text: str, expected_count: int) -> list[str] | None:
+    """Split a `<<<BLOCK N>>>` delimited batch response into ordered per-block candidates."""
+    matches = list(_BATCH_HEADER_RE.finditer(response_text or ""))
+    if len(matches) != expected_count:
+        return None
+    parts: list[str] = []
+    for expected_idx, match in enumerate(matches):
+        if int(match.group(1)) != expected_idx:
+            return None
+        body_start = match.end()
+        body_end = matches[expected_idx + 1].start() if (expected_idx + 1) < expected_count else len(response_text)
+        body = response_text[body_start:body_end].strip()
+        if not body:
+            return None
+        parts.append(body)
+    return parts
+
+
+def _correction_layout_key(block: dict[str, Any]) -> tuple[str, int | str | None]:
+    """Keep correction context within one semantic region type and page column."""
+    block_type = str(block.get("type") or "").strip().lower()
+    if block_type in {"title", "doc_title", "paragraph_title", "section_title", "heading"}:
+        group = "title"
+    elif block_type in {"header", "page_header", "running_header"}:
+        group = "header"
+    elif block_type in {"footer", "page_footer", "running_footer"}:
+        group = "footer"
+    elif block_type in {"list", "list_item"}:
+        group = "list"
+    elif block_type in {"caption", "footnote"}:
+        group = block_type
+    else:
+        group = "prose"
+
+    column = block.get("column")
+    if column is None:
+        normalized_column = None
+    else:
+        try:
+            normalized_column = int(column)
+        except (TypeError, ValueError):
+            normalized_column = str(column)
+    return group, normalized_column
+
+
+def _group_eligible_batches(
+    eligible: list[tuple[int, str]],
+    max_batch_chars: int = MAX_BATCH_CHARS,
+    max_batch_blocks: int = MAX_BATCH_BLOCKS,
+    separate_devanagari: bool = False,
+    layout_keys: dict[int, tuple[str, int | str | None]] | None = None,
+) -> list[list[tuple[int, str]]]:
+    """Batch adjacent regions only when their semantic type and column match."""
+    batches: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    cur_chars = 0
+    current_is_devanagari: bool | None = None
+    current_layout_key = None
+    previous_region_index = None
+    for item in eligible:
+        txt_len = len(item[1].strip())
+        is_devanagari = _is_mostly_devanagari_script(item[1]) if separate_devanagari else None
+        layout_key = layout_keys.get(item[0]) if layout_keys is not None else None
+        layout_boundary = layout_keys is not None and (
+            layout_key != current_layout_key
+            or previous_region_index is None
+            or item[0] != previous_region_index + 1
+        )
+        if current and (
+            layout_boundary
+            or (separate_devanagari and is_devanagari != current_is_devanagari)
+        ):
+            batches.append(current)
+            current = []
+            cur_chars = 0
+            current_layout_key = None
+            previous_region_index = None
+        # Oversized blocks that require paragraph splitting run individually.
+        if txt_len > MAX_CHUNK_CHARS:
+            if current:
+                batches.append(current)
+                current = []
+                cur_chars = 0
+            batches.append([item])
+            current_is_devanagari = None
+            current_layout_key = None
+            previous_region_index = None
+            continue
+        if current and (len(current) >= max_batch_blocks or (cur_chars + txt_len) > max_batch_chars):
+            batches.append(current)
+            current = [item]
+            cur_chars = txt_len
+            current_is_devanagari = is_devanagari
+            current_layout_key = layout_key
+            previous_region_index = item[0]
+        else:
+            if not current:
+                current_is_devanagari = is_devanagari
+                current_layout_key = layout_key
+            current.append(item)
+            cur_chars += txt_len
+            previous_region_index = item[0]
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _build_batch_system_prompt(
+    context_before: str | None = None,
+    system_prompt_override: str | None = None,
+) -> str:
+    base_prompt = system_prompt_override or _SINGLE_BLOCK_SYSTEM_PROMPT
+    lines = [
+        base_prompt,
+        "\nBatch formatting rules:",
+        "- Multiple OCR blocks follow, each marked with `<<<BLOCK N>>>` on its own line.",
+        "- Output EVERY `<<<BLOCK N>>>` header in exact order with its repaired text underneath.",
+        "- NEVER merge, drop, reorder, or invent blocks.",
+    ]
+    prev_snip = _clip_context_tail(context_before)
+    if prev_snip:
+        lines.append("\nRead-only context before BLOCK 0 (DO NOT repeat in output):")
+        lines.append(f'Previous: "{prev_snip}"')
+    return "\n".join(lines)
 
 
 def correct_ocr_blocks(
@@ -551,14 +859,18 @@ def correct_ocr_blocks(
     same_language: bool = True,
     system_prompt_override: str | None = None,
     skip_preprocess: bool = False,
+    batch_blocks: bool = True,
     progress_callback: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Apply LLM OCR post-correction to eligible prose regions on a page.
 
     Matches the region dictionary structure produced by `layout_sort.py`.
-    Table, figure, boilerplate header, and math/formula blocks are left untouched.
-    Passes read-only neighboring context from adjacent regions/chunks so sentences
-    continuing across lines or boxes are understood accurately.
+    Table, figure, boilerplate header, math/formula, and unsupported non-Latin
+    blocks are left untouched (still receiving regex cleanup). Hindi/Marathi
+    Devanagari uses a language-specific prompt and a separate local model.
+    When `batch_blocks=True`,
+    groups eligible prose blocks on the page into a single LLM call (falling back to
+    per-block calls if a response drops delimiters).
     """
     if not blocks:
         return blocks
@@ -566,10 +878,20 @@ def correct_ocr_blocks(
     t_start = time.perf_counter()
     updated = [copy.deepcopy(b) for b in blocks]
     eligible: list[tuple[int, str]] = []
+    layout_keys: dict[int, tuple[str, int | str | None]] = {}
+    page_columns = set()
     skipped_here = 0
     for idx, block in enumerate(updated):
         if not isinstance(block, dict):
             continue
+        column = block.get("column")
+        if column is not None:
+            try:
+                column_number = int(column)
+            except (TypeError, ValueError):
+                column_number = None
+            if column_number is not None and column_number > 0:
+                page_columns.add(column_number)
         if is_protected_table_or_media_block(block):
             skipped_here += 1
             continue
@@ -587,7 +909,15 @@ def correct_ocr_blocks(
         if _is_math_or_boilerplate(content):
             skipped_here += 1
             continue
+        if (
+            same_language
+            and _is_mostly_non_latin_script(content)
+            and not _is_mostly_devanagari_script(content)
+        ):
+            skipped_here += 1
+            continue
         eligible.append((idx, content))
+        layout_keys[idx] = _correction_layout_key(block)
 
     if stats is not None:
         stats.setdefault("model", _get_llm_model(model))
@@ -601,64 +931,255 @@ def correct_ocr_blocks(
     rejected_count = 0
     error_count = 0
     total_eligible = len(eligible)
-    for pos, (orig_idx, orig_content) in enumerate(eligible):
-        prev_ctx = updated[eligible[pos - 1][0]]["content"] if pos > 0 else prev_page_tail
-        next_ctx = eligible[pos + 1][1] if (pos + 1) < total_eligible else None
-        outcome: dict[str, bool] = {"rejected_ratio": False, "error": False}
-        if stats is not None:
-            stats["attempted_blocks"] = int(stats.get("attempted_blocks", 0)) + 1
-        try:
-            fixed = correct_ocr_text(
-                orig_content,
-                url=url,
-                model=model,
-                timeout=timeout,
-                context_before=prev_ctx,
-                context_after=next_ctx,
-                temperature=temperature,
-                min_ratio=min_ratio,
-                max_ratio=max_ratio,
-                enforce_numbers=enforce_numbers,
-                same_language=same_language,
-                system_prompt_override=system_prompt_override,
-                skip_preprocess=True,
-                _abort_on_transport_error=True,
-                _outcome=outcome,
+
+    def _neighbor_context(position: int, direction: int) -> str | None:
+        current_index, _current_content = eligible[position]
+        current_key = layout_keys[current_index]
+        neighbor_position = position + direction
+        if 0 <= neighbor_position < total_eligible:
+            neighbor_index, _neighbor_content = eligible[neighbor_position]
+            if (
+                abs(neighbor_index - current_index) == 1
+                and layout_keys.get(neighbor_index) == current_key
+                and (
+                    not same_language
+                    or _is_mostly_devanagari_script(eligible[neighbor_position][1])
+                    == _is_mostly_devanagari_script(eligible[position][1])
+                )
+            ):
+                return str(updated[neighbor_index].get("content") or "")
+        if (
+            direction < 0
+            and position == 0
+            and current_key[0] == "prose"
+            and current_key[1] in (None, 1)
+            and len(page_columns) <= 1
+            and (
+                not same_language
+                or not prev_page_tail
+                or _is_mostly_devanagari_script(prev_page_tail)
+                == _is_mostly_devanagari_script(eligible[position][1])
             )
-        except requests.exceptions.RequestException:
-            error_count += 1
+        ):
+            return prev_page_tail
+        return None
+
+    def _run_per_block_range(start_pos: int, end_pos: int) -> bool:
+        """Process eligible[start_pos:end_pos] sequentially. Returns False if transport aborted."""
+        nonlocal changed_count, rejected_count, error_count
+        for pos in range(start_pos, end_pos):
+            orig_idx, orig_content = eligible[pos]
+            prev_ctx = _neighbor_context(pos, -1)
+            next_ctx = _neighbor_context(pos, 1)
+            outcome: dict[str, bool] = {"rejected_ratio": False, "error": False}
+            active_model = _get_llm_model_for_text(
+                orig_content,
+                model,
+                same_language=same_language,
+            )
+            _record_llm_model(stats, active_model)
             if stats is not None:
-                stats["error_blocks"] = int(stats.get("error_blocks", 0)) + 1
+                stats["attempted_blocks"] = int(stats.get("attempted_blocks", 0)) + 1
+            try:
+                fixed = correct_ocr_text(
+                    orig_content,
+                    url=url,
+                    model=active_model,
+                    timeout=timeout,
+                    context_before=prev_ctx,
+                    context_after=next_ctx,
+                    temperature=temperature,
+                    min_ratio=min_ratio,
+                    max_ratio=max_ratio,
+                    enforce_numbers=enforce_numbers,
+                    same_language=same_language,
+                    system_prompt_override=system_prompt_override,
+                    skip_preprocess=True,
+                    _abort_on_transport_error=True,
+                    _outcome=outcome,
+                )
+            except requests.exceptions.RequestException:
+                error_count += 1
+                if stats is not None:
+                    stats["error_blocks"] = int(stats.get("error_blocks", 0)) + 1
+                if progress_callback is not None:
+                    try:
+                        progress_callback(total_eligible, total_eligible)
+                    except Exception:
+                        pass
+                return False
+
+            if outcome["rejected_ratio"]:
+                rejected_count += 1
+                if stats is not None:
+                    stats["rejected_ratio_blocks"] = int(stats.get("rejected_ratio_blocks", 0)) + 1
+            if outcome["error"]:
+                error_count += 1
+                if stats is not None:
+                    stats["error_blocks"] = int(stats.get("error_blocks", 0)) + 1
+
+            if fixed != orig_content:
+                changed_count += 1
+                if stats is not None:
+                    stats["modified_blocks"] = int(stats.get("modified_blocks", 0)) + 1
+            elif not outcome["rejected_ratio"] and not outcome["error"]:
+                if stats is not None:
+                    stats["unchanged_blocks"] = int(stats.get("unchanged_blocks", 0)) + 1
+
+            updated[orig_idx]["content"] = fixed
             if progress_callback is not None:
                 try:
-                    progress_callback(total_eligible, total_eligible)
+                    progress_callback(pos + 1, total_eligible)
                 except Exception:
                     pass
-            break
+        return True
 
-        if outcome["rejected_ratio"]:
-            rejected_count += 1
-            if stats is not None:
-                stats["rejected_ratio_blocks"] = int(stats.get("rejected_ratio_blocks", 0)) + 1
-        if outcome["error"]:
-            error_count += 1
-            if stats is not None:
-                stats["error_blocks"] = int(stats.get("error_blocks", 0)) + 1
+    if not batch_blocks:
+        _run_per_block_range(0, total_eligible)
+    else:
+        pos_cursor = 0
+        for group in _group_eligible_batches(
+            eligible,
+            separate_devanagari=same_language,
+            layout_keys=layout_keys,
+        ):
+            g_len = len(group)
+            if g_len == 1:
+                if not _run_per_block_range(pos_cursor, pos_cursor + 1):
+                    break
+                pos_cursor += 1
+                continue
 
-        if fixed != orig_content:
-            changed_count += 1
-            if stats is not None:
-                stats["modified_blocks"] = int(stats.get("modified_blocks", 0)) + 1
-        elif not outcome["rejected_ratio"] and not outcome["error"]:
-            if stats is not None:
-                stats["unchanged_blocks"] = int(stats.get("unchanged_blocks", 0)) + 1
+            # Build single page-level batch request with optional previous-page/block context
+            first_group_index = group[0][0]
+            first_group_key = layout_keys[first_group_index]
+            group_prev = None
+            if pos_cursor > 0:
+                prev_group_index = eligible[pos_cursor - 1][0]
+                if (
+                    first_group_index == prev_group_index + 1
+                    and layout_keys.get(prev_group_index) == first_group_key
+                    and (
+                        not same_language
+                        or _is_mostly_devanagari_script(eligible[pos_cursor - 1][1])
+                        == _is_mostly_devanagari_script(group[0][1])
+                    )
+                ):
+                    group_prev = str(updated[prev_group_index].get("content") or "")
+            elif (
+                first_group_key[0] == "prose"
+                and first_group_key[1] in (None, 1)
+                and len(page_columns) <= 1
+                and (
+                    not same_language
+                    or not prev_page_tail
+                    or _is_mostly_devanagari_script(prev_page_tail)
+                    == _is_mostly_devanagari_script(group[0][1])
+                )
+            ):
+                group_prev = prev_page_tail
+            active_before, _ = _select_active_context(group[0][1].strip(), group_prev, None)
+            group_text = "\n".join(text for _, text in group)
+            active_model = _get_llm_model_for_text(
+                group_text,
+                model,
+                same_language=same_language,
+            )
+            active_prompt = system_prompt_override
+            if same_language and _is_mostly_devanagari_script(group_text):
+                active_prompt = _get_devanagari_system_prompt(
+                    "\n".join(part for part in (group_prev, group_text) if part)
+                )
+            _record_llm_model(stats, active_model)
+            prepared_items: list[tuple[int, str, str, bool]] = []
+            user_sections: list[str] = []
+            for k, (orig_idx, orig_content) in enumerate(group):
+                prepared_k, is_caps_k = _prepare_chunk_case(orig_content.strip())
+                prepared_items.append((orig_idx, orig_content, prepared_k, is_caps_k))
+                user_sections.append(f"<<<BLOCK {k}>>>\n{prepared_k}")
 
-        updated[orig_idx]["content"] = fixed
-        if progress_callback is not None:
+            batch_sys_prompt = _build_batch_system_prompt(
+                context_before=active_before,
+                system_prompt_override=active_prompt,
+            )
+            batch_user_text = "\n\n".join(user_sections)
+            parsed_parts: list[str] | None = None
+            transport_aborted = False
             try:
-                progress_callback(pos + 1, total_eligible)
-            except Exception:
-                pass
+                raw_batch = _call_chat_completion(
+                    batch_sys_prompt,
+                    batch_user_text,
+                    url=url,
+                    model=active_model,
+                    timeout=timeout,
+                    temperature=temperature,
+                )
+                parsed_parts = _parse_batch_response(raw_batch, g_len)
+            except requests.exceptions.RequestException as exc:
+                _warn(f"LLM OCR correction server unreachable/failed ({exc}); keeping cleaned OCR text.")
+                error_count += 1
+                if stats is not None:
+                    stats["attempted_blocks"] = int(stats.get("attempted_blocks", 0)) + 1
+                    stats["error_blocks"] = int(stats.get("error_blocks", 0)) + 1
+                if progress_callback is not None:
+                    try:
+                        progress_callback(total_eligible, total_eligible)
+                    except Exception:
+                        pass
+                transport_aborted = True
+            except Exception as exc:
+                _warn(f"LLM OCR batch correction failed ({exc}); falling back to per-block mode.")
+                parsed_parts = None
+
+            if transport_aborted:
+                break
+
+            if parsed_parts is None:
+                if not _run_per_block_range(pos_cursor, pos_cursor + g_len):
+                    break
+                pos_cursor += g_len
+                continue
+
+            # Validate each block individually inside the batch so one bad block never breaks siblings
+            for k, ((orig_idx, orig_content, _prep, is_caps_k), cand_raw) in enumerate(
+                zip(prepared_items, parsed_parts)
+            ):
+                if stats is not None:
+                    stats["attempted_blocks"] = int(stats.get("attempted_blocks", 0)) + 1
+                cand_k = cand_raw.strip()
+                if k == 0 and active_before:
+                    cand_k = _strip_echoed_prefix(orig_content.strip(), cand_k, active_before)
+                outcome: dict[str, bool] = {"rejected_ratio": False, "error": False}
+                fixed = _validate_candidate(
+                    orig_content,
+                    cand_k,
+                    restore_upper=is_caps_k,
+                    min_ratio=min_ratio,
+                    max_ratio=max_ratio,
+                    enforce_numbers=enforce_numbers,
+                    same_language=same_language,
+                    _outcome=outcome,
+                )
+                if outcome["rejected_ratio"]:
+                    rejected_count += 1
+                    if stats is not None:
+                        stats["rejected_ratio_blocks"] = int(stats.get("rejected_ratio_blocks", 0)) + 1
+                if fixed != orig_content:
+                    changed_count += 1
+                    if stats is not None:
+                        stats["modified_blocks"] = int(stats.get("modified_blocks", 0)) + 1
+                elif not outcome["rejected_ratio"]:
+                    if stats is not None:
+                        stats["unchanged_blocks"] = int(stats.get("unchanged_blocks", 0)) + 1
+
+                updated[orig_idx]["content"] = fixed
+                if progress_callback is not None:
+                    try:
+                        progress_callback(pos_cursor + k + 1, total_eligible)
+                    except Exception:
+                        pass
+
+            pos_cursor += g_len
 
     elapsed = time.perf_counter() - t_start
     if stats is not None:
@@ -666,7 +1187,7 @@ def correct_ocr_blocks(
     print(
         f"  [LLM] Corrected {changed_count}/{len(eligible)} prose block(s) "
         f"(rejected={rejected_count}, errors={error_count}) "
-        f"in {elapsed:.2f}s (model={_get_llm_model(model)})",
+        f"in {elapsed:.2f}s (model={stats.get('model') if stats else _get_llm_model(model)})",
         flush=True,
     )
     return updated

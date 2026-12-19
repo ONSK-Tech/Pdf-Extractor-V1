@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Alert, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
+  Alert, Box, Button, ButtonBase, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
   FormControlLabel, IconButton, InputAdornment, LinearProgress, MenuItem, Paper,
   Switch, Tab, Tabs, TextField, ToggleButton, ToggleButtonGroup, Tooltip, Typography,
 } from '@mui/material';
@@ -11,11 +11,14 @@ import CheckCircleOutlineRounded from '@mui/icons-material/CheckCircleOutlineRou
 import CloseRounded from '@mui/icons-material/CloseRounded';
 import CloudUploadOutlined from '@mui/icons-material/CloudUploadOutlined';
 import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
+import DarkModeRounded from '@mui/icons-material/DarkModeRounded';
 import DescriptionOutlined from '@mui/icons-material/DescriptionOutlined';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
+import FitScreenRounded from '@mui/icons-material/FitScreenRounded';
 import FolderOpenOutlined from '@mui/icons-material/FolderOpenOutlined';
 import ImageOutlined from '@mui/icons-material/ImageOutlined';
 import InsertDriveFileOutlined from '@mui/icons-material/InsertDriveFileOutlined';
+import LightModeRounded from '@mui/icons-material/LightModeRounded';
 import LockOutlined from '@mui/icons-material/LockOutlined';
 import PictureAsPdfOutlined from '@mui/icons-material/PictureAsPdfOutlined';
 import RefreshRounded from '@mui/icons-material/RefreshRounded';
@@ -25,7 +28,9 @@ import TextSnippetOutlined from '@mui/icons-material/TextSnippetOutlined';
 import TranslateRounded from '@mui/icons-material/TranslateRounded';
 import VisibilityOffOutlined from '@mui/icons-material/VisibilityOffOutlined';
 import VisibilityOutlined from '@mui/icons-material/VisibilityOutlined';
-import { apiUrl, extractPdf, inspectPdf, listExtractions, loadExtraction, readHealth, readLanguages, translateExtraction } from './api';
+import ZoomInRounded from '@mui/icons-material/ZoomInRounded';
+import ZoomOutRounded from '@mui/icons-material/ZoomOutRounded';
+import { apiUrl, extractPdf, inspectPdf, listExtractions, loadExtraction, preprocessPreview, readHealth, readLanguages, translateExtraction } from './api';
 
 import { finishCompletionSound, prepareCompletionSound } from './completionSound';
 import { droppedFiles, pickedFiles } from './selection';
@@ -156,8 +161,9 @@ function Results({ result, languageCatalog, onTranslated }) {
       <span className="success-icon"><CheckCircleOutlineRounded /></span>
       <div className="row-label"><strong>Extraction complete</strong><span>{result.filename}</span></div>
     </div>
-    {(result.request_id || hasTranslation) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
+    {(result.request_id || result.model || hasTranslation) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
       {result.request_id ? `Request ${result.request_id}` : ''}
+      {result.model ? `${result.request_id ? ' · ' : ''}${result.model}` : ''}
       {llmSummary}
       {hasTranslation ? ` · Converted ${result.translation.source_language_name || result.translation.source_language} → ${result.translation.target_language_name || result.translation.target_language}` : ''}
     </Typography>}
@@ -232,7 +238,7 @@ function Results({ result, languageCatalog, onTranslated }) {
   </>;
 }
 
-export default function App() {
+export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   const [health, setHealth] = useState({ status: 'checking' });
   const [refresh, setRefresh] = useState(0);
   const [selection, setSelection] = useState([]);
@@ -244,6 +250,7 @@ export default function App() {
   const [elapsed, setElapsed] = useState(0);
   const [password, setPassword] = useState('');
   const [reveal, setReveal] = useState(false);
+  const [ocrEngine, setOcrEngine] = useState('vl');
   const [llmCorrection, setLlmCorrection] = useState(false);
   const [languageCatalog, setLanguageCatalog] = useState({ ready: false, target_languages: [], source_languages: [] });
   const [targetLanguage, setTargetLanguage] = useState('');
@@ -252,10 +259,15 @@ export default function App() {
   const [loadingSaved, setLoadingSaved] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const [previewReady, setPreviewReady] = useState(false);
+  const [previewPages, setPreviewPages] = useState([]);
+  const [previewProgress, setPreviewProgress] = useState('');
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [previewUrl, setPreviewUrl] = useState(null);
+  const [previewZoom, setPreviewZoom] = useState(1);
   const input = useRef(null);
   const inspection = useRef(null);
   const result = results[resultIndex];
@@ -264,6 +276,7 @@ export default function App() {
   const passwordField = useRef(null);
   const dragDepth = useRef(0);
   const submitLock = useRef(false);
+  const previewLock = useRef(false);
   const stopController = useRef(null);
 
   useEffect(() => {
@@ -308,12 +321,14 @@ export default function App() {
     }
   }
 
-  useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl.url); }, [previewUrl]);
+  useEffect(() => () => {
+    if (previewUrl?.url?.startsWith('blob:')) URL.revokeObjectURL(previewUrl.url);
+  }, [previewUrl]);
 
   useEffect(() => () => inspection.current?.abort(), []);
 
   async function selectFiles(entries) {
-    if (submitLock.current) return;
+    if (submitLock.current || previewLock.current) return;
     inspection.current?.abort();
     const controller = new AbortController();
     inspection.current = controller;
@@ -328,6 +343,9 @@ export default function App() {
     setResultIndex(0);
     setSelectedSavedId('');
     setProgress(null);
+    setPreviewReady(false);
+    setPreviewPages([]);
+    setPreviewProgress('');
     setError('');
     setNotice('');
 
@@ -355,15 +373,49 @@ export default function App() {
     event.preventDefault();
     dragDepth.current = 0;
     setDragging(false);
-    if (submitLock.current) return;
+    if (submitLock.current || previewLock.current) return;
     const files = droppedFiles(event.dataTransfer);
     if (files.length) selectFiles(files);
     else setError('Choose PDF or image files using Browse files.');
   }
 
+  async function handleCreatePreprocessingPreview() {
+    if (!selection.length || submitLock.current || previewLock.current) return;
+    previewLock.current = true;
+    setPreviewing(true);
+    setPreviewReady(false);
+    setPreviewPages([]);
+    setError('');
+    setNotice('');
+    const completedPreviews = [];
+    try {
+      for (const [index, item] of selection.entries()) {
+        setPreviewProgress(`Preparing ${item.path} (${index + 1}/${selection.length})`);
+        const data = await preprocessPreview(item.file, password);
+        completedPreviews.push(...data.pages.map((page) => ({
+          ...page,
+          filename: data.filename || item.path,
+          fileId: item.id,
+        })));
+        setPreviewPages([...completedPreviews]);
+      }
+      if (!completedPreviews.length) {
+        throw new Error('The preprocessing step did not return any page previews.');
+      }
+      setPreviewReady(true);
+      setPreviewProgress(`Preview ready · ${completedPreviews.length} page${completedPreviews.length === 1 ? '' : 's'}`);
+    } catch (exception) {
+      setError(exception.message || 'Could not create preprocessing preview.');
+      setPreviewProgress('');
+    } finally {
+      previewLock.current = false;
+      setPreviewing(false);
+    }
+  }
+
   async function handleSubmit(event) {
     event.preventDefault();
-    if (!selection.length || submitLock.current) return;
+    if (!selection.length || !previewReady || submitLock.current || previewLock.current) return;
     submitLock.current = true;
     const stop = new AbortController();
     stopController.current = stop;
@@ -378,6 +430,7 @@ export default function App() {
     const started = performance.now();
     const timer = window.setInterval(() => setElapsed((performance.now() - started) / 1000), 250);
     const useLlmCorrection = Boolean(llmCorrection);
+    const selectedOcrEngine = ocrEngine || 'vl';
     const selectedTargetLang = targetLanguage || '';
     const completed = [];
     const issues = [];
@@ -412,8 +465,10 @@ export default function App() {
             }[event.phase] || 'Processing PDF';
             const indeterminate = Boolean(event.indeterminate);
             const phaseLabel = event.phase === 'waiting' ? 'Queued' : 'Starting';
-            const detail = useLlmCorrection && event.phase === 'extracting'
-              ? `${baseDetail} · LLM correction` : baseDetail;
+            const engineNote = selectedOcrEngine === 'marathi' ? ' · Marathi OCR' : '';
+            const llmNote = useLlmCorrection ? ' · LLM correction' : '';
+            const detail = event.phase === 'extracting'
+              ? `${baseDetail}${engineNote}${llmNote}` : baseDetail;
             shownPercent = Math.max(shownPercent,
               Math.min(99, Math.floor(100 * (completedWork + fraction * fileWork) / totalWork)));
             setProgress({
@@ -423,6 +478,7 @@ export default function App() {
             });
           }, stop.signal, {
             enableLlmCorrection: useLlmCorrection,
+            ocrEngine: selectedOcrEngine,
             targetLanguage: selectedTargetLang,
           });
           if (response.status === 'stopped') {
@@ -497,6 +553,17 @@ export default function App() {
                 <RefreshRounded fontSize="small" />
               </IconButton></Tooltip>
             </div>
+            {onToggleTheme && <Tooltip title={themeMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
+              <IconButton
+                size="small"
+                className="theme-toggle"
+                aria-label={themeMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                aria-pressed={themeMode === 'dark'}
+                onClick={onToggleTheme}
+              >
+                {themeMode === 'dark' ? <LightModeRounded fontSize="small" /> : <DarkModeRounded fontSize="small" />}
+              </IconButton>
+            </Tooltip>}
           </div>
           <h1 id="workspace-title">Extract text and tables from PDFs &amp; images</h1>
           <p>Upload a digital PDF, scanned PDF or document image, review the results by page and download the files you need.</p>
@@ -519,16 +586,17 @@ export default function App() {
           </div>
           <form className="upload-form" onSubmit={handleSubmit}>
             <div className="upload-fields">
-              <input hidden ref={input} type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,application/pdf,image/*" multiple
+              <input hidden ref={input} type="file" disabled={busy || previewing}
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,application/pdf,image/*" multiple
                 onChange={(event) => { selectFiles(pickedFiles(event.target.files)); event.target.value = ''; }} />
               <div className={`dropzone ${dragging ? 'dragging' : ''}`}
-                onDragEnter={(event) => { event.preventDefault(); dragDepth.current += 1; if (!busy) setDragging(true); }}
+                onDragEnter={(event) => { event.preventDefault(); dragDepth.current += 1; if (!busy && !previewing) setDragging(true); }}
                 onDragLeave={(event) => { event.preventDefault(); dragDepth.current -= 1; if (dragDepth.current <= 0) setDragging(false); }}
                 onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
                 <div className="file-symbol"><PictureAsPdfOutlined /></div>
                 <strong>Drop PDF or image files here</strong>
                 <div className="picker-buttons">
-                  <Button type="button" variant="outlined" disabled={busy} onClick={() => input.current?.click()}>Browse files</Button>
+                  <Button type="button" variant="outlined" disabled={busy || previewing} onClick={() => input.current?.click()}>Browse files</Button>
                 </div>
               </div>
               {hasSelection && <div className="selection-summary">
@@ -553,34 +621,103 @@ export default function App() {
                 </div>}
                 <div className="selection-actions">
                   <Typography variant="caption" color="text.secondary">{ignored ? `${ignored} unsupported or empty items ignored` : ''}</Typography>
-                  <Button type="button" size="small" disabled={busy} onClick={() => selectFiles([])}>Clear selection</Button>
+                  <Button type="button" size="small" disabled={busy || previewing} onClick={() => selectFiles([])}>Clear selection</Button>
                 </div>
                 {!selection.length && <Alert severity="info" className="selection-note">
                   Choose a non-empty PDF or image file to continue.
                 </Alert>}
               </div>}
+              {previewPages.length > 0 && <section className="preprocess-preview" aria-label="Preprocessing preview">
+                <div className="preview-heading">
+                  <div><strong>Preprocessing preview</strong><span>{previewProgress || 'Review these processed page images before OCR.'}</span></div>
+                  <Chip size="small" color={previewReady ? 'success' : 'default'}
+                    label={previewReady ? 'Ready for review' : 'Previewing'} />
+                </div>
+                {!previewReady && <Alert severity="info" sx={{ mb: 1 }}>
+                  OCR has not started. Preview images are still being prepared.
+                </Alert>}
+                <div className="preprocess-preview-grid">
+                  {previewPages.map((page) => <figure className="preprocess-page" key={`${page.fileId}-${page.page_number}`}>
+                    <ButtonBase className="preprocess-page-open"
+                      aria-label={`Enlarge preprocessed page ${page.page_number} of ${page.filename}`}
+                      onClick={() => {
+                        setPreviewZoom(1);
+                        setPreviewUrl({
+                          url: page.image,
+                          name: `${page.filename} · Preprocessed page ${page.page_number}`,
+                          downloadName: `${page.filename.replace(/\.[^.]+$/, '')}_preprocessed_page_${page.page_number}.jpg`,
+                          isImage: true,
+                          isPreprocessed: true,
+                        });
+                      }}>
+                      <img src={page.image} alt="" />
+                    </ButtonBase>
+                    <figcaption>{page.filename} · Page {page.page_number} · {number.format(page.width)} × {number.format(page.height)} px</figcaption>
+                    <span className="preview-zoom-hint">Click image to enlarge</span>
+                  </figure>)}
+                </div>
+                {previewReady && <Alert severity="success" sx={{ mt: 1 }}>
+                  Review the pages above. OCR will begin only after you select “Continue to OCR”.
+                </Alert>}
+              </section>}
               <TextField className="password-field" fullWidth size="small" label="PDF password (optional)" type={reveal ? 'text' : 'password'}
-                value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="off"
-                inputRef={passwordField} disabled={busy}
+                value={password} onChange={(event) => {
+                  setPassword(event.target.value);
+                  setPreviewReady(false);
+                  setPreviewPages([]);
+                  setPreviewProgress('');
+                }} autoComplete="off"
+                inputRef={passwordField} disabled={busy || previewing}
                 slotProps={{ input: {
                   startAdornment: <InputAdornment position="start"><LockOutlined fontSize="small" /></InputAdornment>,
-                  endAdornment: <InputAdornment position="end"><IconButton size="small" edge="end" disabled={busy}
+                  endAdornment: <InputAdornment position="end"><IconButton size="small" edge="end" disabled={busy || previewing}
                     aria-label={reveal ? 'Hide password' : 'Show password'} onClick={() => setReveal((value) => !value)}>
                     {reveal ? <VisibilityOffOutlined fontSize="small" /> : <VisibilityOutlined fontSize="small" />}
                   </IconButton></InputAdornment>,
                 } }} />
-              <div className="llm-option">
-                <Tooltip title="Fixes OCR typos using local LLM (slower on CPU)" arrow placement="top-start">
-                  <FormControlLabel
-                    className="llm-option-toggle"
-                    control={<Switch size="small" checked={llmCorrection} disabled={busy}
-                      onChange={(event) => setLlmCorrection(event.target.checked)}
-                      inputProps={{ 'aria-label': 'LLM OCR Correction' }} />}
-                    label="LLM OCR Correction"
-                  />
-                </Tooltip>
+              <div className="ocr-engine-option">
+                <TextField
+                  select
+                  fullWidth
+                  size="small"
+                  label="OCR Engine"
+                  value={ocrEngine}
+                  onChange={(event) => setOcrEngine(event.target.value)}
+                  disabled={busy || previewing}
+                  slotProps={{
+                    input: {
+                      startAdornment: <InputAdornment position="start"><AutoAwesomeRounded fontSize="small" /></InputAdornment>,
+                    },
+                  }}
+                >
+                  <MenuItem value="vl">PaddleOCR-VL 1.5 (Default — tables &amp; all languages)</MenuItem>
+                  <MenuItem value="marathi">Marathi / Devanagari OCR (Fast — Marathi &amp; Hindi scans)</MenuItem>
+                </TextField>
                 <Typography variant="caption" color="text.secondary" className="llm-option-note">
-                  Fixes OCR typos using local LLM (slower on CPU)
+                  {ocrEngine === 'marathi'
+                    ? 'Uses PaddleOCR (lang="mr") — higher accuracy & faster CPU speed for Marathi/Hindi text (no complex table merge)'
+                    : 'Default: layout-aware VLM for tables, multi-column docs, English & Portuguese'}
+                </Typography>
+              </div>
+              <div className="llm-option">
+                <div className="llm-option-header">
+                  <Tooltip title="Fixes Latin OCR typos using local LLM (slower on CPU; auto-skips non-Latin scripts)" arrow placement="top-start">
+                    <FormControlLabel
+                      className="llm-option-toggle"
+                      control={<Switch size="small" checked={llmCorrection} disabled={busy || previewing}
+                        onChange={(event) => setLlmCorrection(event.target.checked)}
+                        inputProps={{ 'aria-label': 'LLM OCR Correction' }} />}
+                      label="LLM OCR Correction"
+                    />
+                  </Tooltip>
+                  <span className={`llm-state-pill ${llmCorrection ? 'on' : 'off'}`} aria-hidden="true">
+                    {llmCorrection ? 'ON' : 'OFF'}
+                  </span>
+                </div>
+                <Typography variant="caption" color="text.secondary" className="llm-option-note">
+                  {llmCorrection
+                    ? 'Active: refines Latin OCR text per page (slower; auto-skips non-Latin scripts)'
+                    : 'Off (faster): deterministic OCR cleanup only'}
                 </Typography>
               </div>
               <div className="translate-option">
@@ -591,7 +728,7 @@ export default function App() {
                   label="Auto-convert on extract (optional)"
                   value={targetLanguage}
                   onChange={(event) => setTargetLanguage(event.target.value)}
-                  disabled={busy}
+                  disabled={busy || previewing}
                   slotProps={{
                     input: {
                       startAdornment: <InputAdornment position="start"><TranslateRounded fontSize="small" /></InputAdornment>,
@@ -625,10 +762,15 @@ export default function App() {
                 <div className="progress-detail"><span>{stopping ? 'Stopping after the current step…' : progress.detail}</span><span>{progress.extracted}{progress.total === null ? '' : ` / ${progress.total}`} pages</span></div>
               </div>}
               <div className="upload-action">
-                <Button type="submit" variant="contained" fullWidth disabled={busy || !selection.length}
-                  startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <AutoAwesomeRounded />}
+                <Button type={previewReady ? 'submit' : 'button'} variant="contained" fullWidth
+                  disabled={busy || previewing || !selection.length}
+                  onClick={previewReady ? undefined : handleCreatePreprocessingPreview}
+                  startIcon={busy || previewing ? <CircularProgress size={16} color="inherit" /> : previewReady ? <AutoAwesomeRounded /> : <ImageOutlined />}
                   endIcon={busy ? undefined : <ArrowForwardRounded />} className="extract-button">
-                  {busy ? stopping ? 'Stopping…' : 'Extracting…' : selection.length > 1 ? `Extract ${selection.length} files` : selection.length === 1 && selection[0].isImage ? 'Extract Image' : 'Extract File'}
+                  {busy ? stopping ? 'Stopping…' : 'Extracting…'
+                    : previewing ? 'Preparing preview…'
+                    : previewReady ? 'Continue to OCR'
+                    : 'Preview preprocessing'}
                 </Button>
                 {busy && <Button type="button" variant="outlined" color="error" startIcon={<StopRounded />}
                   disabled={stopping} onClick={stopExtraction} className="stop-button">
@@ -650,7 +792,7 @@ export default function App() {
               {selectedSavedId && <MenuItem value=""><em>Clear selection</em></MenuItem>}
               {savedExtractions.map((item) => (
                 <MenuItem key={item.extraction_id} value={item.extraction_id}>
-                  {item.extraction_id} · {item.filename} ({item.page_count}p)
+                  {item.extraction_id} · {item.filename} ({item.page_count}p){item.ocr_engine === 'marathi' ? ' · Marathi OCR' : ''}
                 </MenuItem>
               ))}
             </TextField>
@@ -685,7 +827,9 @@ export default function App() {
           {!result && <div className="result-empty">
             <div className="empty-symbol"><DescriptionOutlined /></div>
             <strong>{busy ? 'Processing your document' : progress?.stopped ? 'Extraction stopped' : progress?.attention ? 'Extraction needs attention' : 'Your results will appear here'}</strong>
-            <p>{busy ? (llmCorrection ? 'Extraction can take longer for scanned pages or images (LLM OCR correction enabled).' : 'Extraction can take longer for scanned pages or images.')
+            <p>{busy ? (ocrEngine === 'marathi'
+              ? (llmCorrection ? 'Running Marathi / Devanagari OCR with LLM correction.' : 'Running fast Marathi / Devanagari OCR on CPU.')
+              : (llmCorrection ? 'Extraction can take longer for scanned pages or images (LLM OCR correction enabled).' : 'Extraction can take longer for scanned pages or images.'))
               : progress?.stopped ? 'Select Extract to try again.' : progress?.attention ? 'Check the message in the upload panel, then try again.' : 'Extract a PDF or image to see its text, tables, and available downloads.'}</p>
             {!busy && <div className="format-list">
               <Chip size="small" icon={<TextSnippetOutlined />} label="Text" />
@@ -697,15 +841,63 @@ export default function App() {
       </div>
     </main>
 
-    <Dialog open={Boolean(previewUrl)} onClose={() => setPreviewUrl(null)} fullWidth maxWidth="md">
+    <Dialog open={Boolean(previewUrl)} onClose={() => { setPreviewUrl(null); setPreviewZoom(1); }}
+      fullScreen={Boolean(previewUrl?.isPreprocessed)} fullWidth maxWidth="md">
       <DialogTitle className="preview-title">
         <span>{previewUrl?.name || 'File preview'}</span>
-        <IconButton aria-label="Close preview" onClick={() => setPreviewUrl(null)}><CloseRounded /></IconButton>
+        <div className="preview-title-actions">
+          {previewUrl?.isPreprocessed && <>
+            <Button component="a" href={previewUrl.url}
+              download={previewUrl.downloadName || 'preprocessed-page.jpg'}
+              size="small" startIcon={<DownloadRounded />}>
+              Download
+            </Button>
+            <IconButton aria-label="Zoom out" title="Zoom out" disabled={previewZoom <= 0.5}
+              onClick={() => setPreviewZoom((zoom) => Math.max(0.5, Number((zoom - 0.25).toFixed(2))))}>
+              <ZoomOutRounded />
+            </IconButton>
+            <span className="preview-zoom-level" aria-live="polite">{Math.round(previewZoom * 100)}%</span>
+            <IconButton aria-label="Zoom in" title="Zoom in" disabled={previewZoom >= 4}
+              onClick={() => setPreviewZoom((zoom) => Math.min(4, Number((zoom + 0.25).toFixed(2))))}>
+              <ZoomInRounded />
+            </IconButton>
+            <IconButton aria-label="Reset zoom" title="Fit to screen" disabled={previewZoom === 1}
+              onClick={() => setPreviewZoom(1)}>
+              <FitScreenRounded />
+            </IconButton>
+          </>}
+          <IconButton aria-label="Close preview" onClick={() => { setPreviewUrl(null); setPreviewZoom(1); }}>
+            <CloseRounded />
+          </IconButton>
+        </div>
       </DialogTitle>
-      <DialogContent dividers sx={{ p: 0 }}>
+      <DialogContent dividers sx={previewUrl?.isPreprocessed
+        ? { p: 0, overflow: 'auto' }
+        : { p: 0 }}>
         {previewUrl && (previewUrl.isImage
-          ? <Box component="img" src={previewUrl.url} alt={previewUrl.name || 'Image preview'}
-            sx={{ maxWidth: '100%', maxHeight: '70vh', display: 'block', margin: '0 auto', p: 2 }} />
+          ? previewUrl.isPreprocessed
+            ? <Box sx={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              minWidth: `${95 * previewZoom}vw`,
+              minHeight: `${88 * previewZoom}vh`,
+              p: 1,
+              boxSizing: 'border-box',
+            }}>
+              <Box component="img" src={previewUrl.url} alt={previewUrl.name || 'Preprocessed page'}
+                sx={{
+                  width: `${95 * previewZoom}vw`,
+                  height: `${86 * previewZoom}vh`,
+                  maxWidth: 'none',
+                  maxHeight: 'none',
+                  objectFit: 'contain',
+                  display: 'block',
+                  backgroundColor: '#fff',
+                }} />
+            </Box>
+            : <Box component="img" src={previewUrl.url} alt={previewUrl.name || 'Image preview'}
+              sx={{ maxWidth: '100%', maxHeight: '70vh', display: 'block', margin: '0 auto', p: 2 }} />
           : <Box component="iframe" src={previewUrl.url} title="PDF preview"
             sx={{ width: '100%', height: '70vh', border: 0, display: 'block' }} />)}
       </DialogContent>

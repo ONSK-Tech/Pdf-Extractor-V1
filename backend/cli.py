@@ -19,6 +19,14 @@ from exporters import (
     write_html_outputs,
 )
 from layout_sort import to_builtin
+from marathi_ocr import (
+    OCR_ENGINE_MARATHI,
+    OCR_ENGINE_VL,
+    clear_marathi_ocr_cache,
+    get_marathi_ocr_pipeline,
+    get_ocr_engine_display_name,
+    normalize_ocr_engine,
+)
 from translator import get_translation_capabilities, normalize_lang_code, translate_document
 from pdf_extractor import log_ocr_event, process_pdf_safe
 from vlm_server import create_ocr_pipeline, stop_managed_llama_server
@@ -49,6 +57,8 @@ def main():
                         help="URL of a running llama-cpp-server OpenAI endpoint (e.g. http://127.0.0.1:8080/v1)")
     parser.add_argument("--llm-correct", action="store_true",
                         help="Run optional local LLM post-correction on OCR prose text (skips digital PDF pages)")
+    parser.add_argument("--ocr-engine", choices=[OCR_ENGINE_VL, OCR_ENGINE_MARATHI], default=OCR_ENGINE_VL,
+                        help="OCR engine mode: 'vl' (default PaddleOCR-VL 1.5) or 'marathi' (fast PaddleOCR lang='mr' Devanagari)")
     parser.add_argument("--translate", type=str, default=None,
                         help="Translate extracted content offline to target language code (e.g. 'en', 'pt', 'hi')")
     parser.add_argument("--source-lang", type=str, default="auto",
@@ -85,8 +95,11 @@ def main():
     print(f"Found {len(pdf_paths)} file(s) for processing.")
     if args.pages:
         print(f"Selected page range filter: '{args.pages}'")
+    selected_engine = normalize_ocr_engine(args.ocr_engine)
     if args.llm_correct:
         print("Optional LLM OCR post-correction: ENABLED (skips digital PDF pages)")
+    if selected_engine == OCR_ENGINE_MARATHI:
+        print(f"OCR Engine mode: {get_ocr_engine_display_name(selected_engine)}")
     if args.translate:
         tgt_check = normalize_lang_code(args.translate)
         caps = get_translation_capabilities()
@@ -99,15 +112,21 @@ def main():
             )
             return 2
         print(f"Offline translation enabled: {args.source_lang} -> {tgt_check}")
-    print("Initializing PaddleOCR-VL 1.5 (CPU unless configured otherwise)...")
+    if selected_engine == OCR_ENGINE_MARATHI:
+        print("Initializing PaddleOCR Marathi (PP-OCRv5_server_det + devanagari_PP-OCRv5_mobile_rec on CPU)...")
+    else:
+        print("Initializing PaddleOCR-VL 1.5 (CPU unless configured otherwise)...")
     init_start = time.perf_counter()
     try:
-        global_pipeline = create_ocr_pipeline(
-            vl_backend=args.vl_backend,
-            vl_server_url=args.vl_server_url,
-        )
+        if selected_engine == OCR_ENGINE_MARATHI:
+            global_pipeline = get_marathi_ocr_pipeline()
+        else:
+            global_pipeline = create_ocr_pipeline(
+                vl_backend=args.vl_backend,
+                vl_server_url=args.vl_server_url,
+            )
     except Exception as exc:
-        print(f"\nCould not initialize PaddleOCR-VL 1.5: {exc}", file=sys.stderr)
+        print(f"\nCould not initialize {get_ocr_engine_display_name(selected_engine)}: {exc}", file=sys.stderr)
         return 2
 
     init_seconds = time.perf_counter() - init_start
@@ -133,6 +152,7 @@ def main():
                 pages=args.pages,
                 password=args.password,
                 enable_llm_correction=bool(args.llm_correct),
+                ocr_engine=selected_engine,
             )
             if doc:
                 documents.append(doc)
@@ -287,7 +307,10 @@ def main():
 
         return 0 if documents and not errors else 1
     finally:
-        stop_managed_llama_server()
+        if selected_engine == OCR_ENGINE_VL:
+            stop_managed_llama_server()
+        else:
+            clear_marathi_ocr_cache()
 
 
 if __name__ == "__main__":

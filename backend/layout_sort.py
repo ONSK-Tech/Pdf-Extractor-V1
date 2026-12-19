@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import math
 import re
+import unicodedata
 from html.parser import HTMLParser
 from importlib.metadata import PackageNotFoundError, version
 
@@ -388,6 +389,75 @@ def regions_to_text(regions):
     return "\n".join(lines)
 
 
+def deduplicate_repeated_page_chrome(pages, page_dimensions):
+    """Keep the first exact header/footer identified by label or page-edge position."""
+    margin_fraction = 0.12
+    occurrences = {}
+    candidates_by_page = {}
+
+    for page in pages:
+        page_no = page.get("page_number")
+        dimensions = page_dimensions.get(page_no)
+        if not dimensions:
+            continue
+        page_height = float(dimensions[1])
+        if page_height <= 0:
+            continue
+
+        page_candidates = []
+        for region in page.get("regions", []):
+            region_type = str(region.get("type") or "").strip().lower()
+            if region_type not in {"header", "footer", "text"}:
+                continue
+            box = bbox_to_xyxy(region.get("bbox"))
+            if not box:
+                continue
+
+            if region_type in {"header", "text"} and box[3] <= page_height * margin_fraction:
+                edge = "header"
+            elif region_type in {"footer", "text"} and box[1] >= page_height * (1.0 - margin_fraction):
+                edge = "footer"
+            else:
+                continue
+
+            content = unicodedata.normalize("NFKC", str(region.get("content") or ""))
+            normalized = re.sub(r"\s+", " ", content).strip().casefold()
+            if not normalized:
+                continue
+
+            key = (edge, normalized)
+            page_candidates.append((region, key))
+            occurrences.setdefault(key, set()).add(page_no)
+        candidates_by_page[page_no] = page_candidates
+
+    repeated = {
+        key: min(page_numbers)
+        for key, page_numbers in occurrences.items()
+        if len(page_numbers) > 1
+    }
+    removed_count = 0
+    for page in pages:
+        page_no = page.get("page_number")
+        remove_ids = {
+            id(region)
+            for region, key in candidates_by_page.get(page_no, [])
+            if key in repeated and page_no != repeated[key]
+        }
+        if not remove_ids:
+            continue
+
+        page["regions"] = [
+            region for region in page.get("regions", [])
+            if id(region) not in remove_ids
+        ]
+        removed_count += len(remove_ids)
+        comparison = page.get("_comparison")
+        if isinstance(comparison, dict):
+            comparison["after"] = regions_to_text(page["regions"])
+
+    return removed_count
+
+
 _DATE_TIME_PATTERNS = (
     # ISO / numeric dates: 2026-12-10, 10/12/2026, 10-12-26
     re.compile(r"\b\d{4}[/\-\.]\d{1,2}[/\-\.]\d{1,2}\b"),
@@ -413,10 +483,12 @@ _EMPTY_CHROME_RE = re.compile(
     re.IGNORECASE,
 )
 _STANDALONE_LIST_OR_HEADING_RE = re.compile(
-    r"^(?:#{1,6}\s+|[•\-\*\u2460-\u2473]|\(?[a-zA-Z0-9]{1,3}[.)]\s+|rule\s+\d+\b|tutorial\s+no\b|que(?:stion)?\.?\s*\d*\b)",
+    r"^(?:#{1,6}\s+|[•\-\*\u2460-\u2473]|\(?[a-zA-Z0-9\u0966-\u096F]{1,3}[.)]\s+|rule\s+\d+\b|tutorial\s+no\b|que(?:stion)?\.?\s*\d*\b)",
     re.IGNORECASE,
 )
 _MATH_LINE_CHARS = set("πσ∧∨∑∫≈≠≤≥∞√⊂⊃∈∉∪∩→←⇒⇔")
+_SENTENCE_ENDING_CHARS = (".", "?", "!", ":", ";", "।", "॥")
+_REFLOWABLE_REGION_TYPES = frozenset({"text", "paragraph", "content", "caption", "footnote"})
 
 
 def _is_standalone_chrome_or_datetime_line(line: str, region_type: str = "text", in_margin: bool = False) -> bool:
@@ -510,7 +582,7 @@ def reflow_text_lines(text: str) -> str:
             # Unwrap if previous line ended mid-sentence (or hyphenated wrap)
             if prev.endswith("-") and len(prev) > 2 and curr[:1].islower():
                 merged_lines[-1] = f"{prev[:-1]}{curr}"
-            elif not prev.endswith((".", "?", "!", ":", ";")):
+            elif not prev.endswith(_SENTENCE_ENDING_CHARS):
                 merged_lines[-1] = f"{prev} {curr}"
             elif curr[:1].islower():
                 merged_lines[-1] = f"{prev} {curr}"
@@ -556,7 +628,7 @@ def clean_and_reflow_regions(regions: list[dict], page_width: float | None = Non
 
         # Reassemble paragraphs cleanly while keeping double-newline gaps where multiple lines were dropped
         joined_content = "\n".join(kept_lines) if len(kept_lines) != len([l for l in raw_lines if l.strip()]) else content
-        if rtype not in {"header", "footer"}:
+        if rtype in _REFLOWABLE_REGION_TYPES:
             joined_content = reflow_text_lines(joined_content)
         else:
             joined_content = "\n".join(ln.strip() for ln in kept_lines)
@@ -573,6 +645,7 @@ def clean_and_reflow_regions(regions: list[dict], page_width: float | None = Non
             and reg.get("type") == "text"
             and merged[-1].get("type") == "text"
             and reg.get("column") == merged[-1].get("column")
+            and reg.get("column") not in (None, 0)
         ):
             prev_reg = merged[-1]
             prev_text = str(prev_reg.get("content") or "").strip()
@@ -580,24 +653,37 @@ def clean_and_reflow_regions(regions: list[dict], page_width: float | None = Non
 
             prev_box = bbox_to_xyxy(prev_reg.get("bbox"))
             curr_box = bbox_to_xyxy(reg.get("bbox"))
-            vertically_close = True
-            if prev_box and curr_box and page_height:
+            vertically_close = False
+            aligned_left = False
+            if prev_box and curr_box:
+                prev_height = prev_box[3] - prev_box[1]
+                curr_height = curr_box[3] - curr_box[1]
                 v_gap = curr_box[1] - prev_box[3]
-                if v_gap < -20.0 or v_gap > max(65.0, page_height * 0.09):
-                    vertically_close = False
+                max_gap = max(
+                    8.0,
+                    min(
+                        40.0,
+                        float(page_height or 1000.0) * 0.025,
+                        min(prev_height, curr_height) * 0.75,
+                    ),
+                )
+                x_tolerance = max(8.0, float(page_width or 0.0) * 0.015)
+                vertically_close = -2.0 <= v_gap <= max_gap
+                aligned_left = abs(prev_box[0] - curr_box[0]) <= x_tolerance
 
             prev_last_line = prev_text.splitlines()[-1].strip() if prev_text else ""
             curr_first_line = curr_text.splitlines()[0].strip() if curr_text else ""
             should_merge = (
                 vertically_close
+                and aligned_left
                 and bool(prev_last_line)
                 and bool(curr_first_line)
                 and not _STANDALONE_LIST_OR_HEADING_RE.match(curr_first_line)
                 and not _looks_like_heading_line(prev_last_line)
+                and not _looks_like_heading_line(curr_first_line)
                 and not _is_math_or_formula_line(prev_last_line)
                 and not _is_math_or_formula_line(curr_first_line)
-                and not prev_last_line.endswith((".", "?", "!", ":", ";"))
-                and (curr_first_line[:1].islower() or curr_first_line[:1] in ",;)]")
+                and not prev_last_line.endswith(_SENTENCE_ENDING_CHARS)
             )
             if should_merge:
                 if prev_text.endswith("-") and len(prev_text) > 2 and curr_text[:1].islower():
@@ -647,7 +733,12 @@ def _can_merge_text_pair(
 
     ax1, ay1, ax2, ay2 = a_xyxy
     bx1, by1, bx2, by2 = b_xyxy
-    if by1 < ay1:
+    a_label = str(a_box.get("label") or "").strip().lower()
+    b_label = str(b_box.get("label") or "").strip().lower()
+    if a_label != b_label or by1 < ay1:
+        return False, None
+
+    if page_width and max(ax2 - ax1, bx2 - bx1) >= page_width * 0.82:
         return False, None
 
     x_overlap = max(0.0, min(ax2, bx2) - max(ax1, bx1))
@@ -662,8 +753,16 @@ def _can_merge_text_pair(
         return False, None
 
     v_gap = by1 - ay2
-    max_v_gap = max(90.0, (page_height * 0.06) if page_height else 0.0, max(ay2 - ay1, by2 - by1) * 0.9)
-    if v_gap < -15.0 or v_gap > max_v_gap:
+    line_height = min(ay2 - ay1, by2 - by1)
+    max_v_gap = max(
+        8.0,
+        min(
+            40.0,
+            (page_height * 0.025) if page_height else 40.0,
+            line_height * 0.75,
+        ),
+    )
+    if v_gap < -2.0 or v_gap > max_v_gap:
         return False, None
 
     ux1, uy1 = min(ax1, bx1), min(ay1, by1)

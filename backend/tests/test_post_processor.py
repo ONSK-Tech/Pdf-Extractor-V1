@@ -327,6 +327,80 @@ def run_tests() -> None:
             assert pipeline.validate_fidelity is post_processor.validate_fidelity
             print("[PASS] End-to-end DOCX (Nirmala UI w:cs), XLSX & PDF Devanagari exports succeed")
 
+        # 6. Page-level LLM batching (1 call/page), non-Latin script skip & scanned pixel cap
+        batch_calls: list[dict] = []
+
+        def _mock_batch_post(url, json=None, timeout=None, headers=None):
+            batch_calls.append({"url": url, "json": json, "timeout": timeout})
+            user_txt = json["messages"][1]["content"]
+            if url.endswith("/api/chat"):
+                return SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    json=lambda: {"message": {"content": "एक धामा सुखाचा, शंभर धागे दुःखाचे."}},
+                )
+            repaired = (
+                user_txt
+                .replace("lnvoice totai", "Invoice total")
+                .replace("1,500", "9,999")
+                .replace("look meat", "look neat")
+            )
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"choices": [{"message": {"content": repaired}}]},
+            )
+
+        llm_corrector.requests.post = _mock_batch_post
+        batch_stats = llm_corrector.new_llm_stats()
+        mixed_script_blocks = [
+            {"region_id": 0, "type": "text", "content": "lnvoice totai approved for Q1 , confirmed ."},
+            {"region_id": 1, "type": "text", "content": "Budget is 1,500 dollars across divisions."},
+            {"region_id": 2, "type": "text", "content": "Notes look meat after review ."},
+            {"region_id": 3, "type": "table", "content": "<table><tr><td>1</td></tr></table>", "table_html": "<table><tr><td>1</td></tr></table>"},
+            {"region_id": 4, "type": "text", "content": "एक धामा सुखाचा, शंभर | धागे दुःखाचे."},
+            {"region_id": 5, "type": "text", "content": "আজকের আবহাওয়া সুন্দর ও পরিষ্কার ।"},
+        ]
+        batched_out = post_processor.repair_and_translate_blocks(
+            mixed_script_blocks,
+            target_lang=None,
+            use_llm=True,
+            stats=batch_stats,
+        )
+        assert len(batch_calls) == 2, f"Expected Latin batch plus Indic correction, got {len(batch_calls)}"
+        assert "<<<BLOCK 0>>>" in batch_calls[0]["json"]["messages"][1]["content"]
+        assert batch_calls[1]["url"].endswith("/api/chat")
+        assert batch_calls[1]["json"]["model"].startswith("qwen3.5")
+        assert batched_out[0]["content"] == "Invoice total approved for Q1, confirmed."
+        assert batched_out[1]["content"] == "Budget is 1,500 dollars across divisions."  # 9,999 rejected per-block
+        assert batched_out[2]["content"] == "Notes look neat after review."
+        assert batched_out[4]["content"] == "एक धामा सुखाचा, शंभर धागे दुःखाचे."
+        assert batch_stats["eligible_blocks"] == 4
+        assert batch_stats["attempted_blocks"] == 4
+        assert batch_stats["modified_blocks"] == 2
+        assert batch_stats["rejected_ratio_blocks"] == 1
+        assert batch_stats["skipped_blocks"] == 2  # 1 table + 1 unsupported Bengali block
+
+        # Verify image scaling preserves OCR limits after adding the white safety border.
+        import pdf_extractor
+        from PIL import Image as _PILImage
+
+        with tempfile.TemporaryDirectory() as cap_tmp:
+            cap_dir = Path(cap_tmp)
+            big_img = cap_dir / "big_scan.png"
+            small_img = cap_dir / "small_scan.png"
+            _PILImage.new("RGB", (3200, 2400), color=(255, 255, 255)).save(big_img)
+            _PILImage.new("RGB", (400, 240), color=(255, 255, 255)).save(small_img)
+            bw, bh = pdf_extractor._prepare_image_for_ocr(big_img, cap_dir / "big_out.png")
+            sw, sh = pdf_extractor._prepare_image_for_ocr(small_img, cap_dir / "small_out.png")
+            assert max(bw, bh) <= pdf_extractor.DEFAULT_MAX_PAGE_DIM
+            assert (bw * bh) <= pdf_extractor.DEFAULT_MAX_PAGE_PIXELS
+            assert sw > 400 and sh > 240
+            assert max(sw, sh) <= pdf_extractor.DEFAULT_MAX_PAGE_DIM
+            assert (sw * sh) <= pdf_extractor.DEFAULT_MAX_PAGE_PIXELS
+            with _PILImage.open(cap_dir / "small_out.png") as small_prepared:
+                assert small_prepared.size == (sw, sh)
+            assert pdf_extractor._compute_downscale_factor(1440 * 2.0, 1920 * 2.0) < 0.45
+        print("[PASS] Layout-aware LLM batching, Indic routing & scanned pixel capping work")
+
         print("\nALL POST-PROCESSOR, FIDELITY & EXPORT TESTS PASSED!")
     finally:
         llm_corrector.requests.post = orig_post
