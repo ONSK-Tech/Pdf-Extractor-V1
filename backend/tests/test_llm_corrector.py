@@ -201,5 +201,86 @@ class IndicCorrectionTests(unittest.TestCase):
         self.assertIsNone(contexts[3][2])
 
 
+class WordOnlyGuardrailTests(unittest.TestCase):
+    def test_rejects_whole_sentence_rewrite_at_similar_length(self):
+        original = (
+            "I regret to inform you that I will not be able to join you "
+            "if the celebration is due to some very urgent work."
+        )
+        rewritten = (
+            "Unfortunately, I cannot attend the celebration because "
+            "I have a very urgent commitment scheduled for that day."
+        )
+        outcome = {"rejected_ratio": False}
+        result = llm_corrector._validate_candidate(original, rewritten, _outcome=outcome)
+        self.assertEqual(result, original)
+        self.assertTrue(outcome["rejected_ratio"])
+
+    def test_keeps_only_genuine_word_typos_and_reverts_insertions_deletions_punct(self):
+        original = (
+            "I had seen the rocketbook note system before. "
+            "Formatting was a bit hit and miss for clancy."
+        )
+        candidate = (
+            "I had previously seen the rocketbook note system before, "
+            "Formatting was a bit hit and miss for clarity."
+        )
+        outcome = {"rejected_ratio": False}
+        result = llm_corrector._validate_candidate(original, candidate, _outcome=outcome)
+        self.assertEqual(
+            result,
+            "I had seen the rocketbook note system before. "
+            "Formatting was a bit hit and miss for clarity.",
+        )
+        self.assertFalse(outcome["rejected_ratio"])
+
+    def test_accepts_single_word_ocr_typos_and_word_split_merge(self):
+        cases = (
+            ("Please share the desuiption of the closet friend.", "Please share the description of the closest friend."),
+            ("2. INFORMAL REPLICES", "2. INFORMAL REPLIES"),
+            ("More in formation about hand writing notes.", "More information about handwriting notes."),
+            ("Handwr1tten 0rder note ready.", "Handwritten Order note ready."),
+            ("The Arm model uses intermediate logs.", "The AR model uses intermediate lags."),
+        )
+        for original, candidate in cases:
+            outcome = {"rejected_ratio": False}
+            result = llm_corrector._validate_candidate(original, candidate, _outcome=outcome)
+            self.assertEqual(result, candidate)
+            self.assertFalse(outcome["rejected_ratio"])
+
+    def test_blocks_short_stopword_swaps_and_digit_changes(self):
+        cases = (
+            ("I will join you in the hall.", "I will join you if the hall."),
+            ("Party starts at 5pm sharp.", "Party starts at 6pm sharp."),
+            ("I argued few points today.", "I argued for points today."),
+        )
+        for original, candidate in cases:
+            outcome = {"rejected_ratio": False}
+            result = llm_corrector._validate_candidate(original, candidate, _outcome=outcome)
+            self.assertEqual(result, original)
+            self.assertTrue(outcome["rejected_ratio"])
+
+    def test_blocks_devanagari_sentence_rewrite_even_with_same_punctuation(self):
+        original = "महाराष्ट्रातील शिक्षणाच्या क्षेत्रात अनेक नवीन उपक्रम राबवले जात आहेत."
+        rewritten = "राज्यामध्ये शैक्षणिक विकासासाठी विविध आधुनिक योजना सुरू केल्या आहेत."
+        outcome = {"rejected_ratio": False}
+        result = llm_corrector._validate_candidate(original, rewritten, _outcome=outcome)
+        self.assertEqual(result, original)
+        self.assertTrue(outcome["rejected_ratio"])
+
+    def test_same_language_false_bypasses_word_only_guardrail_for_translation(self):
+        original = "The report is ready for review."
+        translated = "अहवाल पुनरावलोकनासाठी तयार आहे."
+        outcome = {"rejected_ratio": False}
+        result = llm_corrector._validate_candidate(
+            original,
+            translated,
+            same_language=False,
+            _outcome=outcome,
+        )
+        self.assertEqual(result, translated)
+        self.assertFalse(outcome["rejected_ratio"])
+
+
 if __name__ == "__main__":
     unittest.main()

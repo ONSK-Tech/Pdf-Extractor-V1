@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Iterator
 
 from layout_sort import (
+    bbox_to_xyxy,
     build_regions,
     clean_and_reflow_regions,
     deduplicate_repeated_page_chrome,
@@ -25,16 +26,17 @@ from layout_sort import (
     sort_reading_order,
     table_representation,
 )
+from indic_ocr import predict_indic_batch
 from llm_corrector import new_llm_stats
-from marathi_ocr import (
-    OCR_ENGINE_MARATHI,
+from ocr_engines import (
+    OCR_ENGINE_INDIC,
     OCR_ENGINE_VL,
-    get_marathi_ocr_pipeline,
     get_ocr_engine_display_name,
     normalize_ocr_engine,
-    predict_marathi_batch,
 )
+from marathi_postprocessor import correct_marathi_blocks
 from post_processor import repair_and_translate_blocks
+from table_ocr_assist import apply_table_ocr_candidate
 from vlm_server import (
     create_ocr_pipeline,
     get_active_vl_backend,
@@ -54,6 +56,7 @@ try:
     from pdf_to_images import (
         OUTPUT_WHITE_MARGIN as _OCR_WHITE_MARGIN,
         preprocess as _preprocess_image,
+        preprocess_adaptive as _preprocess_adaptive,
         save_png as _save_png,
     )
     _PREPROCESSING_AVAILABLE = True
@@ -301,12 +304,30 @@ def masked_password_input(prompt="Password: "):
     return "".join(chars)
 
 
+_SEAL_LIKE_LABELS = frozenset({"seal", "stamp", "signature"})
+
+
+def _filter_seal_boxes(boxes: list[dict]) -> list[dict]:
+    """Drop PP-DocLayoutV3 seal/stamp/signature boxes before VLM inference."""
+    kept: list[dict] = []
+    for box in boxes:
+        if not isinstance(box, dict):
+            kept.append(box)
+            continue
+        raw_label = str(box.get("label") or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if raw_label in _SEAL_LIKE_LABELS:
+            continue
+        kept.append(box)
+    return kept
+
+
 def _predict_with_grouped_text(
     pipeline,
     batch_paths: list[str],
     vlm_extra_args: dict,
     max_new_tokens: int = 1024,
     max_group_pixels: int = 450000,
+    exclude_seals: bool = False,
 ):
     """Run PaddleOCR-VL with safe adjacent text-region grouping to reduce VLM calls."""
     paddlex_pipe = getattr(pipeline, "paddlex_pipeline", None)
@@ -336,6 +357,13 @@ def _predict_with_grouped_text(
     for img_arr, det_res in zip(image_arrays, layout_det_results):
         filtered = filter_overlap_boxes(det_res, "auto")
         orig_boxes = filtered.get("boxes") or []
+        if exclude_seals:
+            cleaned_boxes = _filter_seal_boxes(orig_boxes)
+            if len(cleaned_boxes) < len(orig_boxes):
+                print(
+                    f"  [Stamps] Excluded {len(orig_boxes) - len(cleaned_boxes)} seal/stamp layout box(es)"
+                )
+            orig_boxes = cleaned_boxes
         h, w = img_arr.shape[:2]
         grouped_boxes = group_adjacent_text_boxes(
             orig_boxes,
@@ -433,8 +461,10 @@ def _predict_batch_with_recovery(
     vlm_extra_args: dict,
     max_new_tokens: int = 1024,
     max_group_pixels: int = 450000,
+    exclude_seals: bool = False,
 ):
     """Run VLM batch prediction with automatic llama-server restart and CPU fallback on crash."""
+    extra_kwargs = {"exclude_seals": True} if exclude_seals else {}
     try:
         preds = _predict_with_grouped_text(
             pipeline,
@@ -442,6 +472,7 @@ def _predict_batch_with_recovery(
             vlm_extra_args=vlm_extra_args,
             max_new_tokens=max_new_tokens,
             max_group_pixels=max_group_pixels,
+            **extra_kwargs,
         )
         return preds, pipeline
     except Exception as first_exc:
@@ -469,6 +500,7 @@ def _predict_batch_with_recovery(
                 vlm_extra_args=vlm_extra_args,
                 max_new_tokens=max_new_tokens,
                 max_group_pixels=retry_pixels,
+                **extra_kwargs,
             )
             return preds, pipeline
 
@@ -486,6 +518,7 @@ def _predict_batch_with_recovery(
                 vlm_extra_args=vlm_extra_args,
                 max_new_tokens=max_new_tokens,
                 max_group_pixels=retry_pixels,
+                **extra_kwargs,
             )
             return preds, pipeline
         except Exception as second_exc:
@@ -506,6 +539,7 @@ def _predict_batch_with_recovery(
                 vlm_extra_args=vlm_extra_args,
                 max_new_tokens=max_new_tokens,
                 max_group_pixels=retry_pixels,
+                **extra_kwargs,
             )
             return preds, pipeline
 
@@ -517,16 +551,13 @@ def _predict_scanned_batch(
     vlm_extra_args: dict,
     max_new_tokens: int = 1024,
     max_group_pixels: int = 450000,
+    page_dims: list[tuple[float, float]] | None = None,
+    exclude_seals: bool = False,
 ):
-    """Run either PaddleOCR-VL 1.5 or Marathi PaddleOCR across `batch_paths`."""
-    if ocr_engine == OCR_ENGINE_MARATHI:
-        marathi_pipe = (
-            pipeline
-            if pipeline is not None and getattr(pipeline, "is_marathi_ocr", False)
-            else get_marathi_ocr_pipeline()
-        )
-        per_page_regions = predict_marathi_batch(marathi_pipe, batch_paths)
-        return per_page_regions, pipeline, "paddleocr_mr"
+    """Run PaddleOCR-VL 1.5 or IndicOCR Q8_0 across `batch_paths`."""
+    if ocr_engine == OCR_ENGINE_INDIC:
+        per_page_regions = predict_indic_batch(batch_paths, page_dims=page_dims)
+        return per_page_regions, pipeline, "indic_ocr"
 
     predictions, pipeline = _predict_batch_with_recovery(
         pipeline,
@@ -534,12 +565,130 @@ def _predict_scanned_batch(
         vlm_extra_args=vlm_extra_args,
         max_new_tokens=max_new_tokens,
         max_group_pixels=max_group_pixels,
+        exclude_seals=exclude_seals,
     )
     per_page_regions = [
-        build_regions(get_result_payload(pred)) if pred is not None else []
+        (
+            build_regions(get_result_payload(pred), exclude_seal_regions=True)
+            if exclude_seals
+            else build_regions(get_result_payload(pred))
+        )
+        if pred is not None
+        else []
         for pred in predictions
     ]
     return per_page_regions, pipeline, "paddleocr_vl"
+
+
+def _assist_handwritten_tables(
+    regions: list[dict],
+    image_path: Path,
+    temp_dir: Path,
+    page_number: int,
+) -> dict:
+    """Re-OCR table crops locally while retaining the detected table geometry."""
+    from PIL import Image
+
+    table_regions = [region for region in regions if region.get("type") == "table"]
+    stats = {
+        "enabled": True,
+        "engine": "IndicOCR Q8_0",
+        "tables_found": len(table_regions),
+        "tables_attempted": 0,
+        "tables_updated": 0,
+        "review_cells": 0,
+        "tables_skipped": 0,
+    }
+    if not table_regions:
+        return stats
+
+    with Image.open(str(image_path)) as source_image:
+        page_image = source_image.convert("RGB")
+    image_width, image_height = page_image.size
+    for region_index, region in enumerate(table_regions):
+        bounds = bbox_to_xyxy(region.get("bbox"))
+        if bounds is None:
+            region["ocr_assist_status"] = "missing_table_bounds"
+            stats["tables_skipped"] += 1
+            continue
+
+        x1, y1, x2, y2 = bounds
+        left = max(0, int(math.floor(x1)))
+        top = max(0, int(math.floor(y1)))
+        right = min(image_width, int(math.ceil(x2)))
+        bottom = min(image_height, int(math.ceil(y2)))
+        width = right - left
+        height = bottom - top
+        if width < 2 or height < 2:
+            region["ocr_assist_status"] = "invalid_table_bounds"
+            stats["tables_skipped"] += 1
+            continue
+
+        padding = max(8, min(24, int(round(min(width, height) * 0.03))))
+        crop = page_image.crop((
+            max(0, left - padding),
+            max(0, top - padding),
+            min(image_width, right + padding),
+            min(image_height, bottom + padding),
+        ))
+        scale = min(
+            2.0,
+            2800.0 / max(crop.size),
+            math.sqrt(5_000_000.0 / float(crop.width * crop.height)),
+        )
+        if abs(scale - 1.0) > 0.001:
+            crop = crop.resize(
+                (max(1, round(crop.width * scale)), max(1, round(crop.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+
+        crop_path = resolve_safe_temp_path(
+            temp_dir,
+            ".png",
+            prefix=f"table_assist_p{page_number}_r{region_index}_",
+        )
+        crop.save(str(crop_path), "PNG")
+        try:
+            stats["tables_attempted"] += 1
+            candidate_pages = predict_indic_batch(
+                [str(crop_path)],
+                page_dims=[(crop.width, crop.height)],
+                max_tokens=2600,
+            )
+        finally:
+            if not should_keep_temp_files():
+                crop_path.unlink(missing_ok=True)
+
+        candidate_tables = [
+            item
+            for item in (candidate_pages[0] if candidate_pages else [])
+            if item.get("type") == "table"
+        ]
+        applied = False
+        for candidate in candidate_tables:
+            status = apply_table_ocr_candidate(
+                region,
+                candidate.get("table_data"),
+                scale=scale,
+            )
+            if status == "applied":
+                stats["tables_updated"] += 1
+                stats["review_cells"] += len(region.get("ocr_review_cells") or [])
+                applied = True
+                break
+
+        if not applied:
+            if candidate_tables:
+                status = str(region.get("ocr_assist_status") or "structure_mismatch")
+            else:
+                status = "no_table_in_candidate"
+                region["ocr_assist_status"] = status
+            stats["tables_skipped"] += 1
+            if candidate_tables and not region.get("ocr_assist_candidate_table_data"):
+                region["ocr_assist_candidate_table_data"] = candidate_tables[0].get("table_data") or []
+                region["ocr_assist_status"] = status
+
+    return stats
 
 
 def _page_has_extractable_text(fitz_page, min_chars: int = 50) -> bool:
@@ -817,36 +966,47 @@ def _extract_page_via_pymupdf(fitz_page, page_no: int, prep_start: float) -> dic
 
 DEFAULT_MAX_PAGE_DIM = 1440
 DEFAULT_MAX_PAGE_PIXELS = 1_450_000
+DEFAULT_INDIC_MAX_PAGE_DIM = 1440
+DEFAULT_INDIC_MAX_PAGE_PIXELS = 1_450_000
 
 
-def _get_page_pixel_limits() -> tuple[int, int]:
+def _get_page_pixel_limits(ocr_engine: str = OCR_ENGINE_VL) -> tuple[int, int]:
     """Read optional max edge / pixel budget for scanned OCR inputs."""
     raw_dim = os.environ.get("PADDLEOCR_MAX_PAGE_DIM", "").strip()
     raw_px = os.environ.get("PADDLEOCR_MAX_PAGE_PIXELS", "").strip()
+    if ocr_engine == OCR_ENGINE_INDIC:
+        base_dim, base_px = DEFAULT_INDIC_MAX_PAGE_DIM, DEFAULT_INDIC_MAX_PAGE_PIXELS
+    else:
+        base_dim, base_px = DEFAULT_MAX_PAGE_DIM, DEFAULT_MAX_PAGE_PIXELS
     try:
-        max_dim = max(512, int(raw_dim)) if raw_dim else DEFAULT_MAX_PAGE_DIM
+        max_dim = max(512, int(raw_dim)) if raw_dim else base_dim
     except ValueError:
-        max_dim = DEFAULT_MAX_PAGE_DIM
+        max_dim = base_dim
     try:
-        max_px = max(250_000, int(raw_px)) if raw_px else DEFAULT_MAX_PAGE_PIXELS
+        max_px = max(250_000, int(raw_px)) if raw_px else base_px
     except ValueError:
-        max_px = DEFAULT_MAX_PAGE_PIXELS
+        max_px = base_px
     return max_dim, max_px
 
 
-def _compute_downscale_factor(width: float, height: float) -> float:
+def _compute_downscale_factor(width: float, height: float, ocr_engine: str = OCR_ENGINE_VL) -> float:
     """Return a <= 1.0 scale that reserves room for preprocessing's white margin."""
     w = max(1.0, float(width))
     h = max(1.0, float(height))
-    return min(1.0, _compute_page_scale(w, h, 1.0))
+    return min(1.0, _compute_page_scale(w, h, 1.0, ocr_engine=ocr_engine))
 
 
-def _compute_page_scale(width: float, height: float, requested_scale: float) -> float:
+def _compute_page_scale(
+    width: float,
+    height: float,
+    requested_scale: float,
+    ocr_engine: str = OCR_ENGINE_VL,
+) -> float:
     """Fit a requested scale to final OCR dimension/pixel limits, including white padding."""
     w = max(1.0, float(width))
     h = max(1.0, float(height))
     requested = max(0.0, float(requested_scale))
-    max_dim, max_px = _get_page_pixel_limits()
+    max_dim, max_px = _get_page_pixel_limits(ocr_engine)
     padding = 2 * _OCR_WHITE_MARGIN if _PREPROCESSING_AVAILABLE else 0
 
     def fits(scale: float) -> bool:
@@ -866,8 +1026,13 @@ def _compute_page_scale(width: float, height: float, requested_scale: float) -> 
     return low
 
 
-def _prepare_image_for_ocr(image_path: Path, target_png: Path) -> tuple[int, int]:
-    """Decode, fix EXIF orientation, cap oversized dimensions, flatten alpha, and preprocess."""
+def _prepare_image_for_ocr(
+    image_path: Path,
+    target_png: Path,
+    ocr_engine: str = OCR_ENGINE_VL,
+    enable_stamp_removal: bool = False,
+) -> tuple[int, int]:
+    """Decode, fix EXIF orientation, cap oversized dimensions, flatten alpha, and preprocess adaptively."""
     from PIL import Image, ImageOps
 
     with Image.open(str(image_path)) as raw_im:
@@ -881,7 +1046,7 @@ def _prepare_image_for_ocr(image_path: Path, target_png: Path) -> tuple[int, int
             im = im.convert("RGB")
 
         width, height = im.size
-        scale = _compute_downscale_factor(width, height)
+        scale = _compute_downscale_factor(width, height, ocr_engine=ocr_engine)
         if scale < 0.999999:
             new_w = max(1, int(round(width * scale)))
             new_h = max(1, int(round(height * scale)))
@@ -894,7 +1059,7 @@ def _prepare_image_for_ocr(image_path: Path, target_png: Path) -> tuple[int, int
                 upscale = OCR_MIN_LONGEST_IMAGE_PX / float(longest)
                 # Avoid excessive enlargement that can create synthetic OCR artifacts.
                 upscale = min(upscale, OCR_MAX_UPSCALE_FACTOR)
-                upscale = _compute_page_scale(width, height, upscale)
+                upscale = _compute_page_scale(width, height, upscale, ocr_engine=ocr_engine)
                 if upscale > 1.001:
                     new_w = max(1, int(round(width * upscale)))
                     new_h = max(1, int(round(height * upscale)))
@@ -905,7 +1070,10 @@ def _prepare_image_for_ocr(image_path: Path, target_png: Path) -> tuple[int, int
         if _PREPROCESSING_AVAILABLE:
             rgb = np.array(im)
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            processed, _ = _preprocess_image(bgr, binarize=False)
+            if enable_stamp_removal:
+                processed, _ = _preprocess_adaptive(bgr, preserve_color=True, remove_stamps=True)
+            else:
+                processed, _ = _preprocess_adaptive(bgr, preserve_color=True)
             _save_png(target_png, processed)
             height, width = processed.shape[:2]
         else:
@@ -913,14 +1081,20 @@ def _prepare_image_for_ocr(image_path: Path, target_png: Path) -> tuple[int, int
         return int(width), int(height)
 
 
-def _prepare_pdf_page_for_ocr(page, target_png: Path) -> tuple[int, int]:
-    """Render and preprocess one PDF page using the exact path used for OCR."""
+def _prepare_pdf_page_for_ocr(
+    page,
+    target_png: Path,
+    ocr_engine: str = OCR_ENGINE_VL,
+    enable_stamp_removal: bool = False,
+) -> tuple[int, int]:
+    """Render and adaptively preprocess one PDF page using the exact path used for OCR."""
     import pymupdf as fitz
 
     rect = page.rect
     scale = _compute_downscale_factor(
         rect.width * OCR_RENDER_ZOOM,
         rect.height * OCR_RENDER_ZOOM,
+        ocr_engine=ocr_engine,
     )
     zoom = max(0.25, OCR_RENDER_ZOOM * scale)
     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
@@ -930,7 +1104,10 @@ def _prepare_pdf_page_for_ocr(page, target_png: Path) -> tuple[int, int]:
             raw = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
         elif pix.n == 4:
             raw = cv2.cvtColor(raw, cv2.COLOR_RGBA2BGR)
-        processed, _ = _preprocess_image(raw, binarize=False)
+        if enable_stamp_removal:
+            processed, _ = _preprocess_adaptive(raw, preserve_color=True, remove_stamps=True)
+        else:
+            processed, _ = _preprocess_adaptive(raw, preserve_color=True)
         _save_png(target_png, processed)
         height, width = processed.shape[:2]
     else:
@@ -946,6 +1123,8 @@ def _process_image_file(
     progress_callback=None,
     cancel_check=None,
     enable_llm_correction: bool = False,
+    enable_handwriting_table_assist: bool = False,
+    enable_stamp_removal: bool = False,
     ocr_engine: str = OCR_ENGINE_VL,
 ) -> dict:
     """Process a single image (.png/.jpg/.webp/.bmp/.tif) through the selected OCR pipeline."""
@@ -975,6 +1154,7 @@ def _process_image_file(
     total_prep_time = 0.0
     total_inf_time = 0.0
     llm_stats = new_llm_stats() if enable_llm_correction else None
+    table_assist_stats = None
 
     with managed_temp_workspace(prefix="img_pages_") as temp_dir:
         with tqdm(total=len(target_pages), desc="Extracting image", unit="image", leave=True) as pbar:
@@ -983,12 +1163,19 @@ def _process_image_file(
 
             prep_start = time.perf_counter()
             prepared_png = resolve_safe_temp_path(temp_dir, ".png", prefix="input_page_1_")
-            width, height = _prepare_image_for_ocr(image_path, prepared_png)
+            prep_img_kwargs = {"enable_stamp_removal": True} if enable_stamp_removal else {}
+            if engine == OCR_ENGINE_VL:
+                width, height = _prepare_image_for_ocr(image_path, prepared_png, **prep_img_kwargs)
+            else:
+                width, height = _prepare_image_for_ocr(
+                    image_path, prepared_png, ocr_engine=engine, **prep_img_kwargs
+                )
             prep_time = time.perf_counter() - prep_start
             total_prep_time += prep_time
 
             inf_start = time.perf_counter()
             try:
+                scan_kwargs = {"exclude_seals": True} if enable_stamp_removal else {}
                 per_page_regions, pipeline, method_name = _predict_scanned_batch(
                     pipeline,
                     [str(prepared_png)],
@@ -996,7 +1183,22 @@ def _process_image_file(
                     vlm_extra_args=vlm_extra_args,
                     max_new_tokens=1024,
                     max_group_pixels=450000,
+                    page_dims=[(width, height)],
+                    **scan_kwargs,
                 )
+                original_regions = per_page_regions[0] if per_page_regions else []
+                if enable_handwriting_table_assist:
+                    assist_start = time.perf_counter()
+                    table_assist_stats = _assist_handwritten_tables(
+                        original_regions,
+                        prepared_png,
+                        temp_dir,
+                        page_number=1,
+                    )
+                    table_assist_stats["elapsed_seconds"] = round(
+                        time.perf_counter() - assist_start,
+                        2,
+                    )
             finally:
                 if not should_keep_temp_files():
                     try:
@@ -1006,13 +1208,13 @@ def _process_image_file(
             inf_time = time.perf_counter() - inf_start
             total_inf_time += inf_time
 
-            original_regions = per_page_regions[0] if per_page_regions else []
-
             before_text = regions_to_text(original_regions)
             regions, page_layout = sort_reading_order(
                 original_regions, page_width=width, page_height=height
             )
             regions = clean_and_reflow_regions(regions, page_width=width, page_height=height)
+            if regions:
+                regions, _ = correct_marathi_blocks(regions)
             after_text = regions_to_text(regions)
             if regions:
                 if cancel_check is not None and cancel_check():
@@ -1024,7 +1226,7 @@ def _process_image_file(
                     stats=llm_stats if enable_llm_correction else None,
                 )
 
-            pages_data.append({
+            page_data = {
                 "page_number": 1,
                 "extraction_method": method_name,
                 "status": "ok" if regions else "empty",
@@ -1042,7 +1244,11 @@ def _process_image_file(
                     "before": before_text,
                     "after": after_text,
                 },
-            })
+            }
+            if table_assist_stats is not None:
+                page_data["handwriting_table_assist"] = table_assist_stats
+                page_data["_comparison"]["after"] = regions_to_text(regions)
+            pages_data.append(page_data)
             pbar.set_postfix({"inf_time": f"{inf_time:.1f}s", "regions": len(regions)})
             pbar.update(1)
             if progress_callback is not None:
@@ -1071,6 +1277,8 @@ def _process_image_file(
     }
     if llm_stats is not None:
         doc_payload["llm_correction"] = llm_stats
+    if table_assist_stats is not None:
+        doc_payload["handwriting_table_assist"] = table_assist_stats
     return doc_payload
 
 
@@ -1084,9 +1292,13 @@ def process_pdf(
     progress_callback=None,
     cancel_check=None,
     enable_llm_correction: bool = False,
+    enable_handwriting_table_assist: bool = False,
+    enable_stamp_removal: bool = False,
     ocr_engine: str = OCR_ENGINE_VL,
 ):
     engine = normalize_ocr_engine(ocr_engine)
+    if enable_handwriting_table_assist and engine != OCR_ENGINE_VL:
+        raise ValueError("Handwriting table assist requires the 'vl' OCR engine.")
     pdf_path = Path(pdf_path)
     if not pdf_path.is_file():
         raise FileNotFoundError(f"Input file not found: {pdf_path}")
@@ -1099,6 +1311,8 @@ def process_pdf(
             progress_callback=progress_callback,
             cancel_check=cancel_check,
             enable_llm_correction=enable_llm_correction,
+            enable_handwriting_table_assist=enable_handwriting_table_assist,
+            enable_stamp_removal=enable_stamp_removal,
             ocr_engine=engine,
         )
 
@@ -1144,9 +1358,20 @@ def process_pdf(
         doc_start = time.perf_counter()
 
         pages_data = []
+        pending_table_assist = []
         page_dimensions = {}
         total_prep_time = 0.0
         total_inf_time = 0.0
+        table_assist_summary = {
+            "enabled": True,
+            "engine": "IndicOCR Q8_0",
+            "tables_found": 0,
+            "tables_attempted": 0,
+            "tables_updated": 0,
+            "review_cells": 0,
+            "tables_skipped": 0,
+            "elapsed_seconds": 0.0,
+        } if enable_handwriting_table_assist else None
 
         if engine == OCR_ENGINE_VL and get_active_vl_backend() != "llama-cpp-server":
             vlm_extra_args = {
@@ -1213,7 +1438,13 @@ def process_pdf(
                         page = doc[page_no - 1]
 
                         img_path = resolve_safe_temp_path(temp_dir, ".png", prefix=f"page_{page_no}_")
-                        width, height = _prepare_pdf_page_for_ocr(page, img_path)
+                        prep_page_kwargs = {"enable_stamp_removal": True} if enable_stamp_removal else {}
+                        if engine == OCR_ENGINE_VL:
+                            width, height = _prepare_pdf_page_for_ocr(page, img_path, **prep_page_kwargs)
+                        else:
+                            width, height = _prepare_pdf_page_for_ocr(
+                                page, img_path, ocr_engine=engine, **prep_page_kwargs
+                            )
                         prep_time = time.perf_counter() - prep_start
                         total_prep_time += prep_time
                         batch_meta.append({
@@ -1227,6 +1458,7 @@ def process_pdf(
                         batch_paths.append(str(img_path))
 
                     inf_start = time.perf_counter()
+                    scan_kwargs = {"exclude_seals": True} if enable_stamp_removal else {}
                     per_page_regions, pipeline, method_name = _predict_scanned_batch(
                         pipeline,
                         batch_paths,
@@ -1234,6 +1466,8 @@ def process_pdf(
                         vlm_extra_args=vlm_extra_args,
                         max_new_tokens=1024,
                         max_group_pixels=450000,
+                        page_dims=[(m["width"], m["height"]) for m in batch_meta],
+                        **scan_kwargs,
                     )
                     inf_time = time.perf_counter() - inf_start
                     total_inf_time += inf_time
@@ -1249,6 +1483,8 @@ def process_pdf(
                         regions = clean_and_reflow_regions(
                             regions, page_width=meta["width"], page_height=meta["height"]
                         )
+                        if regions:
+                            regions, _ = correct_marathi_blocks(regions)
                         after_text = regions_to_text(regions)
                         if regions:
                             if cancel_check is not None and cancel_check():
@@ -1292,7 +1528,7 @@ def process_pdf(
                             else None
                         )
 
-                        pages_data.append({
+                        page_data = {
                             "page_number": meta["page_no"],
                             "extraction_method": method_name,
                             "status": "ok" if regions else "empty",
@@ -1310,7 +1546,11 @@ def process_pdf(
                                 "before": before_text,
                                 "after": after_text,
                             },
-                        })
+                        }
+                        pages_data.append(page_data)
+                        has_table_regions = any(region.get("type") == "table" for region in regions)
+                        if enable_handwriting_table_assist and engine == OCR_ENGINE_VL and has_table_regions:
+                            pending_table_assist.append((page_data, meta["img_path"], meta["page_no"]))
 
                         pbar.set_postfix({"inf_time": f"{per_page_inf:.1f}s", "regions": len(regions)})
                         pbar.update(1)
@@ -1321,11 +1561,45 @@ def process_pdf(
                             except Exception:
                                 pass
 
-                        if not should_keep_temp_files():
+                        if not should_keep_temp_files() and not (
+                            enable_handwriting_table_assist
+                            and engine == OCR_ENGINE_VL
+                            and has_table_regions
+                        ):
                             try:
                                 meta["img_path"].unlink(missing_ok=True)
                             except Exception:
                                 pass
+
+                for page_data, image_path, page_no in pending_table_assist:
+                    if cancel_check is not None and cancel_check():
+                        raise ExtractionStoppedError("Extraction stopped by user.")
+                    assist_start = time.perf_counter()
+                    page_stats = _assist_handwritten_tables(
+                        page_data["regions"],
+                        image_path,
+                        temp_dir,
+                        page_number=page_no,
+                    )
+                    page_elapsed = time.perf_counter() - assist_start
+                    page_stats["elapsed_seconds"] = round(page_elapsed, 2)
+                    page_data["handwriting_table_assist"] = page_stats
+                    page_data["timings"]["handwriting_table_assist_seconds"] = round(page_elapsed, 2)
+                    page_data["timings"]["inference_seconds"] = round(
+                        page_data["timings"]["inference_seconds"] + page_elapsed,
+                        2,
+                    )
+                    page_data["_comparison"]["after"] = regions_to_text(page_data["regions"])
+                    total_inf_time += page_elapsed
+                    if table_assist_summary is not None:
+                        for key in ("tables_found", "tables_attempted", "tables_updated", "review_cells", "tables_skipped"):
+                            table_assist_summary[key] += page_stats[key]
+                        table_assist_summary["elapsed_seconds"] = round(
+                            table_assist_summary["elapsed_seconds"] + page_elapsed,
+                            2,
+                        )
+                    if not should_keep_temp_files():
+                        image_path.unlink(missing_ok=True)
 
                 for page_no, result in digital_results.items():
                     original_regions = result["regions"]
@@ -1384,6 +1658,8 @@ def process_pdf(
         }
         if llm_stats is not None:
             doc_payload["llm_correction"] = llm_stats
+        if table_assist_summary is not None:
+            doc_payload["handwriting_table_assist"] = table_assist_summary
         return doc_payload
     finally:
         try:
@@ -1399,6 +1675,8 @@ def process_pdf_safe(
     pages=None,
     password=None,
     enable_llm_correction: bool = False,
+    enable_handwriting_table_assist: bool = False,
+    enable_stamp_removal: bool = False,
     ocr_engine: str = OCR_ENGINE_VL,
     interactive: bool = True,
 ):
@@ -1411,6 +1689,8 @@ def process_pdf_safe(
             password=password,
             interactive=interactive,
             enable_llm_correction=enable_llm_correction,
+            enable_handwriting_table_assist=enable_handwriting_table_assist,
+            enable_stamp_removal=enable_stamp_removal,
             ocr_engine=ocr_engine,
         ), None
     except PDFPasswordProtectedError as exc:

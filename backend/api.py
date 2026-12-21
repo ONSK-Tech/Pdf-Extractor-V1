@@ -62,22 +62,21 @@ from translator import (
     translate_document,
 )
 # Reuse existing OCR processing functions — no second implementation
-from marathi_ocr import (
-    OCR_ENGINE_MARATHI,
+from ocr_engines import (
+    OCR_ENGINE_INDIC,
     OCR_ENGINE_VL,
-    clear_marathi_ocr_cache,
-    get_marathi_ocr_pipeline,
     get_ocr_engine_display_name,
     get_supported_ocr_engines,
-    is_marathi_pipeline_loaded,
     normalize_ocr_engine,
 )
 from vlm_server import (
     create_ocr_pipeline,
     ensure_vlm_healthy,
+    get_active_server_profile,
     get_active_vl_backend,
     get_llama_log_tail,
     get_managed_llama_status,
+    indic_llama_assets_available,
     stop_managed_llama_server,
 )
 from pdf_extractor import (
@@ -275,7 +274,6 @@ async def lifespan(app: FastAPI):
         print("Shutting down PaddleOCR API server...")
         if hasattr(app.state, "ocr_pipeline"):
             app.state.ocr_pipeline = None
-        clear_marathi_ocr_cache()
         stop_managed_llama_server()
 
 
@@ -644,7 +642,10 @@ def _process_and_build_response(
 
     clean_engine = normalize_ocr_engine(document.get("ocr_engine") or ocr_engine)
     model_display = get_ocr_engine_display_name(clean_engine)
-    active_vl_backend = "paddleocr-mr-cpu" if clean_engine == OCR_ENGINE_MARATHI else get_active_vl_backend()
+    if clean_engine == OCR_ENGINE_INDIC:
+        active_vl_backend = "indic-ocr-llama-cpp"
+    else:
+        active_vl_backend = get_active_vl_backend()
 
     # Print timing breakdown to API terminal
     print("\n" + "=" * 58)
@@ -813,7 +814,8 @@ def health_check(
         "status": "healthy" if healthy else "degraded",
         "model": "PaddleOCR-VL 1.5",
         "model_loaded": model_loaded,
-        "marathi_ocr_loaded": is_marathi_pipeline_loaded(),
+        "active_server_profile": get_active_server_profile(),
+        "indic_ocr_ready": indic_llama_assets_available(),
         "ocr_engines": get_supported_ocr_engines(),
         "output_dir_writable": output_writable,
         "storage_error": storage_error,
@@ -1192,6 +1194,10 @@ def inspect_pdf_upload(
 def preview_preprocessing(
     file: UploadFile = File(..., description="PDF or image file to preview"),
     password: Optional[str] = Form(default=None, description="Password for a protected PDF"),
+    enable_stamp_removal: bool = Form(
+        default=True,
+        description="Remove colored ink stamps/seals during preprocessing while protecting dark black text (default: true)",
+    ),
 ):
     """Return visual previews produced by the same preprocessing functions used for OCR."""
     filename = sanitize_upload_filename(file.filename, default="uploaded_file")
@@ -1200,6 +1206,7 @@ def preview_preprocessing(
         raise HTTPException(status_code=400, detail="Please upload a valid PDF or image file.")
 
     clean_password = password if isinstance(password, str) and password.strip() else None
+    stamp_removal_enabled = _parse_bool_form(enable_stamp_removal, default=True)
     try:
         with managed_temp_workspace(prefix="preview_") as temp_dir:
             source_path = resolve_safe_temp_path(temp_dir, suffix, prefix="source_")
@@ -1213,7 +1220,9 @@ def preview_preprocessing(
                 try:
                     validate_image_file(source_path)
                     image_path = resolve_safe_temp_path(temp_dir, ".png", prefix="processed_")
-                    width, height = _prepare_image_for_ocr(source_path, image_path)
+                    width, height = _prepare_image_for_ocr(
+                        source_path, image_path, enable_stamp_removal=stamp_removal_enabled
+                    )
                     preview_pages.append((1, image_path, width, height))
                 except Exception as exc:
                     raise HTTPException(status_code=400, detail=f"Could not preprocess image: {exc}") from exc
@@ -1235,7 +1244,9 @@ def preview_preprocessing(
                         image_path = resolve_safe_temp_path(
                             temp_dir, ".png", prefix=f"processed_{index + 1}_"
                         )
-                        width, height = _prepare_pdf_page_for_ocr(page, image_path)
+                        width, height = _prepare_pdf_page_for_ocr(
+                            page, image_path, enable_stamp_removal=stamp_removal_enabled
+                        )
                         preview_pages.append((index + 1, image_path, width, height))
                 except HTTPException:
                     raise
@@ -1305,9 +1316,17 @@ def extract_pdf(
         default=False,
         description="Run optional local LLM post-correction on OCR prose text (slower on CPU)",
     ),
+    enable_handwriting_table_assist: Optional[bool] = Form(
+        default=None,
+        description="Use local IndicOCR on detected table crops and preserve the original table grid (default: auto-on for ocr_engine='vl' when IndicOCR is installed)",
+    ),
+    enable_stamp_removal: bool = Form(
+        default=True,
+        description="Remove colored ink stamps/seals during preprocessing and skip detected seal boxes (default: true)",
+    ),
     ocr_engine: str = Form(
         default=OCR_ENGINE_VL,
-        description="OCR engine mode: 'vl' (default PaddleOCR-VL 1.5) or 'marathi' (fast PaddleOCR Devanagari/Marathi OCR)",
+        description="OCR engine mode: 'vl' (default PaddleOCR-VL 1.5) or 'indic' (offline AI4Bharat IndicOCR Q8_0)",
     ),
     target_language: Optional[str] = Form(
         default=None,
@@ -1321,6 +1340,15 @@ def extract_pdf(
     """Single, simple endpoint to extract a PDF or image with request-level tracing and diagnostics."""
     request_id = getattr(request.state, "request_id", None) or new_request_id()
     llm_correction_enabled = _parse_bool_form(enable_llm_correction, default=False)
+    explicit_table_assist = (
+        None
+        if (enable_handwriting_table_assist is None or not isinstance(enable_handwriting_table_assist, (bool, str, int, float)))
+        else _parse_bool_form(enable_handwriting_table_assist, default=False)
+    )
+    stamp_removal_enabled = _parse_bool_form(
+        enable_stamp_removal,
+        default=True,
+    )
     try:
         clean_ocr_engine = _clean_ocr_engine_param(ocr_engine)
     except ValueError as exc:
@@ -1332,6 +1360,57 @@ def extract_pdf(
             status_code=400,
             content={
                 "detail": str(exc),
+                "request_id": request_id,
+                "stage": "ocr_engine_validation",
+            },
+        )
+    if explicit_table_assist is None:
+        handwriting_table_assist_enabled = (
+            clean_ocr_engine == OCR_ENGINE_VL and indic_llama_assets_available()
+        )
+    else:
+        handwriting_table_assist_enabled = explicit_table_assist
+    if handwriting_table_assist_enabled and clean_ocr_engine != OCR_ENGINE_VL:
+        try:
+            file.file.close()
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": "Handwriting table assist requires ocr_engine='vl'.",
+                "request_id": request_id,
+                "stage": "ocr_engine_validation",
+            },
+        )
+    if handwriting_table_assist_enabled and not indic_llama_assets_available():
+        try:
+            file.file.close()
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": (
+                    "Handwriting table assist requires IndicOCR Q8_0 GGUF weights under "
+                    "backend/models/indic-ocr-GGUF/."
+                ),
+                "request_id": request_id,
+                "stage": "ocr_engine_validation",
+            },
+        )
+    if clean_ocr_engine == OCR_ENGINE_INDIC and not indic_llama_assets_available():
+        try:
+            file.file.close()
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": (
+                    "IndicOCR Q8_0 GGUF weights are not installed under backend/models/indic-ocr-GGUF/ "
+                    "(IndicBlockOCR-Q8_0.gguf + mmproj-IndicBlockOCR-Q8_0.gguf)."
+                ),
                 "request_id": request_id,
                 "stage": "ocr_engine_validation",
             },
@@ -1544,12 +1623,17 @@ def extract_pdf(
                     if _is_stop_requested(progress_token):
                         raise ExtractionStoppedError("Extraction stopped by user.")
                     _set_progress(progress_token, "starting", 0, total_doc_pages)
-                    if clean_ocr_engine == OCR_ENGINE_MARATHI:
-                        active_ocr_pipeline = get_marathi_ocr_pipeline()
-                        pre_url = None
+                    if clean_ocr_engine == OCR_ENGINE_INDIC:
+                        ensure_vlm_healthy(auto_restart=True, profile="indic")
+                        active_ocr_pipeline = None
+                        pre_url = get_managed_llama_status().get("server_url")
                     else:
-                        vlm_health = ensure_vlm_healthy(auto_restart=True)
-                        if vlm_health.get("port_changed") or getattr(app.state, "ocr_pipeline", None) is None:
+                        vlm_health = ensure_vlm_healthy(auto_restart=True, profile="vl")
+                        if (
+                            vlm_health.get("port_changed")
+                            or vlm_health.get("profile_switched")
+                            or getattr(app.state, "ocr_pipeline", None) is None
+                        ):
                             app.state.ocr_pipeline = create_ocr_pipeline()
                         active_ocr_pipeline = app.state.ocr_pipeline
                         pre_url = get_managed_llama_status().get("server_url")
@@ -1566,6 +1650,10 @@ def extract_pdf(
                         extract_kwargs["cancel_check"] = lambda: _is_stop_requested(progress_token)
                     if "enable_llm_correction" in proc_params:
                         extract_kwargs["enable_llm_correction"] = llm_correction_enabled
+                    if "enable_handwriting_table_assist" in proc_params:
+                        extract_kwargs["enable_handwriting_table_assist"] = handwriting_table_assist_enabled
+                    if "enable_stamp_removal" in proc_params:
+                        extract_kwargs["enable_stamp_removal"] = stamp_removal_enabled
                     if "ocr_engine" in proc_params:
                         extract_kwargs["ocr_engine"] = clean_ocr_engine
                     _set_progress(progress_token, "extracting", 0, total_doc_pages)
@@ -1641,6 +1729,7 @@ def extract_pdf(
                     "vlm_pages": quality.get("vlm_pages", 0),
                     "llm_correction_enabled": llm_correction_enabled,
                     "llm_correction": quality.get("llm_correction"),
+                    "stamp_removal_enabled": stamp_removal_enabled,
                     "ocr_engine": clean_ocr_engine,
                     "target_language": clean_target_lang or None,
                     "warning_count": len(quality.get("warnings", [])),

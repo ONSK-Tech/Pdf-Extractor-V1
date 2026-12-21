@@ -9,11 +9,19 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
-from pdf_extractor import OCR_MIN_LONGEST_IMAGE_PX, OCR_RENDER_ZOOM, _prepare_image_for_ocr
+from pdf_extractor import (
+    OCR_MIN_LONGEST_IMAGE_PX,
+    OCR_RENDER_ZOOM,
+    _filter_seal_boxes,
+    _prepare_image_for_ocr,
+)
+from layout_sort import build_regions
 from pdf_to_images import (
     DEVANAGARI_RESOLUTION_SCALES,
     build_resolution_variants,
     preprocess,
+    preprocess_adaptive,
+    remove_colored_stamps,
 )
 
 
@@ -123,3 +131,78 @@ def test_devanagari_resolution_variants_are_conservative_and_available():
     assert variants[0][1].shape == (600, 900)
     assert variants[1][1].shape == (800, 1200)
     assert variants[2][1].shape == (1200, 1800)
+
+
+def test_remove_colored_stamps_strips_ink_but_keeps_overlapping_black_text():
+    img = np.full((300, 500, 3), 255, dtype=np.uint8)
+    # Red, blue, green, and purple stamp marks (BGR)
+    cv2.rectangle(img, (40, 40), (140, 140), (45, 45, 215), thickness=6)
+    cv2.circle(img, (260, 120), 55, (215, 85, 40), thickness=6)
+    cv2.rectangle(img, (350, 60), (450, 160), (65, 185, 65), thickness=6)
+    cv2.line(img, (50, 220), (220, 240), (170, 50, 150), thickness=5)
+    # Black text drawn across the red & blue stamp strokes
+    cv2.putText(img, "INVOICE 2026", (60, 115), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (20, 20, 20), 3)
+
+    # Simulate slight colored tint over dark text pixels (multiply blend)
+    tinted_overlap = (img[100:115, 80:110].astype(np.float32) * np.array([0.85, 0.70, 0.98]))
+    img[100:115, 80:110] = np.clip(tinted_overlap, 0, 255).astype(np.uint8)
+
+    cleaned, info = remove_colored_stamps(img)
+
+    assert info["stamp_removal_applied"] is True
+    assert info["stamps_removed_pixels"] > 1000
+    # Red stamp top border, blue circle edge, and green stamp edge are wiped near white
+    assert int(cleaned[40, 90].min()) >= 245
+    assert int(cleaned[65, 260].min()) >= 245
+    assert int(cleaned[60, 400].min()) >= 245
+    # Black text pixels stay dark and readable
+    black_region = img[:, :, 0] < 35
+    black_region &= (img[:, :, 1] < 35) & (img[:, :, 2] < 35)
+    assert np.any(black_region)
+    assert int(cleaned[black_region].max()) <= 40
+
+    # Grayscale input is safely returned untouched
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray_out, gray_info = remove_colored_stamps(gray)
+    assert gray_info["stamp_removal_applied"] is False
+    assert np.array_equal(gray_out, gray)
+
+
+def test_preprocess_adaptive_remove_stamps_keeps_clean_color_and_strips_stamp():
+    img = np.full((360, 520, 3), 255, dtype=np.uint8)
+    cv2.putText(img, "Approved Report", (40, 180), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (20, 20, 20), 3)
+    cv2.circle(img, (380, 170), 65, (40, 40, 210), thickness=6)
+
+    out, info = preprocess_adaptive(img, preserve_color=True, remove_stamps=True)
+
+    assert info["stamp_removal_applied"] is True
+    assert info["stamps_removed_pixels"] > 500
+    assert out.ndim == 3
+    assert info["strategy"] == "clean_color"
+    # Stamp region pixels no longer stay bright red
+    red_pixels = (out[:, :, 2].astype(np.int16) - out[:, :, 0].astype(np.int16)) > 80
+    assert int(red_pixels.sum()) == 0
+
+
+def test_seal_stamp_signature_boxes_are_filtered_only_when_enabled():
+    boxes = [
+        {"label": "text", "coordinate": [10, 10, 200, 50]},
+        {"label": "seal", "coordinate": [250, 200, 400, 350]},
+        {"label": "stamp", "coordinate": [10, 200, 150, 300]},
+        {"label": "signature", "coordinate": [300, 400, 500, 460]},
+    ]
+    assert len(_filter_seal_boxes(boxes)) == 1
+    assert _filter_seal_boxes(boxes)[0]["label"] == "text"
+
+    payload = {
+        "parsing_res_list": [
+            {"block_id": 0, "block_label": "text", "block_content": "Body paragraph."},
+            {"block_id": 1, "block_label": "seal", "block_content": "STAMP NOISE"},
+            {"block_id": 2, "block_label": "signature", "block_content": "squiggle"},
+        ]
+    }
+    kept_default = build_regions(payload)
+    kept_filtered = build_regions(payload, exclude_seal_regions=True)
+    assert len(kept_default) == 3
+    assert len(kept_filtered) == 1
+    assert kept_filtered[0]["content"] == "Body paragraph."

@@ -22,21 +22,22 @@ DEFAULT_FIDELITY_MIN_RATIO = 0.70
 DEFAULT_FIDELITY_MAX_RATIO = 1.35
 
 _POST_PROCESS_REPAIR_PROMPT = (
-    "You are an expert OCR post-corrector and editor. Repair noisy OCR prose cleanly:\n"
-    "1. Fix character typos (0/O, 1/l, u/n, c/e, rn/m), broken/merged words, and mechanical artifacts.\n"
-    "2. Repair context-wrong real-word OCR substitutions using surrounding sentence grammar "
-    "(e.g. 'world Science' -> 'word Science', 'look meat' -> 'look neat', "
-    "'skill than can' -> 'skill that can', 'cross-isolate' -> 'passionate', "
-    "'argued few' -> 'argued for', "
-    "and false sentence splits like 'notes or letters. I can' -> 'notes or letters, I can').\n"
-    "3. When nearby prose clearly establishes a technical domain, correct OCR-corrupted domain terms and acronyms "
-    "only when context strongly supports the canonical form. For time-series text, recognize ACF, PACF, "
+    "You are a strict word-level OCR typo corrector. Copy the input text verbatim character-for-character and line-for-line, "
+    "replacing ONLY clearly misread OCR words in place:\n"
+    "1. Fix character typos (0/O, 1/l, u/n, c/e, rn/m) and broken/merged OCR words.\n"
+    "2. Fix obvious single-word OCR misreads only when the surrounding sentence makes the intended word certain "
+    "(e.g. 'world Science' -> 'word Science', 'look meat' -> 'look neat', 'skill than can' -> 'skill that can', "
+    "'closet friend' -> 'closest friend').\n"
+    "3. When nearby prose clearly establishes a technical domain, fix OCR-corrupted domain terms and acronyms "
+    "only when visually close and strongly supported by context. For time-series text, recognize ACF, PACF, "
     "AR/MA models, and lag/lagged values (for example, 'Arm model' -> 'AR model' and "
     "'intermediate logs' -> 'intermediate lags'). Preserve valid or unfamiliar technical wording rather than guessing.\n"
     "Strict preservation rules:\n"
-    "- Keep ALL numbers, dates, currency amounts, IDs, URLs, proper nouns, headings, blank-line paragraphs, "
-    "valid technical acronyms, bullets, numbered markers (1., a)), and math symbols unchanged.\n"
-    "- NEVER summarize, drop sentences/headings, paraphrase intact prose, or invent extra sentences.\n"
+    "- Keep the exact original sentence structure, word order, grammar, tense, phrasing, punctuation, line breaks, "
+    "blank-line paragraphs, headings, bullets, numbered markers (1., a)), numbers, dates, currency amounts, IDs, "
+    "URLs, proper nouns, valid technical acronyms, and math symbols VERBATIM.\n"
+    "- NEVER reconstruct, rewrite, rephrase, reorder, split, or merge sentences.\n"
+    "- NEVER add or delete words, replace valid words with synonyms, summarize, or drop headings.\n"
     "- Keep the exact input language (never translate Marathi/Devanagari into Hindi or English).\n"
     "- Output ONLY the corrected text without commentary, quotes, or markdown fences."
 )
@@ -131,10 +132,27 @@ def _clean_single_prose_line(line: str) -> str:
     return work
 
 
+_LATIN_LIGATURES = str.maketrans({
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\ufb05": "st",
+    "\ufb06": "st",
+    "\u200b": "",
+    "\ufeff": "",
+})
+_DEVANAGARI_DETACHED_MARK_RE = re.compile(r"([\u0900-\u097f])[ \t]+([\u0901-\u0903\u093a-\u094f\u0951-\u0957\u0962-\u0963])")
+_DEVANAGARI_PIPE_DANDA_RE = re.compile(r"([\u0900-\u097f])\|(?=\s|$)")
+
+
 def preprocess_ocr_text(text: str) -> str:
     """Fast deterministic regex cleanup for noisy OCR prose (<1ms, zero external calls).
 
     Fixes:
+    - Unicode NFC normalization, English ligatures (`ﬁ`/`ﬂ`/`ﬀ`), zero-width chars
+    - Detached Devanagari vowel matras/halants and trailing `|` mistaken for danda `।`
     - Line-wrap hyphens (`phenome-\\nna` -> `phenomena`)
     - Trailing syllable echoes (`phenomena -na` -> `phenomena`)
     - Stray OCR symbols (`|`, `~`, `^`) outside formulas, URLs, and Markdown/HTML tables
@@ -146,11 +164,15 @@ def preprocess_ocr_text(text: str) -> str:
     if _HTML_TABLE_RE.search(text) or _looks_like_markdown_table(text):
         return text
 
+    import unicodedata
+
     leading = text[: len(text) - len(text.lstrip())]
     trailing = text[len(text.rstrip()) :]
-    core = text.strip()
+    core = unicodedata.normalize("NFC", text.strip().translate(_LATIN_LIGATURES))
     if not core:
         return text
+    core = _DEVANAGARI_DETACHED_MARK_RE.sub(r"\1\2", core)
+    core = _DEVANAGARI_PIPE_DANDA_RE.sub(r"\1।", core)
 
     # 1. Rejoin likely OCR line-wrap hyphenation, but preserve common standalone
     # continuations and ordinary compound words such as "well-known".
@@ -301,7 +323,7 @@ def repair_and_translate_blocks(
     url: str | None = None,
     model: str | None = None,
     timeout: float | None = None,
-    temperature: float = 0.1,
+    temperature: float = 0.0,
     prev_page_tail: str | None = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
     stats: dict[str, Any] | None = None,

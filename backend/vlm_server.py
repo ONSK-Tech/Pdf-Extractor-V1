@@ -33,6 +33,8 @@ _BASE_DIR = Path(__file__).resolve().parent
 _DEFAULT_LLAMA_SERVER_EXE = _BASE_DIR / "tools" / "llama_cpp" / "llama-server.exe"
 _DEFAULT_LLAMA_MODEL = _BASE_DIR / "models" / "PaddleOCR-VL-1.5-GGUF" / "PaddleOCR-VL-1.5.gguf"
 _DEFAULT_LLAMA_MMPROJ = _BASE_DIR / "models" / "PaddleOCR-VL-1.5-GGUF" / "PaddleOCR-VL-1.5-mmproj.gguf"
+_DEFAULT_INDIC_MODEL = _BASE_DIR / "models" / "indic-ocr-GGUF" / "IndicBlockOCR-Q8_0.gguf"
+_DEFAULT_INDIC_MMPROJ = _BASE_DIR / "models" / "indic-ocr-GGUF" / "mmproj-IndicBlockOCR-Q8_0.gguf"
 _LLAMA_LOG_FILE = _BASE_DIR / "outputs" / "logs" / "llama_server.log"
 _MAX_LLAMA_LOG_BYTES = 5 * 1024 * 1024
 _MANAGED_LLAMA_PROC: subprocess.Popen | None = None
@@ -42,6 +44,7 @@ _MANAGED_LLAMA_CONCURRENCY: int = 2
 _MANAGED_LLAMA_GPU_LAYERS: int | None = None
 _MANAGED_LLAMA_LOG_PATH: Path | None = None
 _ACTIVE_VL_BACKEND: str = "native"
+_ACTIVE_SERVER_PROFILE: str = "vl"
 _CONFIGURED_VL_SERVER_URL: str | None = None
 
 
@@ -50,12 +53,48 @@ def get_active_vl_backend() -> str:
     return _ACTIVE_VL_BACKEND
 
 
+def get_active_server_profile() -> str:
+    """Return the llama-server model profile currently loaded ('vl' or 'indic')."""
+    return _ACTIVE_SERVER_PROFILE
+
+
 def _llama_assets_available() -> bool:
     return (
         _DEFAULT_LLAMA_SERVER_EXE.is_file()
         and _DEFAULT_LLAMA_MODEL.is_file()
         and _DEFAULT_LLAMA_MMPROJ.is_file()
     )
+
+
+def indic_llama_assets_available() -> bool:
+    """Return True when local IndicBlockOCR GGUF + mmproj weights and llama-server exist."""
+    return (
+        _DEFAULT_LLAMA_SERVER_EXE.is_file()
+        and _DEFAULT_INDIC_MODEL.is_file()
+        and _DEFAULT_INDIC_MMPROJ.is_file()
+    )
+
+
+def _profile_model_paths(profile: str) -> tuple[Path, Path, list[str]]:
+    norm = (profile or "vl").strip().lower()
+    if norm == "indic":
+        return (
+            _DEFAULT_INDIC_MODEL,
+            _DEFAULT_INDIC_MMPROJ,
+            ["--image-min-tokens", "64", "--image-max-tokens", "2025"],
+        )
+    return _DEFAULT_LLAMA_MODEL, _DEFAULT_LLAMA_MMPROJ, []
+
+
+def get_llama_media_marker(base_url: str, timeout: float = 5.0) -> str:
+    """Read llama-server's per-process multimodal media marker from GET /props."""
+    root = base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    req = urllib.request.Request(f"{root}/props", method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return str(data.get("media_marker") or "<__media__>")
 
 
 def _is_llama_server_ready(base_url: str, timeout: float = 1.5) -> bool:
@@ -155,6 +194,7 @@ def get_managed_llama_status() -> dict:
     ready = (http_ready and not device_lost) if _ACTIVE_VL_BACKEND == "llama-cpp-server" else True
     return {
         "backend": _ACTIVE_VL_BACKEND,
+        "profile": _ACTIVE_SERVER_PROFILE,
         "managed": managed,
         "server_url": target_url,
         "pid": pid,
@@ -181,14 +221,31 @@ def start_managed_llama_server(
     startup_timeout: float = 180.0,
     preferred_port: int | None = None,
     reuse_existing: bool = True,
+    profile: str = "vl",
 ) -> str:
-    """Start local llama-server (Vulkan iGPU + CPU) if not already running and return /v1 URL."""
+    """Start local llama-server (Vulkan iGPU + CPU) for `'vl'` or `'indic'` profile and return /v1 URL."""
     global _MANAGED_LLAMA_PROC, _MANAGED_LLAMA_URL, _MANAGED_LLAMA_PORT
     global _MANAGED_LLAMA_CONCURRENCY, _MANAGED_LLAMA_GPU_LAYERS, _MANAGED_LLAMA_LOG_PATH
+    global _ACTIVE_SERVER_PROFILE
 
-    if reuse_existing and _MANAGED_LLAMA_PROC is not None and _MANAGED_LLAMA_PROC.poll() is None and _MANAGED_LLAMA_URL:
+    target_profile = (profile or "vl").strip().lower()
+    if target_profile not in ("vl", "indic"):
+        raise ValueError(f"Unsupported llama-server profile: {profile!r}")
+
+    if (
+        reuse_existing
+        and _ACTIVE_SERVER_PROFILE == target_profile
+        and _MANAGED_LLAMA_PROC is not None
+        and _MANAGED_LLAMA_PROC.poll() is None
+        and _MANAGED_LLAMA_URL
+    ):
         if _is_llama_server_ready(_MANAGED_LLAMA_URL):
             return _MANAGED_LLAMA_URL
+
+    # Stop the previous managed profile cleanly before swapping models on the same GPU/port.
+    if _MANAGED_LLAMA_PROC is not None and _MANAGED_LLAMA_PROC.poll() is None:
+        stop_managed_llama_server()
+        time.sleep(0.4)
 
     raw_port = os.environ.get("PADDLEOCR_LLAMA_PORT", "8080").strip()
     try:
@@ -199,13 +256,19 @@ def start_managed_llama_server(
         env_port = 8080
     target_preferred_port = preferred_port or _MANAGED_LLAMA_PORT or env_port
     preferred_url = f"http://127.0.0.1:{target_preferred_port}/v1"
-    if reuse_existing and _is_llama_server_ready(preferred_url):
+    if (
+        reuse_existing
+        and _ACTIVE_SERVER_PROFILE == target_profile
+        and _is_llama_server_ready(preferred_url)
+    ):
         _MANAGED_LLAMA_URL = preferred_url
         return preferred_url
 
-    if not _llama_assets_available():
+    model_path, mmproj_path, extra_flags = _profile_model_paths(target_profile)
+    if not (_DEFAULT_LLAMA_SERVER_EXE.is_file() and model_path.is_file() and mmproj_path.is_file()):
         raise FileNotFoundError(
-            "Local llama-server executable or PaddleOCR-VL-1.5 GGUF/mmproj weights not found."
+            f"Local llama-server executable or '{target_profile}' GGUF/mmproj weights not found "
+            f"({model_path.name}, {mmproj_path.name})."
         )
 
     port = _pick_llama_port(target_preferred_port)
@@ -217,6 +280,7 @@ def start_managed_llama_server(
     _MANAGED_LLAMA_CONCURRENCY = n_slots
     _MANAGED_LLAMA_GPU_LAYERS = int(ngl) if ngl.lstrip("-").isdigit() else None
     _MANAGED_LLAMA_PORT = port
+    _ACTIVE_SERVER_PROFILE = target_profile
 
     log_path = _LLAMA_LOG_FILE
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -225,8 +289,8 @@ def start_managed_llama_server(
 
     cmd = [
         str(_DEFAULT_LLAMA_SERVER_EXE),
-        "-m", str(_DEFAULT_LLAMA_MODEL),
-        "--mmproj", str(_DEFAULT_LLAMA_MMPROJ),
+        "-m", str(model_path),
+        "--mmproj", str(mmproj_path),
         "--host", "127.0.0.1",
         "--port", str(port),
         "--temp", "0",
@@ -235,10 +299,14 @@ def start_managed_llama_server(
         "-np", str(n_slots),
         "-t", str(threads),
     ]
+    cmd.extend(extra_flags)
     cmd.extend(_cpu_only_device_args(ngl))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     with open(log_path, "ab") as log_file:
-        banner = f"\n=== starting llama-server on port {port} ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n".encode("utf-8")
+        banner = (
+            f"\n=== starting llama-server [{target_profile}] on port {port} "
+            f"({time.strftime('%Y-%m-%d %H:%M:%S')}) ===\n"
+        ).encode("utf-8")
         log_file.write(banner)
         log_file.flush()
         proc = subprocess.Popen(
@@ -274,14 +342,33 @@ def start_managed_llama_server(
     raise RuntimeError(f"llama-server did not become ready within {startup_timeout:.0f}s.")
 
 
-def ensure_vlm_healthy(auto_restart: bool = True) -> dict:
-    """Verify VLM backend readiness; restart a crashed or Vulkan-faulted managed llama-server."""
+def ensure_vlm_healthy(auto_restart: bool = True, profile: str | None = None) -> dict:
+    """Verify VLM backend readiness; restart or swap managed llama-server profile when needed."""
     status = get_managed_llama_status()
-    if _ACTIVE_VL_BACKEND != "llama-cpp-server" or status["ready"]:
+    target_profile = (profile or _ACTIVE_SERVER_PROFILE or "vl").strip().lower()
+    profile_mismatch = target_profile != _ACTIVE_SERVER_PROFILE
+
+    if target_profile == "indic" and _CONFIGURED_VL_SERVER_URL is None:
+        if auto_restart and (profile_mismatch or not status["ready"]):
+            previous_port = _MANAGED_LLAMA_PORT
+            restarted_url = start_managed_llama_server(
+                concurrency=1,
+                gpu_layers=_MANAGED_LLAMA_GPU_LAYERS,
+                preferred_port=previous_port,
+                reuse_existing=not profile_mismatch and bool(status["ready"]),
+                profile="indic",
+            )
+            status = get_managed_llama_status()
+            status["auto_restarted"] = True
+            status["profile_switched"] = profile_mismatch
+            status["port_changed"] = bool(previous_port) and restarted_url != f"http://127.0.0.1:{previous_port}/v1"
+        return status
+
+    if _ACTIVE_VL_BACKEND != "llama-cpp-server" or (status["ready"] and not profile_mismatch):
         return status
 
     if auto_restart and _MANAGED_LLAMA_PORT is not None and _CONFIGURED_VL_SERVER_URL is None:
-        if status.get("process_alive") or status.get("vulkan_device_lost"):
+        if status.get("process_alive") or status.get("vulkan_device_lost") or profile_mismatch:
             stop_managed_llama_server()
             time.sleep(0.5)
         previous_port = _MANAGED_LLAMA_PORT
@@ -289,18 +376,21 @@ def ensure_vlm_healthy(auto_restart: bool = True) -> dict:
             concurrency=_MANAGED_LLAMA_CONCURRENCY,
             gpu_layers=_MANAGED_LLAMA_GPU_LAYERS,
             preferred_port=previous_port,
+            profile=target_profile,
         )
         status = get_managed_llama_status()
         status["auto_restarted"] = True
+        status["profile_switched"] = profile_mismatch
         status["port_changed"] = restarted_url != f"http://127.0.0.1:{previous_port}/v1"
     return status
 
 
-def recover_managed_llama_server(force_cpu: bool = False) -> dict:
+def recover_managed_llama_server(force_cpu: bool = False, profile: str | None = None) -> dict:
     """Force-restart the managed llama-server after a mid-extraction VLM error."""
-    if _ACTIVE_VL_BACKEND != "llama-cpp-server" or _CONFIGURED_VL_SERVER_URL is not None:
+    target_profile = (profile or _ACTIVE_SERVER_PROFILE or "vl").strip().lower()
+    if target_profile != "indic" and (_ACTIVE_VL_BACKEND != "llama-cpp-server" or _CONFIGURED_VL_SERVER_URL is not None):
         return {"restarted": False, "port_changed": False, "server_url": _CONFIGURED_VL_SERVER_URL, "cpu_fallback": False}
-    if _MANAGED_LLAMA_PORT is None:
+    if _MANAGED_LLAMA_PORT is None and target_profile != "indic":
         return {"restarted": False, "port_changed": False, "server_url": None, "cpu_fallback": False}
 
     previous_port = _MANAGED_LLAMA_PORT
@@ -308,14 +398,15 @@ def recover_managed_llama_server(force_cpu: bool = False) -> dict:
     stop_managed_llama_server()
     time.sleep(0.6)
     restarted_url = start_managed_llama_server(
-        concurrency=1 if force_cpu else _MANAGED_LLAMA_CONCURRENCY,
+        concurrency=1 if (force_cpu or target_profile == "indic") else _MANAGED_LLAMA_CONCURRENCY,
         gpu_layers=target_ngl,
         preferred_port=previous_port,
         reuse_existing=False,
+        profile=target_profile,
     )
     return {
         "restarted": True,
-        "port_changed": restarted_url != f"http://127.0.0.1:{previous_port}/v1",
+        "port_changed": bool(previous_port) and restarted_url != f"http://127.0.0.1:{previous_port}/v1",
         "server_url": restarted_url,
         "cpu_fallback": bool(force_cpu),
     }

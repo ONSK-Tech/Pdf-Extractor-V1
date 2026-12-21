@@ -187,14 +187,16 @@ def run_tests() -> None:
             progress_callback=lambda done, tot: progress_updates.append((done, tot)),
         )
 
-        # Verify LLM ran at temperature 0.1 and repaired contextual errors cleanly
-        assert llm_calls and llm_calls[0]["json"]["temperature"] == 0.1
+        # Verify LLM ran at temperature 0.0, accepted genuine word-level OCR typo fixes,
+        # and blocked unrelated word rewrites (`cross-isolate -> passionate`) & sentence merging (`. -> ,`).
+        assert llm_calls and llm_calls[0]["json"]["temperature"] == 0.0
         assert progress_updates and progress_updates[-1][0] <= progress_updates[-1][1]
         p0 = out_en[0]["content"]
         assert "word Science phenomena" in p0, p0
         assert "look neat," in p0, p0
-        assert "passionate skill that can shine" in p0, p0
-        assert "notes or letters, I can" in p0, p0
+        assert "skill that can shine" in p0, p0
+        assert "cross-isolate" in p0 and "passionate" not in p0, p0
+        assert "notes or letters. I can" in p0 and "notes or letters, I can" not in p0, p0
 
         domain_result = post_processor.repair_and_translate_blocks(
             [{

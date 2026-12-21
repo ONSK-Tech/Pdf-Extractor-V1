@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import logging
 import os
 import re
@@ -57,20 +58,21 @@ _CORRECTABLE_BLOCK_TYPES = frozenset({
 })
 
 _SINGLE_BLOCK_SYSTEM_PROMPT = (
-    "You are a conservative OCR post-corrector. Fix:\n"
-    "1. Clear OCR character typos, broken or merged words (0/O, 1/l, u/n, c/e, rn/m).\n"
-    "2. Obvious context-wrong OCR word misreads in prose when the sentence makes the intended word certain "
-    "(for example: 'argued few' -> 'argued for', 'walk four' -> 'work for', "
-    "'closet friend' -> 'closest friend').\n"
-    "3. When nearby prose clearly establishes a technical domain, correct OCR-corrupted domain terms and acronyms "
-    "only when context strongly supports the canonical form. For time-series text, recognize ACF, PACF, "
-    "AR/MA models, and lag/lagged values (for example, 'Arm model' -> 'AR model' and "
-    "'intermediate logs' -> 'intermediate lags'). Preserve valid or unfamiliar technical wording rather than guessing.\n"
+    "You are a strict word-level OCR typo corrector. Copy the input text verbatim character-for-character and line-for-line, "
+    "replacing ONLY clearly misread OCR words in place:\n"
+    "1. Clear OCR character typos and broken or merged words (0/O, 1/l, u/n, c/e, rn/m).\n"
+    "2. Obvious single-word OCR misreads only when the surrounding sentence makes the intended word certain "
+    "(for example: 'closet friend' -> 'closest friend', 'world Science' -> 'word Science', "
+    "'look meat' -> 'look neat', 'skill than can' -> 'skill that can').\n"
+    "3. When nearby prose clearly establishes a technical domain, fix OCR-corrupted domain terms and acronyms "
+    "only when visually close and strongly supported by context (for example, 'Arm model' -> 'AR model' and "
+    "'intermediate logs' -> 'intermediate lags' in time-series text). Preserve unfamiliar or valid wording.\n"
     "Strict rules:\n"
-    "- Keep ALL original headings, titles, blank-line paragraph breaks, bullets, numbered list markers (1., a), d)), "
-    "proper nouns/person names, numbers, dates, valid technical acronyms, and math symbols verbatim; "
-    "NEVER delete a heading or merge a numbered item into its heading.\n"
-    "- Do NOT rephrase, paraphrase, or invent new sentences.\n"
+    "- Keep the exact original sentence structure, word order, grammar, tense, phrasing, punctuation, blank-line "
+    "paragraph breaks, line breaks, headings, titles, bullets, numbered list markers (1., a), d)), proper nouns/person "
+    "names, numbers, dates, valid technical acronyms, and math symbols VERBATIM.\n"
+    "- NEVER reconstruct, rewrite, rephrase, reorder, split, or merge sentences.\n"
+    "- NEVER add or delete words, swap valid words for synonyms, or delete headings.\n"
     "- Keep the exact input language (never translate Marathi/Devanagari into Hindi or English).\n"
     "- Output ONLY the corrected text without quotes, commentary, or markdown fences."
 )
@@ -409,6 +411,355 @@ def _prepare_chunk_case(stripped: str) -> tuple[str, bool]:
     return cased, True
 
 
+_DEVANAGARI_OCR_CONFUSABLES = str.maketrans({
+    "\u0940": "\u093f",  # ी -> ि
+    "\u0942": "\u0941",  # ू -> ु
+    "\u0923": "\u0928",  # ण -> न
+    "\u0933": "\u0932",  # ळ -> ल
+    "\u0935": "\u092c",  # व -> ब
+    "\u0936": "\u0938",  # श -> स
+})
+_LATIN_DIGIT_TO_LETTER_MAP = {
+    "0": ("o",),
+    "1": ("l", "i"),
+    "5": ("s",),
+    "8": ("b",),
+    "6": ("g", "b"),
+}
+
+
+def _is_word_char(ch: str) -> bool:
+    cat = unicodedata.category(ch)
+    return bool(cat) and cat[0] in ("L", "M", "N")
+
+
+def _is_internal_connector(line: str, idx: int) -> bool:
+    if idx <= 0 or idx >= len(line) - 1:
+        return False
+    ch = line[idx]
+    prev_ch = line[idx - 1]
+    next_ch = line[idx + 1]
+    if not (_is_word_char(prev_ch) and _is_word_char(next_ch)):
+        return False
+    if ch in ("'", "\u2019", "-"):
+        return True
+    if ch in (",", ".", ":", "/") and prev_ch.isdigit() and next_ch.isdigit():
+        return True
+    return False
+
+
+def _tokenize_line_preserving_ws(line: str) -> tuple[list[tuple[str, bool, str]], str]:
+    """Split a line into `(token, is_word, leading_ws)` tuples plus trailing whitespace."""
+    tokens: list[tuple[str, bool, str]] = []
+    idx = 0
+    n = len(line)
+    ws_buf: list[str] = []
+    while idx < n:
+        ch = line[idx]
+        if ch.isspace():
+            ws_buf.append(ch)
+            idx += 1
+            continue
+        leading_ws = "".join(ws_buf)
+        ws_buf.clear()
+        if _is_word_char(ch):
+            start = idx
+            idx += 1
+            while idx < n and (_is_word_char(line[idx]) or _is_internal_connector(line, idx)):
+                idx += 1
+            tokens.append((line[start:idx], True, leading_ws))
+        else:
+            tokens.append((ch, False, leading_ws))
+            idx += 1
+    return tokens, "".join(ws_buf)
+
+
+def _damerau_levenshtein(a: str, b: str, max_dist: int = 4) -> int:
+    """Bounded optimal string alignment distance (insert/delete/sub/adjacent-swap = 1)."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    prev2 = [0] * (lb + 1)
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        curr = [i] + [0] * lb
+        row_min = curr[0]
+        ai = a[i - 1]
+        for j in range(1, lb + 1):
+            bj = b[j - 1]
+            cost = 0 if ai == bj else 1
+            val = min(
+                prev[j] + 1,
+                curr[j - 1] + 1,
+                prev[j - 1] + cost,
+            )
+            if i > 1 and j > 1 and ai == b[j - 2] and a[i - 2] == bj:
+                val = min(val, prev2[j - 2] + 1)
+            curr[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return max_dist + 1
+        prev2 = prev
+        prev = curr
+    return prev[lb]
+
+
+def _normalize_ocr_confusables(word: str) -> str:
+    lowered = word.lower()
+    if any("\u0900" <= ch <= "\u097f" for ch in lowered):
+        return lowered.translate(_DEVANAGARI_OCR_CONFUSABLES)
+    # Only normalize Latin OCR visual lookalikes when alphabetic characters exist.
+    if any("a" <= ch <= "z" for ch in lowered):
+        norm = lowered.replace("rn", "m").replace("vv", "w").replace("cl", "d")
+        norm = norm.replace("0", "o").replace("1", "l").replace("i", "l").replace("5", "s").replace("8", "b")
+        return norm
+    return lowered
+
+
+def _is_digit_to_ocr_letter_fix(orig_word: str, cand_word: str) -> bool:
+    """Allow digit->letter fixes like `0rder->Order` or `handwr1tten->handwritten`, never `5pm->6pm`."""
+    if not any(ch.isalpha() for ch in orig_word):
+        return False
+    orig_digits = "".join(ch for ch in orig_word if ch.isdigit())
+    cand_digits = "".join(ch for ch in cand_word if ch.isdigit())
+    if orig_digits == cand_digits:
+        return False
+    if len(orig_word) != len(cand_word):
+        return False
+    edits = 0
+    for oc, cc in zip(orig_word.lower(), cand_word.lower()):
+        if oc == cc:
+            continue
+        allowed_letters = _LATIN_DIGIT_TO_LETTER_MAP.get(oc)
+        if allowed_letters and cc in allowed_letters:
+            edits += 1
+            continue
+        return False
+    return 1 <= edits <= 2
+
+
+def _is_allowed_ocr_word_fix(orig_word: str, cand_word: str) -> bool:
+    """Return True only when `orig_word -> cand_word` is a plausible OCR typo fix, not a rewrite."""
+    if orig_word == cand_word:
+        return True
+    a = orig_word.lower()
+    b = cand_word.lower()
+    if a == b:
+        return orig_word == "i" and cand_word == "I"
+
+    # Protect numbers, dates, IDs, and ordinals from numeric drift.
+    if any(ch.isdigit() for ch in orig_word):
+        if _is_digit_to_ocr_letter_fix(orig_word, cand_word):
+            return True
+        if not any(ch.isalpha() for ch in orig_word):
+            return False
+        if "".join(ch for ch in orig_word if ch.isdigit()) != "".join(ch for ch in cand_word if ch.isdigit()):
+            return False
+
+    if any(ch.isdigit() for ch in cand_word) and "".join(ch for ch in orig_word if ch.isdigit()) != "".join(ch for ch in cand_word if ch.isdigit()):
+        return False
+
+    if _normalize_ocr_confusables(orig_word) == _normalize_ocr_confusables(cand_word):
+        return True
+
+    max_len = max(len(a), len(b))
+    if max_len <= 2:
+        return False
+
+    dist = _damerau_levenshtein(a, b, max_dist=3)
+    if max_len == 3:
+        if dist != 1:
+            return False
+        is_swap = len(a) == len(b) and sorted(a) == sorted(b)
+        return a.startswith(b) or b.startswith(a) or is_swap
+
+    if max_len in (4, 5):
+        return dist == 1
+
+    max_allowed = min(3, max(2, int(max_len * 0.30)))
+    sim = 1.0 - (dist / max_len)
+    if dist <= max_allowed and sim >= 0.65:
+        return True
+    # Allow handwritten multi-stroke ligature confusions (e.g. `ri` <-> `n` in `clancy` -> `clarity`)
+    # only when the visual skeleton differs by at most 1 edit.
+    if max_len >= 6 and dist <= 3:
+        skel_a = _normalize_ocr_confusables(a.replace("ri", "n"))
+        skel_b = _normalize_ocr_confusables(b.replace("ri", "n"))
+        if _damerau_levenshtein(skel_a, skel_b, max_dist=1) <= 1:
+            return True
+    return False
+
+
+def _emit_original_slice(tokens: list[tuple[str, bool, str]], start: int, end: int) -> str:
+    return "".join(f"{tokens[idx][2]}{tokens[idx][0]}" for idx in range(start, end))
+
+
+def _apply_word_only_guardrail(original: str, candidate: str) -> tuple[str, bool, str]:
+    """Keep input structure verbatim and accept only small word-level OCR typo fixes.
+
+    Returns `(output_text, rejected_entirely, reason)`.
+    """
+    orig_lines = original.split("\n")
+    cand_lines = candidate.split("\n")
+    if len(orig_lines) != len(cand_lines) or [
+        not line.strip() for line in orig_lines
+    ] != [not line.strip() for line in cand_lines]:
+        return original, True, "line or paragraph structure changed"
+
+    rebuilt_lines: list[str] = []
+    total_reverted_hunks = 0
+    total_accepted_fixes = 0
+
+    for orig_line, cand_line in zip(orig_lines, cand_lines):
+        if orig_line == cand_line:
+            rebuilt_lines.append(orig_line)
+            continue
+
+        orig_tokens, orig_trailing = _tokenize_line_preserving_ws(orig_line)
+        cand_tokens, _cand_trailing = _tokenize_line_preserving_ws(cand_line)
+        orig_texts = [t[0] for t in orig_tokens]
+        cand_texts = [t[0] for t in cand_tokens]
+        if orig_texts == cand_texts:
+            rebuilt_lines.append(orig_line)
+            continue
+
+        line_orig_words = sum(1 for t in orig_tokens if t[1])
+        line_rejected_words = 0
+        consec_rejected_words = 0
+        max_consec_rejected = 0
+        out_parts: list[str] = []
+
+        matcher = difflib.SequenceMatcher(None, orig_texts, cand_texts, autojunk=False)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                out_parts.append(_emit_original_slice(orig_tokens, i1, i2))
+                consec_rejected_words = 0
+                continue
+
+            if tag == "insert":
+                ins_words = sum(1 for k in range(j1, j2) if cand_tokens[k][1])
+                total_reverted_hunks += 1
+                line_rejected_words += ins_words
+                consec_rejected_words += ins_words
+                if consec_rejected_words > max_consec_rejected:
+                    max_consec_rejected = consec_rejected_words
+                continue
+
+            if tag == "delete":
+                out_parts.append(_emit_original_slice(orig_tokens, i1, i2))
+                del_words = sum(1 for k in range(i1, i2) if orig_tokens[k][1])
+                total_reverted_hunks += 1
+                line_rejected_words += del_words
+                consec_rejected_words += del_words
+                if consec_rejected_words > max_consec_rejected:
+                    max_consec_rejected = consec_rejected_words
+                continue
+
+            # tag == "replace"
+            len_o = i2 - i1
+            len_c = j2 - j1
+            orig_span = orig_tokens[i1:i2]
+            cand_span = cand_tokens[j1:j2]
+
+            # Subcase 1: single-token replacement (word typo allowed; punct change reverted)
+            if len_o == 1 and len_c == 1:
+                o_txt, o_is_word, o_ws = orig_span[0]
+                c_txt, c_is_word, _c_ws = cand_span[0]
+                if o_is_word and c_is_word and _is_allowed_ocr_word_fix(o_txt, c_txt):
+                    out_parts.append(f"{o_ws}{c_txt}")
+                    total_accepted_fixes += 1
+                    consec_rejected_words = 0
+                else:
+                    out_parts.append(f"{o_ws}{o_txt}")
+                    total_reverted_hunks += 1
+                    if o_is_word or c_is_word:
+                        line_rejected_words += 1
+                        consec_rejected_words += 1
+                        if consec_rejected_words > max_consec_rejected:
+                            max_consec_rejected = consec_rejected_words
+                continue
+
+            # Subcase 2: pure word split/merge (`in formation` -> `information`, `handwriting` -> `hand writing`)
+            if (
+                all(t[1] for t in orig_span)
+                and all(t[1] for t in cand_span)
+                and min(len_o, len_c) == 1
+                and max(len_o, len_c) <= 2
+            ):
+                o_joined = "".join(t[0] for t in orig_span)
+                c_joined = "".join(t[0] for t in cand_span)
+                if o_joined.lower() == c_joined.lower() or _is_allowed_ocr_word_fix(o_joined, c_joined):
+                    out_parts.append(f"{orig_span[0][2]}{' '.join(t[0] for t in cand_span)}")
+                    total_accepted_fixes += 1
+                    consec_rejected_words = 0
+                    continue
+
+            # Subcase 3: aligned multi-token replacement (e.g. `lnvoice totai` -> `Invoice total`)
+            if len_o == len_c and all(o[1] == c[1] for o, c in zip(orig_span, cand_span)):
+                changed_word_count = sum(
+                    1 for o, c in zip(orig_span, cand_span) if o[1] and o[0] != c[0]
+                )
+                if changed_word_count >= 3:
+                    out_parts.append(_emit_original_slice(orig_tokens, i1, i2))
+                    total_reverted_hunks += 1
+                    line_rejected_words += changed_word_count
+                    consec_rejected_words += changed_word_count
+                    if consec_rejected_words > max_consec_rejected:
+                        max_consec_rejected = consec_rejected_words
+                    continue
+
+                for (o_txt, o_is_word, o_ws), (c_txt, _c_is_word, _c_ws) in zip(orig_span, cand_span):
+                    if o_txt == c_txt:
+                        out_parts.append(f"{o_ws}{o_txt}")
+                        consec_rejected_words = 0
+                    elif o_is_word and _is_allowed_ocr_word_fix(o_txt, c_txt):
+                        out_parts.append(f"{o_ws}{c_txt}")
+                        total_accepted_fixes += 1
+                        consec_rejected_words = 0
+                    else:
+                        out_parts.append(f"{o_ws}{o_txt}")
+                        total_reverted_hunks += 1
+                        if o_is_word:
+                            line_rejected_words += 1
+                            consec_rejected_words += 1
+                            if consec_rejected_words > max_consec_rejected:
+                                max_consec_rejected = consec_rejected_words
+                continue
+
+            # Subcase 4: mismatched multi-token rewrite -> revert verbatim
+            out_parts.append(_emit_original_slice(orig_tokens, i1, i2))
+            total_reverted_hunks += 1
+            rewritten_span_words = max(
+                sum(1 for t in orig_span if t[1]),
+                sum(1 for t in cand_span if t[1]),
+            )
+            line_rejected_words += rewritten_span_words
+            consec_rejected_words += rewritten_span_words
+            if consec_rejected_words > max_consec_rejected:
+                max_consec_rejected = consec_rejected_words
+
+        if max_consec_rejected >= 3 or (
+            line_orig_words >= 5 and (line_rejected_words / line_orig_words) > 0.40
+        ):
+            return original, True, "sentence rewrite detected"
+
+        rebuilt_lines.append("".join(out_parts) + orig_trailing)
+
+    merged = "\n".join(rebuilt_lines)
+    if total_reverted_hunks > 0 and (merged == original or total_accepted_fixes == 0):
+        return original, True, "non-typo rewrite rejected"
+    if total_reverted_hunks > 0:
+        return merged, False, f"reverted {total_reverted_hunks} non-typo edit(s)"
+    return merged, False, "ok"
+
+
 def _validate_candidate(
     original: str,
     candidate: str,
@@ -446,6 +797,16 @@ def _validate_candidate(
                 _outcome["rejected_ratio"] = True
             _warn(f"LLM OCR correction rejected ({reason}); keeping cleaned OCR text.")
             return original
+    if same_language:
+        filtered, rejected_entirely, guard_reason = _apply_word_only_guardrail(orig_stripped, cand_stripped)
+        if rejected_entirely:
+            if _outcome is not None:
+                _outcome["rejected_ratio"] = True
+            _warn(f"LLM OCR correction rejected ({guard_reason}); keeping cleaned OCR text.")
+            return original
+        if guard_reason != "ok":
+            logger.info("LLM word-only guardrail %s; kept genuine OCR typo fixes only.", guard_reason)
+        cand_stripped = filtered
     return _preserve_outer_whitespace(original, cand_stripped)
 
 

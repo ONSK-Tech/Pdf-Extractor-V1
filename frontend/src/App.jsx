@@ -107,6 +107,10 @@ function Results({ result, languageCatalog, onTranslated }) {
       page: item.page_number,
       rows: showOriginal ? (region.original_table_data ?? region.table_data) : region.table_data,
       fallbackText: showOriginal ? (region.original_content ?? region.content) : region.content,
+      ocrOriginalRows: (!hasTranslation || showOriginal) ? region.ocr_original_table_data : null,
+      reviewCells: (!hasTranslation || showOriginal) ? (region.ocr_review_cells || []) : [],
+      alternativeRows: (!hasTranslation || showOriginal) ? region.ocr_assist_candidate_table_data : null,
+      assistStatus: (!hasTranslation || showOriginal) ? region.ocr_assist_status : null,
     })));
   const activeDownloads = showOriginal && result.original_downloads ? result.original_downloads : (result.downloads || []);
   const emptyPages = result.diagnostics?.empty_pages || [];
@@ -223,14 +227,54 @@ function Results({ result, languageCatalog, onTranslated }) {
         </article>) : <div className="empty-pane">No pages were returned.</div>}
       </div>}
       {tab === 'tables' && <div className="result-scroll">
-        {tables.length ? tables.map(({ page: pageNumber, rows, fallbackText }, index) => <article className="text-page" key={`${pageNumber}-${index}`}>
+        {tables.length ? tables.map(({
+          page: pageNumber, rows, fallbackText, ocrOriginalRows, reviewCells, alternativeRows, assistStatus,
+        }, index) => {
+          const reviewByCell = new Map(reviewCells.map((cell) => [`${cell.row}:${cell.column}`, cell]));
+          return <article className="text-page" key={`${pageNumber}-${index}`}>
           <h3>Page {pageNumber} · Table {index + 1}</h3>
+          {assistStatus === 'applied' && <Typography variant="caption" color="text.secondary">
+            IndicOCR table-crop pass applied. Highlighted cells differ from the original OCR; hover to compare.
+          </Typography>}
+          {assistStatus && assistStatus !== 'applied' && <Alert severity="warning" sx={{ mb: 1 }}>
+            Handwriting assist did not replace this table ({assistStatus.replaceAll('_', ' ')}); the original grid was kept.
+          </Alert>}
           <div className="table-scroll">{rows?.length
             ? <table aria-label={`Page ${pageNumber}, table ${index + 1}`}><tbody>
-              {rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) =>
-                rowIndex === 0 ? <th key={cellIndex} scope="col">{cell}</th> : <td key={cellIndex}>{cell}</td>)}</tr>)}
+              {rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => {
+                const review = reviewByCell.get(`${rowIndex}:${cellIndex}`);
+                const props = {
+                  key: cellIndex,
+                  className: review ? 'ocr-cell-review' : undefined,
+                  title: review ? `Original OCR: ${review.original}` : undefined,
+                };
+                return rowIndex === 0
+                  ? <th {...props} scope="col">{cell}</th>
+                  : <td {...props}>{cell}</td>;
+              })}</tr>)}
             </tbody></table> : <p>{fallbackText || 'No table cells were returned.'}</p>}</div>
-        </article>) : <div className="empty-pane">No tables detected on the selected pages.</div>}
+          {ocrOriginalRows?.length > 0 && <details className="ocr-table-review">
+            <summary>Compare original OCR ({reviewCells.length} differing cells)</summary>
+            <div className="table-scroll"><table aria-label={`Original OCR for page ${pageNumber}, table ${index + 1}`}><tbody>
+              {ocrOriginalRows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => (
+                rowIndex === 0
+                  ? <th key={cellIndex} scope="col">{cell}</th>
+                  : <td key={cellIndex}>{cell}</td>
+              ))}</tr>)}
+            </tbody></table></div>
+          </details>}
+          {alternativeRows?.length > 0 && <details className="ocr-table-review">
+            <summary>Review candidate table (structure did not match)</summary>
+            <div className="table-scroll"><table aria-label={`Unaligned IndicOCR candidate for page ${pageNumber}, table ${index + 1}`}><tbody>
+              {alternativeRows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => (
+                rowIndex === 0
+                  ? <th key={cellIndex} scope="col">{cell}</th>
+                  : <td key={cellIndex}>{cell}</td>
+              ))}</tr>)}
+            </tbody></table></div>
+          </details>}
+        </article>;
+        }) : <div className="empty-pane">No tables detected on the selected pages.</div>}
       </div>}
       {tab === 'exports' && <ExportList downloads={activeDownloads
         .filter((item) => /\.(docx|pdf)$/i.test(item.filename))} />}
@@ -271,6 +315,8 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   const input = useRef(null);
   const inspection = useRef(null);
   const result = results[resultIndex];
+  const indicAvailable = Array.isArray(languageCatalog.ocr_engines)
+    && languageCatalog.ocr_engines.some((engine) => engine.id === 'indic' && engine.available !== false);
   const pageTotal = selection.reduce((sum, item) => sum + (item.pages || 0), 0);
   const hasUnknownCounts = selection.some((item) => !item.pages);
   const passwordField = useRef(null);
@@ -391,7 +437,9 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     try {
       for (const [index, item] of selection.entries()) {
         setPreviewProgress(`Preparing ${item.path} (${index + 1}/${selection.length})`);
-        const data = await preprocessPreview(item.file, password);
+        const data = await preprocessPreview(item.file, password, undefined, {
+          enableStampRemoval: true,
+        });
         completedPreviews.push(...data.pages.map((page) => ({
           ...page,
           filename: data.filename || item.path,
@@ -431,6 +479,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     const timer = window.setInterval(() => setElapsed((performance.now() - started) / 1000), 250);
     const useLlmCorrection = Boolean(llmCorrection);
     const selectedOcrEngine = ocrEngine || 'vl';
+    const useHandwritingTableAssist = selectedOcrEngine === 'vl' && indicAvailable;
     const selectedTargetLang = targetLanguage || '';
     const completed = [];
     const issues = [];
@@ -465,7 +514,9 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
             }[event.phase] || 'Processing PDF';
             const indeterminate = Boolean(event.indeterminate);
             const phaseLabel = event.phase === 'waiting' ? 'Queued' : 'Starting';
-            const engineNote = selectedOcrEngine === 'marathi' ? ' · Marathi OCR' : '';
+            const engineNote = selectedOcrEngine === 'indic'
+              ? ' · IndicOCR Q8_0'
+              : useHandwritingTableAssist ? ' · handwriting table assist' : '';
             const llmNote = useLlmCorrection ? ' · LLM correction' : '';
             const detail = event.phase === 'extracting'
               ? `${baseDetail}${engineNote}${llmNote}` : baseDetail;
@@ -478,6 +529,8 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
             });
           }, stop.signal, {
             enableLlmCorrection: useLlmCorrection,
+            enableHandwritingTableAssist: useHandwritingTableAssist,
+            enableStampRemoval: true,
             ocrEngine: selectedOcrEngine,
             targetLanguage: selectedTargetLang,
           });
@@ -690,13 +743,19 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
                     },
                   }}
                 >
-                  <MenuItem value="vl">PaddleOCR-VL 1.5 (Default — tables &amp; all languages)</MenuItem>
-                  <MenuItem value="marathi">Marathi / Devanagari OCR (Fast — Marathi &amp; Hindi scans)</MenuItem>
+                  <MenuItem value="vl">PaddleOCR-VL 1.5 (Default — Portuguese &amp; all scripts)</MenuItem>
+                  <MenuItem
+                    value="indic"
+                    disabled={Array.isArray(languageCatalog.ocr_engines)
+                      && languageCatalog.ocr_engines.some((eng) => eng.id === 'indic' && eng.available === false)}
+                  >
+                    IndicOCR Q8_0 (Best — Marathi, Hindi &amp; English, offline)
+                  </MenuItem>
                 </TextField>
                 <Typography variant="caption" color="text.secondary" className="llm-option-note">
-                  {ocrEngine === 'marathi'
-                    ? 'Uses PaddleOCR (lang="mr") — higher accuracy & faster CPU speed for Marathi/Hindi text (no complex table merge)'
-                    : 'Default: layout-aware VLM for tables, multi-column docs, English & Portuguese'}
+                  {ocrEngine === 'indic'
+                    ? 'Offline AI4Bharat VLM via llama.cpp — highest accuracy for handwritten/typed Marathi & English + HTML tables'
+                    : 'Default: layout-aware VLM for Portuguese, multi-column docs, tables & mixed scripts (adaptive preprocessing)'}
                 </Typography>
               </div>
               <div className="llm-option">
@@ -792,7 +851,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
               {selectedSavedId && <MenuItem value=""><em>Clear selection</em></MenuItem>}
               {savedExtractions.map((item) => (
                 <MenuItem key={item.extraction_id} value={item.extraction_id}>
-                  {item.extraction_id} · {item.filename} ({item.page_count}p){item.ocr_engine === 'marathi' ? ' · Marathi OCR' : ''}
+                  {item.extraction_id} · {item.filename} ({item.page_count}p){item.ocr_engine === 'indic' ? ' · IndicOCR' : ''}
                 </MenuItem>
               ))}
             </TextField>
@@ -827,8 +886,8 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
           {!result && <div className="result-empty">
             <div className="empty-symbol"><DescriptionOutlined /></div>
             <strong>{busy ? 'Processing your document' : progress?.stopped ? 'Extraction stopped' : progress?.attention ? 'Extraction needs attention' : 'Your results will appear here'}</strong>
-            <p>{busy ? (ocrEngine === 'marathi'
-              ? (llmCorrection ? 'Running Marathi / Devanagari OCR with LLM correction.' : 'Running fast Marathi / Devanagari OCR on CPU.')
+            <p>{busy ? (ocrEngine === 'indic'
+              ? (llmCorrection ? 'Running offline IndicOCR Q8_0 with LLM correction.' : 'Running offline IndicOCR Q8_0 (AI4Bharat / Bodhan AI) via llama.cpp.')
               : (llmCorrection ? 'Extraction can take longer for scanned pages or images (LLM OCR correction enabled).' : 'Extraction can take longer for scanned pages or images.'))
               : progress?.stopped ? 'Select Extract to try again.' : progress?.attention ? 'Check the message in the upload panel, then try again.' : 'Extract a PDF or image to see its text, tables, and available downloads.'}</p>
             {!busy && <div className="format-list">

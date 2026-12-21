@@ -42,6 +42,7 @@ tools/
 .env
 .env.*
 !.env.example
+.cloudflared/
 
 # IDE / Editor
 .vscode/

@@ -110,7 +110,10 @@ def inspect_extraction_quality(
                 "message": f"Page {page_no} returned zero extracted regions ({method}).",
             })
         elif method != "pymupdf":
-            engine_label = "Marathi OCR" if method == "paddleocr_mr" else "VLM"
+            if method == "indic_ocr":
+                engine_label = "IndicOCR"
+            else:
+                engine_label = "VLM"
             has_table = any(r.get("type") == "table" for r in regions)
             text_chars = sum(len(str(r.get("content") or "").strip()) for r in regions)
             if not has_table and text_chars < 15:
@@ -126,7 +129,10 @@ def inspect_extraction_quality(
 
         inf_s = float((page.get("timings") or {}).get("inference_seconds", 0.0) or 0.0)
         if inf_s > slow_page_threshold:
-            engine_label = "Marathi OCR" if method == "paddleocr_mr" else "VLM"
+            if method == "indic_ocr":
+                engine_label = "IndicOCR"
+            else:
+                engine_label = "VLM"
             slow_pages.append({"page_number": page_no, "inference_seconds": round(inf_s, 2)})
             warnings.append({
                 "code": "slow_vlm_page",

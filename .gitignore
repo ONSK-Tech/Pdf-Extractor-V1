@@ -59,6 +59,7 @@ pnpm-debug.log*
 .env
 .env.*
 !.env.example
+.cloudflared/
 
 # IDE / Editor & OS files
 .vscode/

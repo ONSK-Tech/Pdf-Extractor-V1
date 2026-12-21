@@ -505,6 +505,7 @@ def run_tests() -> None:
                     file=_make_upload("note_scan.png", sample_png.read_bytes()),
                     password=None,
                     progress_token="tok-img-ok",
+                    enable_handwriting_table_assist=False,
                 )
                 assert r_img.status_code == 200, r_img.body
                 img_body = json.loads(r_img.body)
@@ -642,6 +643,7 @@ def run_tests() -> None:
                         file=_make_upload("garbled.png", sample_png.read_bytes()),
                         password=None,
                         enable_llm_correction=True,
+                        enable_handwriting_table_assist=False,
                     )
                     assert r_img_llm.status_code == 200
                     img_llm_body = json.loads(r_img_llm.body)
@@ -751,6 +753,101 @@ def run_tests() -> None:
                 {"label": "paragraph", "coordinate": [45, 138, 430, 168]},
             ]
             assert len(layout_sort.group_adjacent_text_boxes(mixed_label_boxes, 1000, 1000)) == 2
+
+            # Ruled-notebook numbered list misclassified as HTML table must demote to plain text points
+            sample4_fake_table = (
+                "<table border=1>"
+                "<tr><td></td><td>API (Paid)</td></tr>"
+                "<tr><td>(1)</td><td>Google Gemini API (Gemini 2.5/2.0 Flash)</td></tr>"
+                "<tr><td>(2)</td><td>OpenAI ALI (GPT-4o/GPT-4o-mini)</td></tr>"
+                "<tr><td>(3)</td><td>Azure AI Document Intelligence</td></tr>"
+                "<tr><td>(4)</td><td>AWS Textract</td></tr>"
+                "<tr><td></td><td>(free)</td></tr>"
+                "<tr><td>(5)</td><td>PaddleOCR-VL</td></tr>"
+                "<tr><td>(6)</td><td>TROCR (Transformer OCR by Microsoft)</td></tr>"
+                "<tr><td>(7)</td><td>Microsoft ASI2 olmOCR or GLM-OCR</td></tr>"
+                "<tr><td></td><td></td></tr>"
+                "</table>"
+            )
+            demoted_regs = layout_sort.build_regions({
+                "parsing_res_list": [
+                    {"block_id": 0, "block_label": "table", "block_bbox": [61, 51, 940, 1299], "block_content": sample4_fake_table}
+                ]
+            })
+            assert len(demoted_regs) == 1 and demoted_regs[0]["type"] == "text", demoted_regs
+            assert "table_html" not in demoted_regs[0] and "table_data" not in demoted_regs[0]
+            reflowed_list = layout_sort.clean_and_reflow_regions(demoted_regs, page_width=1000, page_height=1400)
+            list_lines = [ln for ln in reflowed_list[0]["content"].splitlines() if ln.strip()]
+            assert list_lines == [
+                "API (Paid)",
+                "(1) Google Gemini API (Gemini 2.5/2.0 Flash)",
+                "(2) OpenAI ALI (GPT-4o/GPT-4o-mini)",
+                "(3) Azure AI Document Intelligence",
+                "(4) AWS Textract",
+                "(free)",
+                "(5) PaddleOCR-VL",
+                "(6) TROCR (Transformer OCR by Microsoft)",
+                "(7) Microsoft ASI2 olmOCR or GLM-OCR",
+            ], list_lines
+
+            # Real tables (headers, 3+ cols, numeric 2-col, colspan/rowspan) must stay type="table"
+            real_tables = [
+                "<table><thead><tr><th>No.</th><th>Service</th></tr></thead><tr><td>(1)</td><td>Google Gemini API</td></tr><tr><td>(2)</td><td>AWS Textract</td></tr></table>",
+                "<table><tr><td>(1)</td><td>1200</td></tr><tr><td>(2)</td><td>2500</td></tr></table>",
+                "<table><tr><td>1</td><td>Google Gemini API</td></tr><tr><td>2</td><td>AWS Textract</td></tr></table>",
+                "<table><tr><td rowspan='2'>(1)</td><td>Google Gemini API</td></tr><tr><td>Follow-up note</td></tr></table>",
+                "<table><tr><td>(1)</td><td>Gemini</td><td>Paid</td></tr><tr><td>(2)</td><td>PaddleOCR</td><td>Free</td></tr></table>",
+            ]
+            for tbl_html in real_tables:
+                kept = layout_sort.build_regions({
+                    "parsing_res_list": [{"block_id": 0, "block_label": "table", "block_content": tbl_html}]
+                })
+                assert kept[0]["type"] == "table", tbl_html
+
+            # 1-column non-numeric stacked prose lines also demote cleanly
+            one_col_fake = "<table><tr><td>First point about notes</td></tr><tr><td>Second point about OCR</td></tr><tr><td>Third point about layout</td></tr></table>"
+            one_col_regs = layout_sort.build_regions({
+                "parsing_res_list": [{"block_id": 0, "block_label": "table", "block_content": one_col_fake}]
+            })
+            assert one_col_regs[0]["type"] == "text", one_col_regs
+            assert "First point about notes" in one_col_regs[0]["content"]
+            assert "Third point about layout" in one_col_regs[0]["content"]
+
+            # IndicOCR parser shares the same fake list-table demotion
+            import indic_ocr
+            indic_regs = indic_ocr.parse_indic_markdown_to_regions(sample4_fake_table)
+            assert len(indic_regs) == 1 and indic_regs[0]["type"] == "text", indic_regs
+
+            # 1-to-1 pagination: every input page maps to its own output PDF and DOCX page
+            import exporters
+
+            dense_lines = "\n\n".join(
+                f"Dense paragraph {idx}: structured extraction verification line for single-page fitting."
+                for idx in range(1, 55)
+            )
+            paginated_doc = {
+                "filename": "four_pages.pdf",
+                "page_count": 4,
+                "pages": [
+                    {"page_number": 1, "regions": [{"type": "title", "content": "Intro"}, {"type": "text", "content": "First page content."}]},
+                    {"page_number": 2, "regions": []},
+                    {"page_number": 3, "regions": [{"type": "table", "table_data": [["Item", "Value"], ["A", "10"], ["B", "20"]]}]},
+                    {"page_number": 4, "regions": [{"type": "text", "content": dense_lines}]},
+                ],
+            }
+            out_pdf_4 = tmp_dir / "four_pages_out.pdf"
+            out_docx_4 = tmp_dir / "four_pages_out.docx"
+            exporters.export_document_to_pdf_report(paginated_doc, out_pdf_4)
+            exporters.export_document_to_docx(paginated_doc, out_docx_4)
+            with fitz.open(str(out_pdf_4)) as pdf_chk:
+                assert len(pdf_chk) == 4, f"Expected 4 PDF pages, got {len(pdf_chk)}"
+                assert "First page content." in pdf_chk[0].get_text()
+                assert "No content extracted" in pdf_chk[1].get_text()
+                assert "Item" in pdf_chk[2].get_text()
+                assert "Dense paragraph 54" in pdf_chk[3].get_text()
+            with zipfile.ZipFile(out_docx_4) as dz:
+                doc_xml = dz.read("word/document.xml").decode("utf-8", errors="ignore")
+                assert doc_xml.count('w:type="page"') == 3, f"Expected 3 DOCX page breaks, got {doc_xml.count('w:type=\"page\"')}"
 
             # Scanned pages keep independent column order and suppress only repeated edge chrome.
             scanned_pdf = tmp_dir / "scanned_columns.pdf"

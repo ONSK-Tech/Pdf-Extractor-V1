@@ -5,6 +5,7 @@ import html
 import math
 import os
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -83,7 +84,12 @@ def build_structured_result(
     doc_models = {d.get("ocr_model") for d in documents if d.get("ocr_model")}
     run_engine = next(iter(doc_engines)) if len(doc_engines) == 1 else "vl"
     run_model = next(iter(doc_models)) if len(doc_models) == 1 else "PaddleOCR-VL 1.5"
-    vl_backend = "paddleocr-mr-cpu" if run_engine == "marathi" else get_active_vl_backend()
+    if run_engine == "marathi":
+        vl_backend = "paddleocr-mr-cpu"
+    elif run_engine == "indic":
+        vl_backend = "indic-ocr-llama-cpp"
+    else:
+        vl_backend = get_active_vl_backend()
 
     return {
         "run": {
@@ -419,15 +425,77 @@ def save_browser_screenshot(index_path, screenshot_path):
     save_browser_screenshots([(Path(index_path), Path(screenshot_path))])
 
 
+def _estimate_page_line_load(page: dict, *, include_header: bool = False) -> float:
+    """Rough vertical line-load estimate on A4 so dense pages can tighten font/spacing."""
+    load = 4.0 if include_header else 2.5  # Page heading + optional compact document banner
+    regions = page.get("regions", [])
+    if not regions:
+        return load + 1.0
+    for region in regions:
+        rtype = str(region.get("type") or "text").lower()
+        if rtype == "table":
+            rows = region.get("table_data") or []
+            if not rows and region.get("content"):
+                rows = [ln for ln in str(region["content"]).splitlines() if ln.strip()]
+            for row in rows:
+                if isinstance(row, (list, tuple)):
+                    max_cell_lines = max(
+                        (
+                            max(1, math.ceil(len(str(cell or "")) / 24.0))
+                            for cell in row
+                        ),
+                        default=1,
+                    )
+                    load += 1.25 * max_cell_lines
+                else:
+                    load += max(1.0, math.ceil(len(str(row)) / 80.0))
+            load += 1.0
+            continue
+        text = str(region.get("content") or "").strip()
+        if not text:
+            continue
+        if rtype in ("title", "doc_title", "paragraph_title"):
+            load += 1.8 * max(1, math.ceil(len(text) / 60.0))
+        else:
+            for para in text.split("\n\n"):
+                for line in para.splitlines():
+                    load += max(1.0, math.ceil(len(line.strip()) / 86.0))
+                load += 0.45
+    return load
+
+
+def _choose_docx_font_sizes(line_load: float) -> tuple[float, float, float]:
+    """Return `(body_pt, table_pt, space_after_pt)` tuned to fit one input page onto one A4 Word page."""
+    if line_load <= 44:
+        return 10.5, 9.5, 4.0
+    if line_load <= 56:
+        return 9.5, 8.5, 2.5
+    if line_load <= 70:
+        return 8.5, 7.5, 1.8
+    if line_load <= 88:
+        return 7.5, 7.0, 1.2
+    if line_load <= 112:
+        return 6.8, 6.2, 0.8
+    return 6.0, 5.5, 0.5
+
+
 def export_document_to_docx(document: dict, docx_path: Path) -> Path:
-    """Export an extracted document (text + tables) to a Word (.docx) file."""
+    """Export an extracted document (text + tables) to a Word (.docx) file with 1 output page per input page."""
     from docx import Document
-    from docx.shared import Pt
+    from docx.shared import Inches, Pt
 
     docx_path = Path(docx_path)
     docx_path.parent.mkdir(parents=True, exist_ok=True)
 
     word_doc = Document()
+    for section in word_doc.sections:
+        section.page_width = Inches(8.27)   # A4
+        section.page_height = Inches(11.69)
+        section.top_margin = Inches(0.45)
+        section.bottom_margin = Inches(0.45)
+        section.left_margin = Inches(0.55)
+        section.right_margin = Inches(0.55)
+
     filename = str(document.get("filename") or "document.pdf")
     pages = document.get("pages", [])
 
@@ -436,7 +504,10 @@ def export_document_to_docx(document: dict, docx_path: Path) -> Path:
 
     normal_style = word_doc.styles["Normal"]
     normal_style.font.name = doc_font_name
-    normal_style.font.size = Pt(11)
+    normal_style.font.size = Pt(10.5)
+    normal_style.paragraph_format.space_before = Pt(0)
+    normal_style.paragraph_format.space_after = Pt(3)
+    normal_style.paragraph_format.line_spacing = 1.12
     if needs_unicode_font:
         from docx.oxml.ns import qn
 
@@ -453,20 +524,56 @@ def export_document_to_docx(document: dict, docx_path: Path) -> Path:
                 rfonts.set(qn("w:hAnsi"), "Nirmala UI")
                 rfonts.set(qn("w:cs"), "Nirmala UI")
 
-    word_doc.add_heading(f"Extracted Document: {filename}", level=1)
-    word_doc.add_paragraph(f"Pages processed: {document.get('page_count', len(pages))}")
     trans = document.get("translation")
+    trans_line = ""
     if isinstance(trans, dict) and trans.get("target_language"):
         src_lbl = trans.get("source_language_name") or trans.get("source_language") or "auto"
         tgt_lbl = trans.get("target_language_name") or trans.get("target_language")
-        word_doc.add_paragraph(f"Translation: {src_lbl} -> {tgt_lbl} ({trans.get('engine') or 'offline'})")
+        trans_line = f"Translation: {src_lbl} -> {tgt_lbl} ({trans.get('engine') or 'offline'})"
 
-    for page in pages:
-        page_no = page.get("page_number", 1)
-        word_doc.add_heading(f"Page {page_no}", level=2)
+    def _add_doc_banner() -> None:
+        h = word_doc.add_heading(f"Extracted Document: {filename}", level=1)
+        h.paragraph_format.space_before = Pt(0)
+        h.paragraph_format.space_after = Pt(2)
+        if h.runs:
+            h.runs[0].font.size = Pt(12)
+        meta_parts = [f"Pages processed: {document.get('page_count', len(pages))}"]
+        if trans_line:
+            meta_parts.append(trans_line)
+        meta_p = word_doc.add_paragraph(" | ".join(meta_parts))
+        meta_p.paragraph_format.space_before = Pt(0)
+        meta_p.paragraph_format.space_after = Pt(4)
+        if meta_p.runs:
+            meta_p.runs[0].font.size = Pt(8.5)
+
+    if not pages:
+        _add_doc_banner()
+        word_doc.add_paragraph("No content extracted.")
+        word_doc.save(str(docx_path))
+        return docx_path
+
+    for page_idx, page in enumerate(pages):
+        if page_idx > 0:
+            word_doc.add_page_break()
+        else:
+            _add_doc_banner()
+
+        body_pt, table_pt, space_after_pt = _choose_docx_font_sizes(
+            _estimate_page_line_load(page, include_header=(page_idx == 0))
+        )
+        page_no = page.get("page_number", page_idx + 1)
+        page_heading = word_doc.add_heading(f"Page {page_no}", level=2)
+        page_heading.paragraph_format.space_before = Pt(0)
+        page_heading.paragraph_format.space_after = Pt(max(1.5, space_after_pt))
+        if page_heading.runs:
+            page_heading.runs[0].font.size = Pt(min(11.5, body_pt + 1.0))
+
         regions = page.get("regions", [])
         if not regions:
-            word_doc.add_paragraph("No content extracted on this page.")
+            empty_p = word_doc.add_paragraph("No content extracted on this page.")
+            empty_p.paragraph_format.space_after = Pt(space_after_pt)
+            if empty_p.runs:
+                empty_p.runs[0].font.size = Pt(body_pt)
             continue
 
         for region in regions:
@@ -483,32 +590,52 @@ def export_document_to_docx(document: dict, docx_path: Path) -> Path:
                         for c_idx in range(max_cols):
                             cell = tbl.cell(r_idx, c_idx)
                             cell.text = str(row[c_idx]) if c_idx < len(row) else ""
-                            if r_idx == 0 and cell.paragraphs and cell.paragraphs[0].runs:
-                                cell.paragraphs[0].runs[0].bold = True
-                    word_doc.add_paragraph("")
+                            for cp in cell.paragraphs:
+                                cp.paragraph_format.space_before = Pt(0)
+                                cp.paragraph_format.space_after = Pt(0)
+                                cp.paragraph_format.line_spacing = 1.05
+                                for run in cp.runs:
+                                    run.font.size = Pt(table_pt)
+                                    if r_idx == 0:
+                                        run.bold = True
+                    spacer = word_doc.add_paragraph("")
+                    spacer.paragraph_format.space_before = Pt(0)
+                    spacer.paragraph_format.space_after = Pt(max(0.5, space_after_pt))
                 continue
 
             text = str(region.get("content") or "").strip()
             if not text:
                 continue
             if rtype == "figure" and re.search(r"<img\b|<div\b", text, re.I) and not re.sub(r"<[^>]+>", "", text).strip():
-                word_doc.add_paragraph("[Figure / Image]")
+                fig_p = word_doc.add_paragraph("[Figure / Image]")
+                fig_p.paragraph_format.space_after = Pt(space_after_pt)
+                if fig_p.runs:
+                    fig_p.runs[0].font.size = Pt(body_pt)
                 continue
             if rtype in ("title", "doc_title", "paragraph_title"):
                 heading_text = re.sub(r"^#+\s*", "", text)
-                word_doc.add_heading(heading_text or text, level=3)
+                t_heading = word_doc.add_heading(heading_text or text, level=3)
+                t_heading.paragraph_format.space_before = Pt(1.0)
+                t_heading.paragraph_format.space_after = Pt(max(1.0, space_after_pt))
+                if t_heading.runs:
+                    t_heading.runs[0].font.size = Pt(min(11.0, body_pt + 0.5))
             else:
                 for para in text.split("\n\n"):
                     clean_para = para.strip()
                     if clean_para:
-                        word_doc.add_paragraph(clean_para)
+                        p = word_doc.add_paragraph(clean_para)
+                        p.paragraph_format.space_before = Pt(0)
+                        p.paragraph_format.space_after = Pt(space_after_pt)
+                        p.paragraph_format.line_spacing = 1.08
+                        for run in p.runs:
+                            run.font.size = Pt(body_pt)
 
     word_doc.save(str(docx_path))
     return docx_path
 
 
-def _render_html_to_pdf_via_chromium(html_content: str, pdf_path: Path) -> bool:
-    """Render HTML to PDF using Chromium for accurate Indic/Unicode shaping and searchable ToUnicode maps."""
+def _render_html_to_pdf_via_chromium(html_content: str, pdf_path: Path, expected_pages: int = 0) -> bool:
+    """Render HTML to PDF using Chromium for accurate Indic/Unicode shaping and 1-to-1 page fitting."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -520,38 +647,198 @@ def _render_html_to_pdf_via_chromium(html_content: str, pdf_path: Path) -> bool:
             try:
                 page = browser.new_page()
                 page.set_content(html_content, wait_until="load")
+                # Scale down any oversized single-page section so each input page fits on exactly 1 A4 page.
+                page.evaluate(
+                    """() => {
+                        const targetHeightPx = 1040; // ~275mm at 96dpi inside 10mm A4 vertical margins
+                        const sections = Array.from(document.querySelectorAll('.report-page'));
+                        for (const sec of sections) {
+                            const h = sec.scrollHeight;
+                            if (h > targetHeightPx) {
+                                const ratio = Math.max(0.28, targetHeightPx / h * 0.96);
+                                sec.style.zoom = String(ratio);
+                            }
+                        }
+                    }"""
+                )
                 page.pdf(
                     path=str(pdf_path),
                     format="A4",
                     print_background=True,
-                    margin={"top": "14mm", "right": "14mm", "bottom": "14mm", "left": "14mm"},
+                    margin={"top": "10mm", "right": "10mm", "bottom": "10mm", "left": "10mm"},
                 )
             finally:
                 browser.close()
-        return pdf_path.is_file() and pdf_path.stat().st_size > 0
+        if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+            return False
+        if expected_pages > 0:
+            import pymupdf as fitz
+
+            with fitz.open(str(pdf_path)) as chk:
+                if len(chk) != expected_pages:
+                    return False
+        return True
     except Exception:
         return False
 
 
-def _build_report_html(sections: list[str], font_family: str, font_face_css: str = "") -> str:
-    """Wrap report HTML sections with print/Story typography and table styles."""
+def _build_report_html(
+    page_blocks: list[str],
+    font_family: str,
+    font_face_css: str = "",
+    *,
+    font_size_pt: float = 10.0,
+    line_height: float = 1.38,
+    paginated: bool = True,
+) -> str:
+    """Wrap per-page HTML sections with print/Story typography and optional page breaks."""
+    table_pt = max(4.5, round(font_size_pt - 0.8, 1))
+    page_break_css = (
+        "@page{size:A4;margin:10mm}"
+        ".report-page{break-after:page;page-break-after:always}"
+        ".report-page:last-child{break-after:auto;page-break-after:auto}"
+        if paginated
+        else ""
+    )
+    body_html = "".join(
+        f"<section class='report-page'>{block}</section>" if paginated else block
+        for block in page_blocks
+    )
     return (
         "<!doctype html><html><head><meta charset='utf-8'><style>"
         f"{font_face_css}"
-        f"body{{font-family:{font_family};font-size:10.5pt;line-height:1.45;color:#17213b}}"
-        "h1{font-size:15pt;color:#242457;border-bottom:1px solid #cbd3df;padding-bottom:6px}"
-        "h2{font-size:12.5pt;color:#3c33a5;margin-top:16px}"
-        "h3{font-size:11pt;color:#17213b;margin-top:10px}"
-        "p{margin:6px 0}"
-        "table{border-collapse:collapse;width:100%;margin:10px 0;font-size:9.5pt}"
-        "th,td{border:1px solid #cbd3df;padding:5px 7px;text-align:left;vertical-align:top}"
+        f"{page_break_css}"
+        f"body{{font-family:{font_family};font-size:{font_size_pt}pt;line-height:{line_height};color:#17213b;margin:0;padding:0}}"
+        "h1{font-size:12.5pt;color:#242457;border-bottom:1px solid #cbd3df;padding-bottom:3px;margin:0 0 4px 0}"
+        "h2{font-size:11pt;color:#3c33a5;margin:4px 0 4px 0}"
+        "h3{font-size:10pt;color:#17213b;margin:4px 0 2px 0}"
+        "p{margin:3px 0}"
+        f"table{{border-collapse:collapse;width:100%;margin:5px 0;font-size:{table_pt}pt}}"
+        "th,td{border:1px solid #cbd3df;padding:3px 5px;text-align:left;vertical-align:top}"
         "th{background:#eef2ff;font-weight:bold}"
-        "</style></head><body>" + "".join(sections) + "</body></html>"
+        "</style></head><body>" + body_html + "</body></html>"
     )
 
 
+def _page_sections_html(page: dict, page_no: int) -> str:
+    parts = [f"<h2>Page {page_no}</h2>"]
+    regions = page.get("regions", [])
+    if not regions:
+        parts.append("<p><em>No content extracted on this page.</em></p>")
+        return "".join(parts)
+
+    for region in regions:
+        rtype = str(region.get("type") or "text").lower()
+        if rtype == "table":
+            tbl_html = region.get("table_html") or rows_to_html(region.get("table_data") or [])
+            if tbl_html:
+                parts.append(tbl_html)
+            elif region.get("content"):
+                parts.append(f"<pre>{html.escape(str(region['content']))}</pre>")
+            continue
+
+        text = str(region.get("content") or "").strip()
+        if not text:
+            continue
+        if rtype == "figure" and re.search(r"<img\b|<div\b", text, re.I) and not re.sub(r"<[^>]+>", "", text).strip():
+            parts.append("<p><em>[Figure / Image]</em></p>")
+            continue
+        if rtype in ("title", "doc_title", "paragraph_title"):
+            clean_title = re.sub(r"^#+\s*", "", text)
+            parts.append(f"<h3>{html.escape(clean_title or text)}</h3>")
+        else:
+            for para in text.split("\n\n"):
+                clean_para = para.strip()
+                if clean_para:
+                    parts.append(f"<p>{html.escape(clean_para).replace(chr(10), '<br/>')}</p>")
+    return "".join(parts)
+
+
+def _fit_story_block_to_single_a4_pdf(
+    fitz,
+    page_block: str,
+    font_family: str,
+    font_face_css: str,
+    archive,
+) -> bytes:
+    """Render one input page block into exactly 1 searchable vector A4 PDF page."""
+    mediabox = fitz.paper_rect("a4")
+    where = mediabox + (28, 28, -28, -28)
+    for font_pt, line_h in (
+        (10.0, 1.38),
+        (9.0, 1.30),
+        (8.2, 1.24),
+        (7.4, 1.20),
+        (6.6, 1.16),
+        (5.8, 1.12),
+        (5.0, 1.10),
+    ):
+        single_html = _build_report_html(
+            [page_block],
+            font_family,
+            font_face_css,
+            font_size_pt=font_pt,
+            line_height=line_h,
+            paginated=False,
+        )
+        story = fitz.Story(single_html, archive=archive) if archive is not None else fitz.Story(single_html)
+        more, _ = story.place(where)
+        if not more:
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+            try:
+                writer = fitz.DocumentWriter(str(tmp_path))
+                try:
+                    dev = writer.begin_page(mediabox)
+                    story.place(where)
+                    story.draw(dev, None)
+                    writer.end_page()
+                finally:
+                    writer.close()
+                    del writer
+                return tmp_path.read_bytes()
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+    # Extreme overflow fallback: render onto a taller virtual page, then vector-fit onto 1 A4 page.
+    fallback_html = _build_report_html(
+        [page_block],
+        font_family,
+        font_face_css,
+        font_size_pt=5.0,
+        line_height=1.10,
+        paginated=False,
+    )
+    tall_h = mediabox.height * 4.0
+    tall_box = fitz.Rect(0, 0, mediabox.width, tall_h)
+    tall_where = tall_box + (28, 28, -28, -28)
+    story = fitz.Story(fallback_html, archive=archive) if archive is not None else fitz.Story(fallback_html)
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        writer = fitz.DocumentWriter(str(tmp_path))
+        try:
+            dev = writer.begin_page(tall_box)
+            story.place(tall_where)
+            story.draw(dev, None)
+            writer.end_page()
+        finally:
+            writer.close()
+            del writer
+        with fitz.open(str(tmp_path)) as src_doc:
+            out_doc = fitz.open()
+            try:
+                out_page = out_doc.new_page(width=mediabox.width, height=mediabox.height)
+                out_page.show_pdf_page(mediabox, src_doc, 0, keep_proportion=True)
+                return out_doc.tobytes()
+            finally:
+                out_doc.close()
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
-    """Export extracted text and tables to a searchable PDF (.pdf) report."""
+    """Export extracted text and tables to a searchable PDF (.pdf) report with 1 output page per input page."""
     import pymupdf as fitz
 
     pdf_path = Path(pdf_path)
@@ -559,51 +846,29 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
 
     filename = html.escape(str(document.get("filename") or "document.pdf"))
     pages = document.get("pages", [])
-    sections = [f"<h1>Extracted Document: {filename}</h1>"]
+    header_parts = [f"<h1>Extracted Document: {filename}</h1>"]
     trans = document.get("translation")
     if isinstance(trans, dict) and trans.get("target_language"):
         src_lbl = html.escape(str(trans.get("source_language_name") or trans.get("source_language") or "auto"))
         tgt_lbl = html.escape(str(trans.get("target_language_name") or trans.get("target_language")))
         eng_lbl = html.escape(str(trans.get("engine") or "offline"))
-        sections.append(f"<p style='color:#4b3cbd;font-size:9.5pt'><b>Translation:</b> {src_lbl} &rarr; {tgt_lbl} ({eng_lbl})</p>")
+        header_parts.append(f"<p style='color:#4b3cbd;font-size:8.5pt;margin:0 0 4px 0'><b>Translation:</b> {src_lbl} &rarr; {tgt_lbl} ({eng_lbl})</p>")
+    banner_html = "".join(header_parts)
 
-    for page in pages:
-        page_no = page.get("page_number", 1)
-        sections.append(f"<h2>Page {page_no}</h2>")
-        regions = page.get("regions", [])
-        if not regions:
-            sections.append("<p><em>No content extracted on this page.</em></p>")
-            continue
-
-        for region in regions:
-            rtype = str(region.get("type") or "text").lower()
-            if rtype == "table":
-                tbl_html = region.get("table_html") or rows_to_html(region.get("table_data") or [])
-                if tbl_html:
-                    sections.append(tbl_html)
-                elif region.get("content"):
-                    sections.append(f"<pre>{html.escape(str(region['content']))}</pre>")
-                continue
-
-            text = str(region.get("content") or "").strip()
-            if not text:
-                continue
-            if rtype == "figure" and re.search(r"<img\b|<div\b", text, re.I) and not re.sub(r"<[^>]+>", "", text).strip():
-                sections.append("<p><em>[Figure / Image]</em></p>")
-                continue
-            if rtype in ("title", "doc_title", "paragraph_title"):
-                clean_title = re.sub(r"^#+\s*", "", text)
-                sections.append(f"<h3>{html.escape(clean_title or text)}</h3>")
-            else:
-                for para in text.split("\n\n"):
-                    clean_para = para.strip()
-                    if clean_para:
-                        sections.append(f"<p>{html.escape(clean_para).replace(chr(10), '<br/>')}</p>")
+    page_blocks: list[str] = []
+    if not pages:
+        page_blocks.append(banner_html + "<p><em>No content extracted.</em></p>")
+    else:
+        for idx, page in enumerate(pages):
+            block = _page_sections_html(page, page.get("page_number", idx + 1))
+            if idx == 0:
+                block = banner_html + block
+            page_blocks.append(block)
 
     needs_unicode_font = _document_needs_unicode_font(pages)
     if needs_unicode_font:
-        chromium_html = _build_report_html(sections, "'Nirmala UI','Segoe UI',Arial,sans-serif")
-        if _render_html_to_pdf_via_chromium(chromium_html, pdf_path):
+        chromium_html = _build_report_html(page_blocks, "'Nirmala UI','Segoe UI',Arial,sans-serif", paginated=True)
+        if _render_html_to_pdf_via_chromium(chromium_html, pdf_path, expected_pages=len(page_blocks)):
             return pdf_path
 
     font_path = _find_unicode_font_path(prefer_non_latin=True) if needs_unicode_font else None
@@ -619,20 +884,15 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
         except Exception:
             archive = None
 
-    story_html = _build_report_html(sections, font_family, font_face_css)
-
-    story = fitz.Story(story_html, archive=archive) if archive is not None else fitz.Story(story_html)
-    writer = fitz.DocumentWriter(str(pdf_path))
+    final_doc = fitz.open()
     try:
-        mediabox = fitz.paper_rect("a4")
-        where = mediabox + (36, 36, -36, -36)
-        more = True
-        while more:
-            dev = writer.begin_page(mediabox)
-            more, _ = story.place(where)
-            story.draw(dev, None)
-            writer.end_page()
+        for page_block in page_blocks:
+            one_page_bytes = _fit_story_block_to_single_a4_pdf(
+                fitz, page_block, font_family, font_face_css, archive
+            )
+            with fitz.open(stream=one_page_bytes, filetype="pdf") as one_page_doc:
+                final_doc.insert_pdf(one_page_doc)
+        final_doc.save(str(pdf_path), deflate=True)
     finally:
-        writer.close()
-        del writer
+        final_doc.close()
     return pdf_path

@@ -45,6 +45,7 @@ py3langid==0.4.0
 minisbd==0.9.5
 sacremoses==0.1.1
 
-# Progress & CLI Utilities
+# Progress, Config & CLI Utilities
+pyyaml==6.0.2
 tqdm==4.70.1
 

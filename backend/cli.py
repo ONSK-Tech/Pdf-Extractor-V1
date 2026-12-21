@@ -19,17 +19,15 @@ from exporters import (
     write_html_outputs,
 )
 from layout_sort import to_builtin
-from marathi_ocr import (
-    OCR_ENGINE_MARATHI,
+from ocr_engines import (
+    OCR_ENGINE_INDIC,
     OCR_ENGINE_VL,
-    clear_marathi_ocr_cache,
-    get_marathi_ocr_pipeline,
     get_ocr_engine_display_name,
     normalize_ocr_engine,
 )
 from translator import get_translation_capabilities, normalize_lang_code, translate_document
 from pdf_extractor import log_ocr_event, process_pdf_safe
-from vlm_server import create_ocr_pipeline, stop_managed_llama_server
+from vlm_server import create_ocr_pipeline, indic_llama_assets_available, start_managed_llama_server, stop_managed_llama_server
 
 
 def main():
@@ -57,13 +55,42 @@ def main():
                         help="URL of a running llama-cpp-server OpenAI endpoint (e.g. http://127.0.0.1:8080/v1)")
     parser.add_argument("--llm-correct", action="store_true",
                         help="Run optional local LLM post-correction on OCR prose text (skips digital PDF pages)")
-    parser.add_argument("--ocr-engine", choices=[OCR_ENGINE_VL, OCR_ENGINE_MARATHI], default=OCR_ENGINE_VL,
-                        help="OCR engine mode: 'vl' (default PaddleOCR-VL 1.5) or 'marathi' (fast PaddleOCR lang='mr' Devanagari)")
+    parser.add_argument("--handwriting-table-assist", action="store_true", default=None,
+                        help="Re-OCR detected VL table crops with local IndicOCR (auto-enabled by default for --ocr-engine vl when assets exist)")
+    parser.add_argument("--no-handwriting-table-assist", action="store_true",
+                        help="Disable automatic IndicOCR handwriting table assist")
+    parser.add_argument("--remove-stamps", action="store_true", default=True,
+                        help="Remove colored ink stamps/seals during preprocessing and skip seal layout boxes (enabled by default)")
+    parser.add_argument("--no-remove-stamps", action="store_true",
+                        help="Disable automatic colored stamp removal and seal box filtering")
+    parser.add_argument("--ocr-engine", choices=[OCR_ENGINE_VL, OCR_ENGINE_INDIC], default=OCR_ENGINE_VL,
+                        help="OCR engine: 'vl' (default PaddleOCR-VL 1.5) or 'indic' (offline AI4Bharat IndicOCR Q8_0)")
     parser.add_argument("--translate", type=str, default=None,
                         help="Translate extracted content offline to target language code (e.g. 'en', 'pt', 'hi')")
     parser.add_argument("--source-lang", type=str, default="auto",
                         help="Source language code for --translate (default: auto)")
     args = parser.parse_args()
+
+    selected_engine = normalize_ocr_engine(args.ocr_engine)
+    if args.no_handwriting_table_assist:
+        use_table_assist = False
+    elif args.handwriting_table_assist:
+        if selected_engine != OCR_ENGINE_VL:
+            print("--handwriting-table-assist requires --ocr-engine vl.", file=sys.stderr)
+            return 2
+        if not indic_llama_assets_available():
+            print(
+                "--handwriting-table-assist requires IndicOCR GGUF weights under "
+                "backend/models/indic-ocr-GGUF/ "
+                "(IndicBlockOCR-Q8_0.gguf + mmproj-IndicBlockOCR-Q8_0.gguf).",
+                file=sys.stderr,
+            )
+            return 2
+        use_table_assist = True
+    else:
+        use_table_assist = selected_engine == OCR_ENGINE_VL and indic_llama_assets_available()
+
+    use_stamp_removal = not bool(args.no_remove_stamps)
 
     pdf_paths = []
     for p in args.pdfs:
@@ -95,10 +122,13 @@ def main():
     print(f"Found {len(pdf_paths)} file(s) for processing.")
     if args.pages:
         print(f"Selected page range filter: '{args.pages}'")
-    selected_engine = normalize_ocr_engine(args.ocr_engine)
     if args.llm_correct:
         print("Optional LLM OCR post-correction: ENABLED (skips digital PDF pages)")
-    if selected_engine == OCR_ENGINE_MARATHI:
+    if use_table_assist:
+        print("Handwriting table assist (IndicOCR): ENABLED by default")
+    if use_stamp_removal:
+        print("Colored stamp removal & seal box filtering: ENABLED by default")
+    if selected_engine == OCR_ENGINE_INDIC:
         print(f"OCR Engine mode: {get_ocr_engine_display_name(selected_engine)}")
     if args.translate:
         tgt_check = normalize_lang_code(args.translate)
@@ -112,14 +142,22 @@ def main():
             )
             return 2
         print(f"Offline translation enabled: {args.source_lang} -> {tgt_check}")
-    if selected_engine == OCR_ENGINE_MARATHI:
-        print("Initializing PaddleOCR Marathi (PP-OCRv5_server_det + devanagari_PP-OCRv5_mobile_rec on CPU)...")
+    if selected_engine == OCR_ENGINE_INDIC:
+        if not indic_llama_assets_available():
+            print(
+                "IndicOCR GGUF weights not found under backend/models/indic-ocr-GGUF/ "
+                "(IndicBlockOCR-Q8_0.gguf + mmproj-IndicBlockOCR-Q8_0.gguf).",
+                file=sys.stderr,
+            )
+            return 2
+        print("Initializing offline IndicOCR Q8_0 (AI4Bharat / Bodhan AI) via llama-server...")
     else:
         print("Initializing PaddleOCR-VL 1.5 (CPU unless configured otherwise)...")
     init_start = time.perf_counter()
     try:
-        if selected_engine == OCR_ENGINE_MARATHI:
-            global_pipeline = get_marathi_ocr_pipeline()
+        if selected_engine == OCR_ENGINE_INDIC:
+            start_managed_llama_server(concurrency=1, profile="indic")
+            global_pipeline = None
         else:
             global_pipeline = create_ocr_pipeline(
                 vl_backend=args.vl_backend,
@@ -152,6 +190,8 @@ def main():
                 pages=args.pages,
                 password=args.password,
                 enable_llm_correction=bool(args.llm_correct),
+                enable_handwriting_table_assist=use_table_assist,
+                enable_stamp_removal=use_stamp_removal,
                 ocr_engine=selected_engine,
             )
             if doc:
@@ -307,10 +347,7 @@ def main():
 
         return 0 if documents and not errors else 1
     finally:
-        if selected_engine == OCR_ENGINE_VL:
-            stop_managed_llama_server()
-        else:
-            clear_marathi_ocr_cache()
+        stop_managed_llama_server()
 
 
 if __name__ == "__main__":

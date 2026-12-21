@@ -103,19 +103,20 @@ from pdf_extractor import (
     process_pdf_safe,
     log_ocr_event,
 )
+from indic_ocr import parse_indic_markdown_to_regions, predict_indic_batch
 from llm_corrector import correct_ocr_blocks, correct_ocr_text, new_llm_stats
-from marathi_ocr import (
-    OCR_ENGINE_MARATHI,
+from ocr_engines import (
+    OCR_ENGINE_INDIC,
     OCR_ENGINE_VL,
-    clear_marathi_ocr_cache,
-    create_marathi_ocr_pipeline,
-    extract_marathi_regions,
-    get_marathi_ocr_pipeline,
     get_ocr_engine_display_name,
     get_supported_ocr_engines,
-    is_marathi_pipeline_loaded,
     normalize_ocr_engine,
-    predict_marathi_batch,
+)
+from marathi_postprocessor import (
+    correct_marathi_blocks,
+    correct_marathi_text,
+    load_marathi_dictionary,
+    normalize_devanagari_text,
 )
 from post_processor import (
     extract_numeric_tokens,
@@ -140,16 +141,16 @@ __all__ = [
     "start_managed_llama_server",
     "create_ocr_pipeline",
     "OCR_ENGINE_VL",
-    "OCR_ENGINE_MARATHI",
+    "OCR_ENGINE_INDIC",
     "normalize_ocr_engine",
     "get_ocr_engine_display_name",
     "get_supported_ocr_engines",
-    "is_marathi_pipeline_loaded",
-    "clear_marathi_ocr_cache",
-    "create_marathi_ocr_pipeline",
-    "get_marathi_ocr_pipeline",
-    "extract_marathi_regions",
-    "predict_marathi_batch",
+    "parse_indic_markdown_to_regions",
+    "predict_indic_batch",
+    "correct_marathi_blocks",
+    "correct_marathi_text",
+    "load_marathi_dictionary",
+    "normalize_devanagari_text",
     "package_version",
     "plain_text",
     "to_builtin",

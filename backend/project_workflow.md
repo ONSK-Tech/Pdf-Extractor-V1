@@ -1,12 +1,12 @@
 # Pdf-Extractor-V1 — Project Workflow & Tech Stack
 
 ## Overview
-A **Windows local PDF & image extraction workspace** (Intel CPU + Vulkan iGPU) that extracts structured text, layout regions, and tables from digital PDFs, scanned/handwritten PDFs, and document images using **PyMuPDF**, **PaddleOCR-VL 1.5** (default engine), an optional **Marathi / Devanagari fast OCR mode** (`PaddleOCR(lang="mr")` with `PP-OCRv5_server_det` + `devanagari_PP-OCRv5_mobile_rec`), optional local **Ollama LLM post-correction** (`qwen2.5:1.5b` for Latin text, `qwen3.5:4b` for Hindi/Marathi), **dual offline neural machine translation** (**CTranslate2 INT8 OPUS-MT `roa-en`** + **Argos `.argosmodel` runtime** with `py3langid` detection), and a bundled **React + Material UI + Vite** frontend.
+A **Windows local PDF & image extraction workspace** (Intel CPU + Vulkan iGPU) that extracts structured text, layout regions, and tables from digital PDFs, scanned/handwritten PDFs, and document images using **PyMuPDF**, **PaddleOCR-VL 1.5** (default engine), offline **AI4Bharat / Bodhan AI `IndicOCR Q8_0`** (`IndicBlockOCR-Q8_0.gguf` + `mmproj` via `llama-server.exe` for handwritten/typed Marathi, Hindi & English + HTML tables), a fast offline **Marathi visual-confusion dictionary corrector** (`mr_IN.dic`, ~193k words), optional local **Ollama LLM post-correction** (`qwen2.5:1.5b` for Latin text, `qwen3.5:4b` for Hindi/Marathi), **dual offline neural machine translation** (**CTranslate2 INT8 OPUS-MT `roa-en`** + **Argos `.argosmodel` runtime** with `py3langid` detection), and a bundled **React + Material UI + Vite** frontend.
 
 The project provides **three ways to run:**
-- **Web Workspace (`/workspace`)** — bundled React/Vite UI served directly by `api.py` (or Vite dev server on `http://localhost:5173`) with `OCR Engine` selector (`PaddleOCR-VL 1.5` default vs `Marathi / Devanagari OCR`), live extraction, saved-extraction reload, and post-OCR language conversion
-- **API mode (`api.py`)** — FastAPI + Uvicorn server (`start_server.bat`) with `/inspect`, `/preprocess-preview`, `/extract` (accepting `ocr_engine`), `/translate`, `/extractions`, `/languages`, `/progress/{token}`, `/downloads/{path}`, `/diagnostics/logs`, and `/feedback`
-- **CLI mode (`cli.py` / `pipeline.py`)** — batch or single-file extraction (with `--ocr-engine`, `--llm-correct`, `--translate`, and `--source-lang`) directly from PowerShell
+- **Web Workspace (`/workspace`)** — bundled React/Vite UI served directly by `api.py` (or Vite dev server on `http://localhost:5173`) with `OCR Engine` selector (`PaddleOCR-VL 1.5`, `IndicOCR Q8_0`), optional handwriting table assist, live extraction, saved-extraction reload, and post-OCR language conversion
+- **API mode (`api.py`)** — FastAPI + Uvicorn server (`start_server.bat`) with `/inspect`, `/preprocess-preview`, `/extract` (accepting `ocr_engine`: `vl` / `indic` and optional `enable_handwriting_table_assist`), `/translate`, `/extractions`, `/languages`, `/progress/{token}`, `/downloads/{path}`, `/diagnostics/logs`, and `/feedback`
+- **CLI mode (`cli.py` / `pipeline.py`)** — batch or single-file extraction (with `--ocr-engine {vl,indic}`, `--handwriting-table-assist`, `--llm-correct`, `--translate`, and `--source-lang`) directly from PowerShell
 
 ---
 
@@ -31,13 +31,13 @@ flowchart TD
     end
 
     subgraph SCANNED["Scanned / Handwritten & Image Path"]
-        B["Rasterize Page (PyMuPDF)<br/>3.0x zoom capped at 1440px / 1.45M px"]
-        B --> PREP["Image Preprocessing (pdf_to_images.py)<br/>Grayscale -> Edge trim -> Bg norm -> Deskew (±5 deg) -> Contrast -> Margin"]
+        B["Rasterize Page (PyMuPDF)<br/>3.0x zoom capped at 1440px / 1.45M pixels"]
+        B --> PREP["Adaptive Preprocessing (pdf_to_images.py)<br/>Clean pages: keep color + deskew + margin;<br/>Faint/shadowed: bg norm + soft stretch + mild CLAHE"]
         PREP --> ENG{"Selected OCR Engine<br/>(ocr_engine)"}
         ENG -- "vl (default)" --> C1["Layout Detection (CPU + MKLDNN)<br/>PP-DocLayoutV3 via PaddleX"]
         C1 --> GRP["group_adjacent_text_boxes()<br/>Merge close same-column prose blocks"]
         GRP --> VLM["VLM Recognition (PaddleOCR-VL-1.5-0.9B)<br/>Default: llama-cpp-server (Vulkan BF16)<br/>Mid-PDF auto-recovery + CPU fallback"]
-        ENG -- "marathi" --> MR["Marathi Fast OCR (marathi_ocr.py)<br/>PaddleOCR(lang='mr') on CPU + MKLDNN<br/>PP-OCRv5_server_det + devanagari_PP-OCRv5_mobile_rec"]
+        ENG -- "indic (best MR/HI/EN)" --> IND["Offline IndicOCR Q8_0 (indic_ocr.py)<br/>AI4Bharat IndicBlockOCR-Q8_0.gguf + mmproj<br/>via llama-server.exe (Vulkan + CPU fallback)"]
     end
 
     subgraph PROCESS["Post-Processing & Reflow"]
@@ -70,7 +70,7 @@ flowchart TD
     R -- No --> B
     D1 --> D
     VLM --> D
-    MR --> D
+    IND --> D
     D --> E
     E --> F
     F --> LLM
@@ -100,16 +100,18 @@ flowchart TD
 |------|-------------|---------------|
 | **1. Input & Validation** | Accepts PDFs (magic bytes, corrupt/0-page/password checks) and images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tif`, `.tiff`) via `POST /inspect` and `POST /extract`; writes uploads & intermediate page images strictly under a dedicated git-ignored temp folder using `uuid.uuid4().hex` + validated lowercase extensions (`pathlib.Path.resolve()` containment), deletes them in `try ... finally` unless `DEBUG_KEEP_TEMP=true`, and preserves sanitized display/export filenames | `PyMuPDF` (`pymupdf==2.1`) + `Pillow==12.1.0` |
 | **1b. Digital vs. Scanned Routing** | PDF pages with `>= 50` selectable characters bypass VLM via `_extract_page_via_pymupdf()` (extracting geometry-reflowed paragraphs, images, and `find_tables()` tables in 0s VLM); scanned pages and images enter OCR | `PyMuPDF` (`fitz`) |
-| **1c. Rasterization & Pixel Cap** | Scanned PDF pages render at `3.0×` zoom and images upscale up to `2000px` longest edge (within `2.5×` cap), both capped at `1440px` max edge / `1.45M` total pixels (`PADDLEOCR_MAX_PAGE_DIM` / `PADDLEOCR_MAX_PAGE_PIXELS`), with `page_batch_size = 1` for low peak RAM and fast inference | `PyMuPDF` `page.get_pixmap(Matrix(...))` |
-| **1d. Image Preprocessing** | EXIF auto-orient, `1440px`/`1.45M`-px downscale cap & alpha flattening (images), grayscale → outer edge trim → Gaussian background normalization → row-projection deskew (`±5°` Devanagari-safe cap, binarize OFF) → mild percentile contrast + white margin | `OpenCV` (`cv2==4.10.0.84`) + `NumPy==2.3.5` via `pdf_to_images.py` |
+| **1c. Rasterization & Pixel Cap** | Scanned PDF pages render at `3.0×` zoom and images upscale up to `2000px` longest edge (within `2.5×` cap), capped at `1440px`/`1.45M px` (overridable via `PADDLEOCR_MAX_PAGE_DIM` / `PADDLEOCR_MAX_PAGE_PIXELS`) | `PyMuPDF` `page.get_pixmap(Matrix(...))` |
+| **1d. Adaptive Image Preprocessing & Default Stamp Removal** | `preprocess_adaptive()` trims dark scanner frames, measures contrast & shadow unevenness, preserves sharp color (deskew `±5°` + white margin only) on clean scans so thin Devanagari *matras* are not eroded, and applies background division + soft `p1..p97` stretch + mild CLAHE (`clipLimit=1.5`) only on faint/shadowed scans. Colored stamp removal & `PP-DocLayoutV3` `seal`/`stamp`/`signature` box filtering run **by default** in the API, UI preview/extract, and CLI (HSV + CIE Lab masking protects dark neutral black text underneath; override with `--no-remove-stamps` or `enable_stamp_removal=false`) | `OpenCV` (`cv2==4.10.0.84`) + `NumPy==2.3.5` via `pdf_to_images.py` |
 | **2a. Default VLM Layout & OCR (`ocr_engine="vl"`)** | Detects text, titles, tables, figures, headers, footers (`PP-DocLayoutV3`) and groups aligned same-label text boxes; runs `PaddleOCR-VL-1.5-0.9B` (`BF16` GGUF + `mmproj`) via managed `llama-server.exe` (`-ngl 99`, `--temp 0`, `-np 1`), with mid-PDF Vulkan `ErrorDeviceLost` detection and automatic CPU (`ngl=0`) recovery | `PaddleX==3.7.2`, `llama.cpp` + `openai==3.46.0` (`vlm_server.py`) |
-| **2b. Optional Marathi / Devanagari OCR (`ocr_engine="marathi"`)** | Lazily initializes cached CPU `PaddleOCR(lang="mr")` (`PP-OCRv5_server_det` + `devanagari_PP-OCRv5_mobile_rec`), skips `llama-server`, and maps recognized line boxes/scores to standard `regions` for layout sorting, reflow & export | `PaddleOCR==3.7.0` (`marathi_ocr.py`) |
-| **3. Column & Reading Order** | Extracts normalized region metadata (`build_regions()`), clusters x-centers into 1–3 columns (`detect_columns()`), and keeps columns in separate L→R, top-to-bottom reading order (`sort_reading_order()`) | Python (`layout_sort.py`) |
+| **2b. Offline IndicOCR Q8_0 (`ocr_engine="indic"`)** | Runs AI4Bharat / Bodhan AI `IndicBlockOCR-Q8_0.gguf` (`831 MB`) + `mmproj-IndicBlockOCR-Q8_0.gguf` (`116 MB`) directly in the managed `llama-server.exe` (auto profile switching + Vulkan→CPU recovery, zero PyTorch/network); achieved `99.1%` char acc on `Marathi.pdf` P1, `86.1%` on faint P2, and clean English prose + HTML tables | `llama.cpp` + `requests==2.34.2` (`indic_ocr.py` + `vlm_server.py`) |
+| **2c. Handwriting table assist (default on for `vl`)** | Automatically runs by default when `ocr_engine="vl"` and local IndicOCR weights are installed (no separate UI toggle; disable via `--no-handwriting-table-assist` or `enable_handwriting_table_assist=false`). Crops detected scanned-page tables from the preprocessed page, upscales each crop up to `2×`, and transcribes locally with IndicOCR; candidate cells replace the initial table only when its grid can be aligned, preserving original OCR and changed-cell review metadata | `Pillow` + `indic_ocr.py` + `table_ocr_assist.py` |
+| **4b. Fast Offline Marathi Dictionary & Ligature Cleanup** | Always expands English ligatures (`ﬁ`/`ﬂ`/`ﬀ`), applies Devanagari NFC + detached-matra & `|`→`।` cleanup (`post_processor.py`), and runs conservative single-swap visual-confusion Marathi correction against local `mr_IN.dic` (~193k inflected words, `<20ms/page`, unique matches only; skips tables/figures/English/numbers; opt-out via `PADDLEOCR_MARATHI_DICT_CORRECT=0`) | `marathi_postprocessor.py` + `post_processor.py` |
+| **3. Column & Reading Order** | Extracts normalized region metadata (`build_regions()`), demotes ruled-notebook fake tables (2-column marker+prose lists like `(1)`, `1.`, `•`, `①` or 1-column stacked text without headers/`colspan`/`rowspan`) back to plain `text` points (`table_to_list_text()`), clusters x-centers into 1–3 columns (`detect_columns()`), and keeps columns in separate L→R, top-to-bottom reading order (`sort_reading_order()`) | Python (`layout_sort.py` + `indic_ocr.py`) |
 | **4. Chrome Filter & Paragraph Reflow** | Removes standalone `PAGE No.`, `DATE / /`, typed date/time stamps & `[NUMBER]` chrome; keeps the first copy of exact repeated header/footer text at page edges; preserves title/list boundaries and joins prose only when column, alignment, and a small vertical gap support continuation | Python (`layout_sort.py` + `pdf_extractor.py`) |
-| **5. OCR Post-Processing & Optional LLM** | Always runs deterministic regex cleanup on OCR prose; when `enable_llm_correction=True`, batches and shares context only across adjacent regions of the same semantic type and column. Hindi/Marathi Devanagari uses `qwen3.5:4b` by default with strict structure/fidelity guards; other unsupported non-Latin scripts remain skipped. Tables and digital-PDF pages remain excluded, and correction stats are logged to `api_events.jsonl` & `diagnostics` | `post_processor.py` + `llm_corrector.py` (`requests==2.34.2`) |
+| **5. OCR Post-Processing & Optional LLM** | Always runs deterministic regex cleanup on OCR prose; when `enable_llm_correction=True`, runs at `temperature=0.0` with a strict word-level OCR typo prompt and deterministic Damerau-Levenshtein / visual-confusion guardrail (`_apply_word_only_guardrail`) so only genuine word-level OCR mistakes (or split/merged words) are replaced while sentence structure, valid words, punctuation, line breaks, and numbers remain verbatim (whole-sentence rewrites, insertions, deletions, and punctuation merges are rejected/reverted). Batches and shares context only across adjacent regions of the same semantic type and column. Hindi/Marathi Devanagari uses `qwen3.5:4b` by default with additional structure/language guards; other unsupported non-Latin scripts remain skipped. Tables and digital-PDF pages remain excluded, and correction stats are logged to `api_events.jsonl` & `diagnostics` | `post_processor.py` + `llm_corrector.py` (`requests==2.34.2`) |
 | **5b. Optional Offline Translation** | When `--translate` / `target_language` is set (or post-OCR via `POST /translate`), auto-detects source language via `py3langid`, routes Romance (`pt/es/fr/it/ro/ca/gl`) → `en` to `opus-mt-roa-en-ct2` (CTranslate2 INT8) and other pairs/pivots to local `.argosmodel` archives on CPU; preserves `#` headings, multi-word ALL-CAPS headings, URLs/numbers, HTML figure tags, `<br/>`, and `colspan`/`rowspan` table merges | `ctranslate2==4.9.2`, `sentencepiece==0.2.0`, `py3langid==0.4.0`, `minisbd==0.9.5`, `sacremoses==0.1.1` (`translator.py`) |
 | **6. Table Parsing & Merging** | Parses HTML `<table>` / Markdown tables into 2D grids with `rowspan`/`colspan` merges and combines multi-page continuation tables | `beautifulsoup4==4.15.0` + `lxml==6.1.3` + `pandas==2.2.3` via `table_export/` |
-| **7. Exports & Telemetry** | Generates TXT, structured JSON, multi-sheet Excel (`openpyxl`), styled HTML gallery + Pillow PNGs / Playwright Chromium screenshots, API Word (`.docx` with `Nirmala UI` Complex Script fonts for Indic/non-Latin scripts) & searchable PDF (`.pdf`) reports (via Playwright Chromium DirectWrite/HarfBuzz shaping for Indic/extended-Unicode scripts, or `PyMuPDF Story`), plus per-request JSONL telemetry & quarantined failed jobs | `openpyxl==3.1.5`, `python-docx==1.2.0`, `PyMuPDF Story`, `Playwright==1.65.2`, `diagnostics.py` |
+| **7. Exports & Telemetry** | Generates TXT, structured JSON, multi-sheet Excel (`openpyxl`), styled HTML gallery + Pillow PNGs / Playwright Chromium screenshots, 1-to-1 paginated API Word (`.docx` with explicit page breaks, adaptive per-page sizing & `Nirmala UI` Complex Script fonts for Indic/non-Latin scripts) & searchable PDF (`.pdf`) reports (1 output page per input page via per-page A4 fitting or vector shrink-fit; Playwright Chromium DirectWrite/HarfBuzz shaping for Indic/extended-Unicode scripts, with `PyMuPDF Story` fallback), plus per-request JSONL telemetry & quarantined failed jobs | `openpyxl==3.1.5`, `python-docx==1.2.0`, `PyMuPDF Story`, `Playwright==1.65.2`, `diagnostics.py` |
 | **8. API & Frontend Workspace** | FastAPI + Uvicorn server with live per-page `/progress/{token}` polling, cancellable `ocr_lock` queueing (<0.5s Stop turnaround), tab-unload `sendBeacon` stop propagation, startup stale-temp workspace cleanup, `no-store` HTML cache headers, `/languages`, `/extractions`, `/translate`, `/downloads/{path}`, and bundled React 19 + MUI 7 + Vite 6 workspace at `/workspace` (with saved-extraction loader, Convert button, Original/Translated toggle, explicit LLM ON/OFF pill, and View Transitions radial dark-mode wipe) | `FastAPI==0.165.0`, `starlette==1.10.0`, `pydantic==2.14.2`, `Uvicorn==0.54.0`, `React 19.1`, `MUI 7.3`, `Vite 6.4` |
 
 ---
@@ -118,13 +120,16 @@ flowchart TD
 
 | Decision | Why |
 |----------|-----|
-| **Dual OCR Engine selector (`vl` default vs optional `marathi`)** | Keeps `PaddleOCR-VL 1.5` as default for complex tables (`HTML`/`rowspan`/`colspan` Excel), multi-column layouts, and multilingual/Portuguese documents, while offering an optional lazy-loaded `PaddleOCR(lang="mr")` mode (`marathi_ocr.py`) that delivers faster CPU speed and higher Devanagari character accuracy on scanned/handwritten Marathi without starting `llama-server` |
+| **Dual OCR Engine selector (`vl` default vs optional `indic`)** | Keeps `PaddleOCR-VL 1.5` as default for complex tables (`HTML`/`rowspan`/`colspan` Excel), multi-column layouts, and multilingual/Portuguese documents, while offering offline AI4Bharat `IndicOCR Q8_0` for Marathi, Hindi, and English recognition |
+| **Default handwriting table cross-check (`vl`)** | Enabled automatically by default for `ocr_engine="vl"` when IndicOCR assets exist (no separate UI toggle); uses IndicOCR only on detected scanned table crops, retains the original grid, and highlights cells where the second pass differs (opt out via CLI `--no-handwriting-table-assist` or API `enable_handwriting_table_assist=false`) |
 | **Managed `llama-cpp-server` (`ngl=99`, `-np 1`) + auto recovery** | Accelerates model init and inference on Intel Vulkan iGPU while preventing concurrent slot timeouts; mid-PDF `ErrorDeviceLost` triggers clean restart and `ngl=0` CPU fallback so large 20–40+ page PDFs still finish |
 | **Hybrid PyMuPDF fast-path + line geometry reflow** | Digital PDFs skip VLM OCR (`0s` VLM) and use exact bounding boxes to separate wrapped lines from real paragraph gaps |
 | **Page-chrome/date-time cleanup & paragraph reflow** | Removes repetitive notebook headers (`PAGE No.`, `DATE / /`), exact repeated edge headers/footers after their first occurrence, and margin timestamps while joining accidental mid-sentence breaks without touching real dates in body prose or tables |
 | **Always-on regex OCR cleanup + batched optional LLM (`OFF` by default)** | `post_processor.py` runs regex cleanup on prose; optional LLM correction uses `qwen2.5:1.5b` for Latin and `qwen3.5:4b` for Hindi/Marathi Devanagari, with language-specific prompts and stricter structure-preservation checks for Devanagari. Other unsupported non-Latin scripts remain skipped; tables are never rewritten, and the UI displays an explicit `ON`/`OFF` pill |
 | **Dual offline translation (`CTranslate2 INT8` + `.argosmodel`, no `torch`/`stanza`)** | Delivers fast CPU translation (`pt/es/fr/it/ro -> en` specialist + `en<->pt`/`en<->hi` Argos packs & 1-hop pivots) without PyTorch DLL bloat, imports `ctranslate2` before `paddle` for Windows OpenMP safety, caches original OCR cleanly in `extraction_NNN/`, and writes converted deliverables under `translations/<lang>/` |
 | **Unicode font shaping for non-Latin Word/PDF/PNG exports** | Binds `Nirmala UI` Complex Script fonts (`w:cs`) in `.docx`, routes extended-Unicode PDF reports through Playwright Chromium `page.pdf()` (HarfBuzz/DirectWrite shaping + valid ToUnicode maps, falling back to `PyMuPDF Story` with `Nirmala.ttc`), and uses `Nirmala.ttc` in `Pillow` PNGs so Indic/Hindi exports render and copy cleanly without missing `□` glyphs |
+| **Default colored stamp removal & seal filtering** | Enabled automatically by default in the UI preview/extract, API, and CLI (`remove_colored_stamps()` HSV + CIE Lab saturation masking strips red/blue/green/purple/orange ink stamps while preserving dark neutral black text underneath, and filters `PP-DocLayoutV3` `seal`/`stamp`/`signature` boxes before VLM OCR; no separate UI toggle; opt out via CLI `--no-remove-stamps` or API `enable_stamp_removal=false`) |
+| **1-to-1 output page pagination** | Every input page starts on its own page in both `.docx` (explicit page breaks + adaptive per-page font/spacing) and `.pdf` (per-page A4 Story fitting with searchable vector shrink-fit fallback, plus Chromium `.report-page` zoom-fit for Indic scripts) |
 | **Sequential `outputs/extraction_NNN/` folders** | Each API/CLI extraction allocates an isolated numbered folder so prior results are never overwritten |
 | **Bundled React UI at `/workspace`** | Building `frontend/dist` (with `sourcemap: false`) lets FastAPI serve both the web workspace and backend API from a single `http://127.0.0.1:8000` server (with no Node process required at runtime) |
 
@@ -148,20 +153,25 @@ Pdf-Extractor-V1/
 │       └── styles.css                 ← Responsive workspace layout
 └── backend/
     ├── pipeline.py                    ← Backwards-compatible facade re-exporting all core modules
-    ├── vlm_server.py                  ← Managed llama.cpp Vulkan server lifecycle, health & GPU->CPU recovery
-    ├── marathi_ocr.py                 ← Lazy-loaded PaddleOCR(lang="mr") engine & line-to-region adapter
-    ├── layout_sort.py                 ← Region normalization, column sort, chrome filter & paragraph reflow
+    ├── vlm_server.py                  ← Managed llama.cpp Vulkan server lifecycle (`vl` & `indic` profiles), health & GPU->CPU recovery
+    ├── indic_ocr.py                   ← Offline AI4Bharat IndicOCR Q8_0 llama-server client & Markdown/HTML table parser
+    ├── ocr_engines.py                 ← Registry and aliases for supported OCR engines (`vl` / `indic`)
+    ├── table_ocr_assist.py            ← Shape-safe table candidate alignment and original-cell review metadata
+    ├── marathi_postprocessor.py       ← Offline Marathi Hunspell visual-confusion corrector (`mr_IN.dic`, <20ms/page)
+    ├── layout_sort.py                 ← Region normalization, fake list-table demotion, optional seal filter, column sort, chrome filter & paragraph reflow
     ├── post_processor.py              ← Deterministic OCR regex cleanup, numeric/ratio fidelity validator & repair coordinator
-    ├── llm_corrector.py               ← Optional local OpenAI-compatible LLM OCR post-correction
+    ├── llm_corrector.py               ← Optional local OpenAI-compatible word-level LLM OCR typo correction & rewrite guardrails
     ├── translator.py                  ← Offline CTranslate2 (OPUS-MT roa-en INT8 + Argos) translation & py3langid detection
     ├── setup_translation_models.py    ← One-time downloader/converter for OPUS-MT, Argos pairs & MiniSBD models
-    ├── exporters.py                   ← TXT, JSON, HTML gallery, PNGs, Playwright, Excel, DOCX & Unicode PDF exporters
+    ├── exporters.py                   ← TXT, JSON, HTML gallery, PNGs, Playwright, Excel & 1-to-1 paginated DOCX / Unicode PDF exporters
     ├── pdf_extractor.py               ← PDF/image validation, PyMuPDF digital bypass & OCR orchestration
     ├── diagnostics.py                 ← Sequential extraction_NNN allocator, JSONL telemetry, quality & quarantine
     ├── cli.py                         ← CLI entrypoint (`python cli.py` / `python pipeline.py`)
     ├── api.py                         ← FastAPI server (/workspace, /health, /languages, /extractions, /inspect, /extract, /translate, /downloads)
-    ├── pdf_to_images.py               ← Image preprocessing (grayscale, denoise, CLAHE, deskew)
-    ├── start_server.bat               ← One-click Windows API server launcher
+    ├── pdf_to_images.py               ← Adaptive image preprocessing (frame crop, shadow norm, CLAHE, deskew) & optional colored stamp removal
+    ├── start_server.bat               ← One-click Windows API server launcher (local-only)
+    ├── start_server_public.bat        ← One-click Windows launcher with temporary Cloudflare Tunnel
+    ├── start_public.py                ← Stdlib helper pairing api.py with cloudflared & printing Public URL
     ├── requirements.txt               ← Pinned Python dependencies
     ├── project_workflow.md            ← This file
     ├── README.md                      ← Setup & usage documentation
@@ -179,6 +189,14 @@ Pdf-Extractor-V1/
     │   │   ├── PaddleOCR-VL-1.5.gguf
     │   │   ├── PaddleOCR-VL-1.5-mmproj.gguf
     │   │   └── chat_template.jinja
+    │   ├── indic-ocr-GGUF/            ← AI4Bharat / Bodhan AI IndicOCR GGUF weights (offline Marathi, Hindi & English)
+    │   │   ├── IndicBlockOCR-Q8_0.gguf
+    │   │   ├── mmproj-IndicBlockOCR-Q8_0.gguf
+    │   │   ├── idp_contract.py
+    │   │   └── chat_template.jinja
+    │   ├── marathi_dict/              ← Open-source Marathi Hunspell wordlist (`mr_IN.dic`, ~193k words)
+    │   │   ├── mr_IN.dic
+    │   │   └── mr_IN.aff
     │   ├── translation/
     │   │   └── opus-mt-roa-en-ct2/    ← CTranslate2 INT8 model (pt/es/fr/it/ro/ca/gl -> en)
     │   ├── argos_packages/            ← Extracted .argosmodel packs (pt<->en, en<->hi, ...)
@@ -189,12 +207,13 @@ Pdf-Extractor-V1/
     ├── run_ocr.py                     ← Standalone Word (.docx) export script
     ├── tests/                         ← Automated test suites
     │   ├── test_api.py                ← Live HTTP test script for api.py
-    │   ├── test_marathi_ocr.py        ← Optional Marathi/Devanagari OCR routing, API, CLI & export tests
-    │   ├── test_image_preprocessing.py ← Preprocessing, Devanagari skew cap & low-res upscale tests
-    │   ├── test_llm_corrector.py      ← Devanagari/Latin LLM prompt, Ollama Qwen3.5 & structure guard tests
+    │   ├── test_indic_ocr.py          ← IndicOCR Q8_0, adaptive preprocessing & Marathi dictionary post-proc tests
+    │   ├── test_table_ocr_assist.py   ← Table candidate shape alignment and review-metadata tests
+    │   ├── test_image_preprocessing.py ← Preprocessing, Devanagari skew cap, upscale, colored stamp removal & seal filter tests (pytest)
+    │   ├── test_llm_corrector.py      ← Devanagari/Latin LLM prompt, Ollama Qwen3.5, structure & word-only guardrail tests
     │   ├── test_post_processor.py     ← Regex cleanup, numeric/ratio fidelity, table safety, offline fallback & Devanagari export tests
     │   ├── test_translation.py        ← Offline dual translation, table & /translate API suite
-    │   ├── test_diagnostics.py        ← Observability, recovery, image, LLM & paragraph reflow suite
+    │   ├── test_diagnostics.py        ← Observability, recovery, image, LLM, list-table demotion, 1-to-1 pagination & paragraph reflow suite
     │   ├── test_robustness.py         ← Corrupt, 0-page, encrypted & page-range tests
     │   ├── test_html_parser.py        ← Unit tests for table_export.html_parser
     │   ├── test_table_merger.py       ← Unit tests for table_export.table_merger
@@ -247,8 +266,13 @@ Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process
 python cli.py sample_pdfs\sample3.pdf
 python cli.py scan_note.png
 
-# Optional Marathi / Devanagari fast OCR mode (keeps PaddleOCR-VL 1.5 as default)
-python cli.py marathi_scan.pdf --ocr-engine marathi
+# Best offline accuracy for handwritten/typed Marathi, Hindi & English (+ HTML tables)
+python cli.py Marathi.pdf --ocr-engine indic
+python cli.py english_scan.pdf --ocr-engine indic
+
+# Handwriting table assist & colored stamp removal are ON by default for --ocr-engine vl (disable explicitly if needed)
+python cli.py tables.pdf --ocr-engine vl
+python cli.py blue_pen_notes.pdf --no-remove-stamps --no-handwriting-table-assist
 
 # With optional local LLM OCR post-correction (requires Ollama running)
 python cli.py scan.pdf --llm-correct
@@ -280,6 +304,8 @@ python cli.py paper.pdf --out outputs\my_output.json --no-excel
 | `PADDLEOCR_LLAMA_PORT` | `8080` | Preferred local port for managed `llama-server.exe` |
 | `PADDLEOCR_LLAMA_NGL` | `99` | GPU layers offloaded via Vulkan (`0` = CPU-only in `llama.cpp`) |
 | `PADDLEOCR_CPU_THREADS` | auto (`4`–`6`) | CPU thread count for PaddlePaddle / `llama-server` |
+| `PADDLEOCR_MARATHI_DICT_CORRECT` | `1` | Set to `0` to disable offline Marathi dictionary visual-confusion correction |
+| `MR_DICT_PATH` | `backend/models/marathi_dict/mr_IN.dic` | Override path to local Marathi `.dic` wordlist |
 | `PADDLEOCR_SAVE_FAILED_PDFS` | `1` | Copy failing uploads into `outputs/failed_jobs/<request_id>/` for replay |
 | `PADDLEOCR_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins for deployed frontend |
 | `LLM_CORRECTOR_URL` | `http://localhost:11434/v1/chat/completions` | Local/remote OpenAI-compatible endpoint; local Qwen3.5 correction uses Ollama `/api/chat` with thinking disabled |
@@ -297,6 +323,8 @@ python cli.py paper.pdf --out outputs\my_output.json --no-excel
 ```powershell
 # Backend API + bundled React workspace (http://127.0.0.1:8000/workspace)
 .\start_server.bat
+# Or with temporary public Cloudflare Tunnel URL printed alongside Frontend UI:
+.\start_server_public.bat
 # Or: .\venv\Scripts\python.exe api.py
 
 # Optional frontend development mode / rebuilding frontend/dist
@@ -314,9 +342,10 @@ npm run build    # Updates frontend/dist served at /workspace
 | `GET` | `http://127.0.0.1:8000/extractions` | List recent saved `extraction_NNN` folders with filenames, page counts, and existing translations |
 | `GET` | `http://127.0.0.1:8000/extractions/{id}` | Load a previously extracted document (`structured_output.json`) and its original downloads without re-running OCR |
 | `POST` | `http://127.0.0.1:8000/inspect` | Preflight PDF/image check returning `page_count`, `password_protected`, and `file_type` |
+| `POST` | `http://127.0.0.1:8000/preprocess-preview` | Preview preprocessed pages before OCR (optional `password` and `enable_stamp_removal`) |
 | `GET` | `http://127.0.0.1:8000/progress/{token}` | Live per-page extraction/translation progress & fraction for active uploads |
 | `POST` | `http://127.0.0.1:8000/progress/{token}/stop` | Request cancellation of an active upload extraction |
-| `POST` | `http://127.0.0.1:8000/extract` | Upload PDF or image + optional `password`, `progress_token`, `ocr_engine` (`vl` / `marathi`), `enable_llm_correction`, `target_language`, and `source_language` |
+| `POST` | `http://127.0.0.1:8000/extract` | Upload PDF or image + optional `password`, `progress_token`, `ocr_engine` (`vl` / `indic`), `enable_handwriting_table_assist`, `enable_stamp_removal`, `enable_llm_correction`, `target_language`, and `source_language` |
 | `POST` | `http://127.0.0.1:8000/translate` | Translate a saved `extraction_NNN` offline into `target_language` (`{"extraction_id", "target_language", "source_language"}`) and write translated exports |
 | `GET` | `http://127.0.0.1:8000/downloads/{path}` | Download Word (`.docx`), PDF (`.pdf`), TXT, JSON, Excel, PNG, or HTML gallery ZIP exports (including `translations/<lang>/...`) |
 | `GET` | `http://127.0.0.1:8000/diagnostics/logs` | View structured API events, `ocr_errors.log`, `llama_server.log` tail, feedback & quarantined jobs |
@@ -325,16 +354,18 @@ npm run build    # Updates frontend/dist served at /workspace
 
 ### Tests & Utilities (from `backend/`)
 ```powershell
-python tests\test_marathi_ocr.py
+
+python tests\test_indic_ocr.py
 python tests\test_translation.py
 python tests\test_diagnostics.py
-python tests\test_image_preprocessing.py
+pytest tests\test_image_preprocessing.py
 python tests\test_llm_corrector.py
 python tests\test_post_processor.py
 python tests\test_robustness.py
 python tests\test_html_parser.py
 python tests\test_table_merger.py
 python tests\test_excel_exporter.py
+python tests\test_table_ocr_assist.py
 python tests\test_api.py sample_pdfs\sample3.pdf --save
 python batch_test.py
 ```
@@ -350,8 +381,8 @@ Each extraction creates a sequential folder (`extraction_001/`, `extraction_002/
 | `extraction_NNN/extracted_text.txt` | CLI + API | Human-readable plain text in reading order with timings |
 | `outputs/extracted_text.txt` | CLI + API | Convenience mirror of the latest run's extracted text |
 | `extraction_NNN/structured_output.json` | CLI + API | Full structured extraction with layout, regions, and timings |
-| `extraction_NNN/<name>_extracted.docx` | API | Formatted Word report with headings, paragraphs & tables |
-| `extraction_NNN/<name>_extracted.pdf` | API | Searchable PDF report rendered via PyMuPDF `Story` |
+| `extraction_NNN/<name>_extracted.docx` | API | Formatted Word report (1 Word page per input page via explicit page breaks & per-page adaptive sizing) |
+| `extraction_NNN/<name>_extracted.pdf` | API | Searchable PDF report (1 PDF page per input page via per-page A4 fitting; Playwright Chromium DirectWrite/HarfBuzz for Unicode/Indic scripts, with PyMuPDF `Story` fallback) |
 | `extraction_NNN/<name>_table_html.zip` | API | Zipped HTML gallery + PNG table renders (when tables > 0) |
 | `extraction_NNN/before_after_comparison.txt` | CLI | Model's raw region order vs column-aware reading order |
 | `extraction_NNN/table_html/index.html` | CLI + API | HTML gallery of all extracted tables |

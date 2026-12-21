@@ -174,13 +174,133 @@ def get_result_payload(result):
     return data if isinstance(data, dict) else {}
 
 
-def build_regions(payload):
+_LIST_MARKER_CELL_RE = re.compile(
+    r"^(?:[•·▪◦●►\-*]|[①-⑳]|\([0-9a-zA-Z\u0966-\u096F]{1,3}\)|[0-9a-zA-Z\u0966-\u096F]{1,3}[.)])$"
+)
+_NUMERIC_LIKE_CELL_RE = re.compile(r"^[\s$€£₹¥+\-.,:/%\d]+$")
+_HTML_SPAN_ATTR_RE = re.compile(r"\b(?:colspan|rowspan)\s*=", re.IGNORECASE)
+_HTML_THEAD_RE = re.compile(r"<thead\b", re.IGNORECASE)
+_HTML_FIRST_ROW_TH_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
+_HTML_TH_CELL_RE = re.compile(r"<th\b[^>]*>(.*?)</th>", re.IGNORECASE | re.DOTALL)
+
+
+def _has_explicit_table_header(table_html: str) -> bool:
+    if not table_html:
+        return False
+    if _HTML_THEAD_RE.search(table_html):
+        return True
+    first_tr = _HTML_FIRST_ROW_TH_RE.search(table_html)
+    if not first_tr:
+        return False
+    th_cells = [
+        re.sub(r"<[^>]+>", "", raw).strip()
+        for raw in _HTML_TH_CELL_RE.findall(first_tr.group(1))
+    ]
+    return sum(1 for cell in th_cells if cell) >= 2
+
+
+def table_to_list_text(table_html: str, table_data) -> str | None:
+    """Convert ruled-paper/list misclassifications back into plain bulleted/numbered text.
+
+    Only demotes tables when there are no merged cells (`colspan`/`rowspan`), no explicit
+    `<thead>`/`<th>` multi-column header, and the extracted grid is clearly either:
+    - A 2-column marker + prose list (col 0 has only markers like `(1)`, `1.`, `•`, `①`), or
+    - A 1-column stack of >= 3 non-numeric text lines.
+    """
+    if not isinstance(table_data, (list, tuple)) or not table_data:
+        return None
+    html_str = str(table_html or "")
+    if _HTML_SPAN_ATTR_RE.search(html_str) or _has_explicit_table_header(html_str):
+        return None
+
+    non_empty_rows = []
+    max_used_col = -1
+    for row in table_data:
+        if not isinstance(row, (list, tuple)):
+            continue
+        cleaned_row = [str(cell or "").strip() for cell in row]
+        row_used = [idx for idx, cell in enumerate(cleaned_row) if cell]
+        if not row_used:
+            continue
+        non_empty_rows.append(cleaned_row)
+        if row_used[-1] > max_used_col:
+            max_used_col = row_used[-1]
+
+    if len(non_empty_rows) < 2 or max_used_col < 0:
+        return None
+
+    num_cols = max_used_col + 1
+    if num_cols > 2:
+        return None
+
+    norm_rows = [
+        row[:num_cols] + [""] * max(0, num_cols - len(row))
+        for row in non_empty_rows
+    ]
+
+    if num_cols == 1:
+        cells = [r[0] for r in norm_rows if r[0]]
+        if len(cells) < 3:
+            return None
+        numeric_count = sum(1 for c in cells if _NUMERIC_LIKE_CELL_RE.match(c))
+        if (numeric_count / len(cells)) >= 0.50:
+            return None
+        lines: list[str] = []
+        for idx, cell in enumerate(cells):
+            if idx > 0 and not _LIST_MARKER_CELL_RE.match(cell.split()[0]):
+                lines.append("")
+            lines.append(cell)
+        return "\n".join(lines).strip()
+
+    # num_cols == 2: ruled-notebook marker + prose list (`["(1)", "Google Gemini API..."]`)
+    col0_nonempty = [r[0] for r in norm_rows if r[0]]
+    col1_nonempty = [r[1] for r in norm_rows if r[1]]
+    if len(col0_nonempty) < 2 or len(col1_nonempty) < 2:
+        return None
+    if not all(_LIST_MARKER_CELL_RE.match(c) for c in col0_nonempty):
+        return None
+    # Keep real numeric/currency 2-column tables untouched.
+    numeric_col1 = sum(1 for c in col1_nonempty if _NUMERIC_LIKE_CELL_RE.match(c))
+    if (numeric_col1 / len(col1_nonempty)) >= 0.50:
+        return None
+    if max(len(c) for c in col1_nonempty) < 8:
+        return None
+
+    # Require most marker rows to actually carry item text on the same row.
+    paired_markers = sum(1 for c0, c1 in norm_rows if c0 and c1)
+    if paired_markers < max(2, len(col0_nonempty) - 1):
+        return None
+
+    out_lines: list[str] = []
+    prev_had_marker = False
+    for c0, c1 in norm_rows:
+        if c0 and c1:
+            out_lines.append(f"{c0} {c1}")
+            prev_had_marker = True
+        else:
+            solo = c0 or c1
+            # Put a blank line before an un-numbered section label (e.g. `(free)`) after list items
+            # so paragraph reflow keeps it separate from the previous bullet.
+            if out_lines and not c0 and prev_had_marker:
+                out_lines.append("")
+            out_lines.append(solo)
+            prev_had_marker = bool(c0)
+    return "\n".join(out_lines).strip()
+
+
+_SEAL_LIKE_LABELS = frozenset({"seal", "stamp", "signature"})
+
+
+def build_regions(payload, exclude_seal_regions: bool = False):
     regions = []
     parsing = payload.get("parsing_res_list") or []
     for idx, block in enumerate(parsing):
         if not isinstance(block, dict):
             continue
-        label = normalize_label(block.get("block_label") or block.get("label"))
+        raw_label = str(block.get("block_label") or block.get("label") or "").strip().lower().replace("-", "_").replace(" ", "_")
+        label = normalize_label(raw_label)
+        if exclude_seal_regions and (raw_label in _SEAL_LIKE_LABELS or label in _SEAL_LIKE_LABELS):
+            continue
         content = plain_text(block.get("block_content") or block.get("content"))
         bbox = to_builtin(block.get("block_bbox") or block.get("bbox"))
         region = {
@@ -192,8 +312,13 @@ def build_regions(payload):
         }
         if label == "table":
             table_html, table_data = table_representation(content)
-            region["table_html"] = table_html
-            region["table_data"] = table_data
+            list_text = table_to_list_text(table_html, table_data)
+            if list_text:
+                region["type"] = "text"
+                region["content"] = list_text
+            else:
+                region["table_html"] = table_html
+                region["table_data"] = table_data
         regions.append(region)
 
     if not regions:
@@ -202,10 +327,14 @@ def build_regions(payload):
         for idx, box in enumerate(boxes):
             if not isinstance(box, dict):
                 continue
+            raw_box_label = str(box.get("label") or "").strip().lower().replace("-", "_").replace(" ", "_")
+            box_label = normalize_label(raw_box_label)
+            if exclude_seal_regions and (raw_box_label in _SEAL_LIKE_LABELS or box_label in _SEAL_LIKE_LABELS):
+                continue
             regions.append({
                 "region_id": idx,
                 "order": idx,
-                "type": normalize_label(box.get("label")),
+                "type": box_label,
                 "bbox": to_builtin(box.get("coordinate") or box.get("bbox")),
                 "content": "",
             })

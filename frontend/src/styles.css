@@ -195,6 +195,9 @@ body { min-width: 320px; }
 .table-scroll th, .table-scroll td { padding: 8px 10px; border: 1px solid var(--border-subtle); text-align: left; min-width: 75px; }
 .table-scroll th { background: var(--surface-table-th); }
 .table-scroll tr:nth-child(even) { background: var(--surface-table-even); }
+.table-scroll .ocr-cell-review { background: var(--surface-progress-stop); outline: 1px solid var(--border-progress-stop); }
+.ocr-table-review { margin-top: 10px; font-size: 12px; }
+.ocr-table-review summary { color: var(--accent-text); cursor: pointer; margin-bottom: 6px; }
 .empty-pane, .copy-message { color: var(--text-secondary); padding: 12px; font-size: 13px; }
 .export-list { padding-top: 12px; display: grid; gap: 6px; }
 .export-row { border: 1px solid var(--border-subtle); }

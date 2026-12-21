@@ -48,10 +48,11 @@ export async function inspectPdf(file, signal) {
   return data;
 }
 
-export async function preprocessPreview(file, password, signal) {
+export async function preprocessPreview(file, password, signal, options = {}) {
   const body = new FormData();
   body.set('file', file);
   if (password) body.set('password', password);
+  body.set('enable_stamp_removal', String(options?.enableStampRemoval !== false));
   let response;
   try {
     response = await fetch(apiUrl('/preprocess-preview'), { method: 'POST', body, signal });
@@ -71,6 +72,8 @@ export async function extractPdf(file, password, onProgress, stopSignal, options
   body.set('file', file);
   if (password) body.set('password', password);
   body.set('enable_llm_correction', String(Boolean(options?.enableLlmCorrection)));
+  body.set('enable_handwriting_table_assist', String(Boolean(options?.enableHandwritingTableAssist)));
+  body.set('enable_stamp_removal', String(options?.enableStampRemoval !== false));
   body.set('ocr_engine', String(options?.ocrEngine || 'vl'));
   if (options?.targetLanguage) {
     body.set('target_language', String(options.targetLanguage));
