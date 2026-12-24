@@ -46,6 +46,7 @@ _MANAGED_LLAMA_LOG_PATH: Path | None = None
 _ACTIVE_VL_BACKEND: str = "native"
 _ACTIVE_SERVER_PROFILE: str = "vl"
 _CONFIGURED_VL_SERVER_URL: str | None = None
+_ATEXIT_REGISTERED: bool = False
 
 
 def get_active_vl_backend() -> str:
@@ -226,7 +227,7 @@ def start_managed_llama_server(
     """Start local llama-server (Vulkan iGPU + CPU) for `'vl'` or `'indic'` profile and return /v1 URL."""
     global _MANAGED_LLAMA_PROC, _MANAGED_LLAMA_URL, _MANAGED_LLAMA_PORT
     global _MANAGED_LLAMA_CONCURRENCY, _MANAGED_LLAMA_GPU_LAYERS, _MANAGED_LLAMA_LOG_PATH
-    global _ACTIVE_SERVER_PROFILE
+    global _ACTIVE_SERVER_PROFILE, _ATEXIT_REGISTERED
 
     target_profile = (profile or "vl").strip().lower()
     if target_profile not in ("vl", "indic"):
@@ -274,7 +275,12 @@ def start_managed_llama_server(
     port = _pick_llama_port(target_preferred_port)
     ngl = str(gpu_layers if gpu_layers is not None else os.environ.get("PADDLEOCR_LLAMA_NGL", "99"))
     n_slots = max(1, int(concurrency))
-    ctx_size = max(4096, 4096 * n_slots)
+    raw_ctx = os.environ.get("PADDLEOCR_LLAMA_CTX_SIZE", "").strip()
+    try:
+        per_slot_ctx = max(4096, int(raw_ctx)) if raw_ctx else 8192
+    except ValueError:
+        per_slot_ctx = 8192
+    ctx_size = max(per_slot_ctx, per_slot_ctx * n_slots)
     threads = _optimal_cpu_threads()
 
     _MANAGED_LLAMA_CONCURRENCY = n_slots
@@ -287,6 +293,9 @@ def start_managed_llama_server(
     _rotate_llama_log_if_large(log_path)
     _MANAGED_LLAMA_LOG_PATH = log_path
 
+    repeat_penalty = os.environ.get("PADDLEOCR_LLAMA_REPEAT_PENALTY", "1.05").strip() or "1.05"
+    dry_multiplier = os.environ.get("PADDLEOCR_LLAMA_DRY_MULTIPLIER", "0.35").strip() or "0.35"
+
     cmd = [
         str(_DEFAULT_LLAMA_SERVER_EXE),
         "-m", str(model_path),
@@ -294,6 +303,12 @@ def start_managed_llama_server(
         "--host", "127.0.0.1",
         "--port", str(port),
         "--temp", "0",
+        "--repeat-penalty", repeat_penalty,
+        "--repeat-last-n", "128",
+        "--dry-multiplier", dry_multiplier,
+        "--dry-base", "1.75",
+        "--dry-allowed-length", "5",
+        "--dry-penalty-last-n", "256",
         "-ngl", ngl,
         "-c", str(ctx_size),
         "-np", str(n_slots),
@@ -319,7 +334,9 @@ def start_managed_llama_server(
     _MANAGED_LLAMA_PROC = proc
     server_url = f"http://127.0.0.1:{port}/v1"
     _MANAGED_LLAMA_URL = server_url
-    atexit.register(stop_managed_llama_server)
+    if not _ATEXIT_REGISTERED:
+        atexit.register(stop_managed_llama_server)
+        _ATEXIT_REGISTERED = True
 
     deadline = time.perf_counter() + startup_timeout
     while time.perf_counter() < deadline:

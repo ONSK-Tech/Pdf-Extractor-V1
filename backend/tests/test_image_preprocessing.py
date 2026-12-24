@@ -19,6 +19,7 @@ from layout_sort import build_regions
 from pdf_to_images import (
     DEVANAGARI_RESOLUTION_SCALES,
     build_resolution_variants,
+    detect_degraded_archival_form,
     preprocess,
     preprocess_adaptive,
     remove_colored_stamps,
@@ -177,11 +178,50 @@ def test_preprocess_adaptive_remove_stamps_keeps_clean_color_and_strips_stamp():
 
     assert info["stamp_removal_applied"] is True
     assert info["stamps_removed_pixels"] > 500
+    assert info["stamp_scope"] == "seals_only"
     assert out.ndim == 3
     assert info["strategy"] == "clean_color"
     # Stamp region pixels no longer stay bright red
     red_pixels = (out[:, :, 2].astype(np.int16) - out[:, :, 0].astype(np.int16)) > 80
     assert int(red_pixels.sum()) == 0
+
+
+def test_seals_only_default_protects_blue_pen_handwriting_page():
+    # Simulated blue-pen handwritten document page (must NOT be erased by default preprocess_adaptive)
+    img = np.full((700, 540, 3), 248, dtype=np.uint8)
+    for y in range(80, 560, 48):
+        cv2.putText(img, "Quarterly Operating Review text", (40, y), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (165, 95, 70), 2)
+    cv2.line(img, (210, 460), (210, 620), (160, 95, 75), 2)
+    cv2.line(img, (40, 500), (500, 500), (160, 95, 75), 2)
+
+    out, info = preprocess_adaptive(img, preserve_color=True, remove_stamps=True)
+    assert info["stamp_scope"] == "seals_only"
+    assert info["stamps_removed_pixels"] == 0, f"Blue-pen handwriting was erased: {info}"
+    # Verify body text and table lines stayed dark & readable (not wiped to white paper)
+    gray_out = out if out.ndim == 2 else cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+    assert int((gray_out < 140).sum()) > 5000
+
+
+def test_full_scope_removes_rectangular_stamp_and_handwritten_numbers_inside_it():
+    img = np.full((600, 500, 3), 255, dtype=np.uint8)
+    # Rectangular purple inward stamp with BOTH blue & dark-neutral handwritten text inside it
+    cv2.rectangle(img, (120, 20), (320, 100), (165, 85, 160), thickness=2)
+    cv2.putText(img, "Inward No:", (135, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (165, 85, 160), 2)
+    cv2.putText(img, "12640", (225, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (30, 30, 30), 2)
+    cv2.putText(img, "10/12/26", (155, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (190, 80, 45), 2)
+    # Black body text outside stamp (must remain sharp & untouched)
+    cv2.putText(img, "PROCEEDINGS SHEET", (100, 220), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (20, 20, 20), 2)
+
+    cleaned, info = remove_colored_stamps(img, scope="full")
+
+    assert info["stamp_scope"] == "full"
+    assert info["stamps_removed_pixels"] > 10000
+    # Stamp interior (including dark neutral '12640' written inside the stamp) is wiped pure white
+    stamp_roi = cleaned[25:95, 125:315]
+    assert int((stamp_roi.min(axis=2) < 180).sum()) == 0
+    # Black body text outside the stamp remains crisp and dark
+    body_roi = cleaned[190:235, 95:420]
+    assert int((body_roi.max(axis=2) < 60).sum()) > 500
 
 
 def test_seal_stamp_signature_boxes_are_filtered_only_when_enabled():
@@ -206,3 +246,70 @@ def test_seal_stamp_signature_boxes_are_filtered_only_when_enabled():
     assert len(kept_default) == 3
     assert len(kept_filtered) == 1
     assert kept_filtered[0]["content"] == "Body paragraph."
+
+
+def test_seals_only_keeps_blue_pen_notes_and_rectangular_inward_stamp():
+    img = np.full((600, 450, 3), 255, dtype=np.uint8)
+    # Circular blue rubber seal (should be removed)
+    cv2.circle(img, (80, 320), 55, (215, 95, 50), thickness=6)
+    cv2.circle(img, (80, 320), 32, (215, 95, 50), thickness=5)
+    cv2.circle(img, (80, 320), 14, (215, 95, 50), thickness=-1)
+    # Small blue-pen routing note (must be preserved)
+    cv2.putText(img, "Dir/Admin", (300, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (210, 80, 40), 2)
+    # Thin rectangular purple inward stamp with blue handwritten number (must be preserved)
+    cv2.rectangle(img, (150, 20), (310, 85), (175, 85, 165), thickness=1)
+    cv2.putText(img, "12640", (190, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (205, 85, 45), 2)
+
+    cleaned, info = remove_colored_stamps(img, scope="seals_only")
+
+    assert info["stamp_scope"] == "seals_only"
+    assert info["stamps_removed_pixels"] > 800
+    # Circular seal center & ring removed
+    assert int(cleaned[320, 80].min()) >= 245
+    assert int(cleaned[265, 80].min()) >= 245
+    # Blue-pen note & inward stamp number remain untouched
+    dir_roi = cleaned[50:82, 295:420]
+    inward_roi = cleaned[42:68, 185:265]
+    assert int((dir_roi[:, :, 0].astype(np.int16) - dir_roi[:, :, 2].astype(np.int16) > 80).sum()) > 100
+    assert int((inward_roi[:, :, 0].astype(np.int16) - inward_roi[:, :, 2].astype(np.int16) > 80).sum()) > 100
+
+
+def test_archival_form_triggers_only_on_degraded_lined_or_taped_pages():
+    # Clean handwritten-like page (no column lines, no tape) must NOT trigger archival_form
+    clean_page = np.full((700, 500, 3), 255, dtype=np.uint8)
+    cv2.putText(clean_page, "Handwritten notes", (40, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (25, 25, 25), 2)
+    cv2.putText(clean_page, "English & Marathi", (40, 200), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (25, 25, 25), 2)
+    is_arch_clean, _ = detect_degraded_archival_form(cv2.cvtColor(clean_page, cv2.COLOR_BGR2GRAY))
+    assert is_arch_clean is False
+    _, clean_info = preprocess_adaptive(clean_page, preserve_color=True, remove_stamps=True)
+    assert clean_info["strategy"] == "clean_color"
+
+    # Degraded lined form with sticky-tape patch & faint pencil note MUST trigger archival_form
+    form_page = np.full((800, 520, 3), 252, dtype=np.uint8)
+    for x in (85, 160, 385):
+        cv2.line(form_page, (x, 120), (x, 760), (45, 45, 45), 2)
+    for y in (120, 180, 400, 620):
+        cv2.line(form_page, (20, y), (500, y), (55, 55, 55), 2)
+    # Gray tape blob on left margin with dark stroke crossing it
+    cv2.rectangle(form_page, (86, 200), (158, 520), (155, 155, 155), thickness=-1)
+    cv2.putText(form_page, "EX", (95, 340), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (30, 30, 30), 2)
+    # Faint top-right pencil note
+    cv2.putText(form_page, "197/0", (360, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (205, 205, 205), 2)
+
+    out, info = preprocess_adaptive(form_page, preserve_color=True, remove_stamps=True)
+    assert info["strategy"] == "archival_form"
+    assert info["tape_removed_pixels"] > 5000
+    # Tape patch whitened cleanly while dark ink 'EX' stayed dark
+    assert int(out[260 + 30, 120 + 30]) >= 240
+    # Faint pencil note became significantly darker and clearer than original 205
+    pencil_crop = out[45 + 30 : 85 + 30, 355 + 30 : 450 + 30]
+    assert int(pencil_crop.min()) <= 165
+
+    # Re-processing an already normalized flat-white archival output (including upscaled)
+    # must NOT re-enter archival_form and double-apply gamma darkening.
+    re_out_bgr = cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
+    up_h = 1440
+    up_w = int(round(re_out_bgr.shape[1] * (up_h / re_out_bgr.shape[0])))
+    re_up = cv2.resize(re_out_bgr, (up_w, up_h), interpolation=cv2.INTER_CUBIC)
+    _, re_info = preprocess_adaptive(re_up, preserve_color=True, remove_stamps=True)
+    assert re_info["strategy"] != "archival_form", re_info

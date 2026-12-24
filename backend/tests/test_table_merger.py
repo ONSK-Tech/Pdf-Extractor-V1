@@ -95,8 +95,23 @@ def test_nonconsecutive_pages_not_merged():
     print("[OK] Non-consecutive pages safely kept separate.")
 
 
+def test_placeholder_and_headerless_tables_not_merged():
+    html_p1 = "<table><tr><th>Item</th><th>Qty</th><th>Rate</th></tr><tr><td>Bolt</td><td>10</td><td>5</td></tr></table>"
+    html_p2_blank = "<table><tr><td></td><td></td><td></td></tr><tr><td>Note</td><td>2</td><td>8</td></tr></table>"
+    html_p2_num = "<table><tr><td>1</td><td>2</td><td>3</td></tr><tr><td>4</td><td>5</td><td>6</td></tr></table>"
+    pt1 = PageTable(page_number=1, table=parse_html_tables(html_p1)[0], region_id=1)
+    pt2_blank = PageTable(page_number=2, table=parse_html_tables(html_p2_blank)[0], region_id=1)
+    pt2_num = PageTable(page_number=2, table=parse_html_tables(html_p2_num)[0], region_id=1)
+    assert not is_continuation(pt1, pt2_blank)
+    assert not is_continuation(pt1, pt2_num)
+    assert len(merge_multipage_tables([pt1, pt2_blank])) == 2
+    assert not is_continuation(pt2_blank, PageTable(page_number=3, table=parse_html_tables(html_p2_blank)[0], region_id=1))
+    print("[OK] Blank/placeholder/numeric headerless tables are never falsely merged.")
+
+
 if __name__ == "__main__":
     test_multipage_continuation()
     test_different_tables_not_merged()
     test_nonconsecutive_pages_not_merged()
+    test_placeholder_and_headerless_tables_not_merged()
     print("\nALL STEP 3 TESTS PASSED!")

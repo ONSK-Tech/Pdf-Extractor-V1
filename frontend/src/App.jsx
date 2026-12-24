@@ -15,7 +15,6 @@ import DarkModeRounded from '@mui/icons-material/DarkModeRounded';
 import DescriptionOutlined from '@mui/icons-material/DescriptionOutlined';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
 import FitScreenRounded from '@mui/icons-material/FitScreenRounded';
-import FolderOpenOutlined from '@mui/icons-material/FolderOpenOutlined';
 import ImageOutlined from '@mui/icons-material/ImageOutlined';
 import InsertDriveFileOutlined from '@mui/icons-material/InsertDriveFileOutlined';
 import LightModeRounded from '@mui/icons-material/LightModeRounded';
@@ -30,7 +29,7 @@ import VisibilityOffOutlined from '@mui/icons-material/VisibilityOffOutlined';
 import VisibilityOutlined from '@mui/icons-material/VisibilityOutlined';
 import ZoomInRounded from '@mui/icons-material/ZoomInRounded';
 import ZoomOutRounded from '@mui/icons-material/ZoomOutRounded';
-import { apiUrl, extractPdf, inspectPdf, listExtractions, loadExtraction, preprocessPreview, readHealth, readLanguages, translateExtraction } from './api';
+import { apiUrl, extractPdf, inspectPdf, listExtractions, loadExtraction, preprocessPreview, readActiveProgress, readHealth, readLanguages, readProgress, stopProgress, translateExtraction } from './api';
 
 import { finishCompletionSound, prepareCompletionSound } from './completionSound';
 import { droppedFiles, pickedFiles } from './selection';
@@ -38,9 +37,19 @@ import { droppedFiles, pickedFiles } from './selection';
 const number = new Intl.NumberFormat();
 function formatDuration(seconds) {
   const wholeSeconds = Math.max(0, Math.floor(seconds));
-  return `${Math.floor(wholeSeconds / 60)}:${String(wholeSeconds % 60).padStart(2, '0')}`;
+  const hours = Math.floor(wholeSeconds / 3600);
+  const minutes = Math.floor((wholeSeconds % 3600) / 60);
+  const secs = wholeSeconds % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${minutes}:${String(secs).padStart(2, '0')}`;
 }
-const exportIcons = { Word: DescriptionOutlined, PDF: PictureAsPdfOutlined };
+const exportIcons = {
+  Word: DescriptionOutlined,
+  PDF: PictureAsPdfOutlined,
+  Excel: TableChartOutlined,
+};
 const SUPPORTED_INPUT_RE = /\.(pdf|png|jpe?g|webp|bmp|tiff?)$/i;
 const IMAGE_INPUT_RE = /\.(png|jpe?g|webp|bmp|tiff?)$/i;
 
@@ -128,7 +137,7 @@ function Results({ result, languageCatalog, onTranslated }) {
     ['Pages', number.format(result.summary?.page_count ?? pages.length)],
     ['Regions', number.format(result.summary?.region_count ?? 0)],
     ['Tables', number.format(result.summary?.table_count ?? 0)],
-    ['Runtime (m:ss)', typeof total === 'number' ? formatDuration(total) : '—'],
+    ['Runtime', typeof total === 'number' ? formatDuration(total) : '—'],
   ];
 
   async function handlePostTranslate() {
@@ -277,7 +286,7 @@ function Results({ result, languageCatalog, onTranslated }) {
         }) : <div className="empty-pane">No tables detected on the selected pages.</div>}
       </div>}
       {tab === 'exports' && <ExportList downloads={activeDownloads
-        .filter((item) => /\.(docx|pdf)$/i.test(item.filename))} />}
+        .filter((item) => /\.(docx|pdf|xlsx)$/i.test(item.filename))} />}
     </div>
   </>;
 }
@@ -324,6 +333,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   const submitLock = useRef(false);
   const previewLock = useRef(false);
   const stopController = useRef(null);
+  const reconnectedToken = useRef(null);
 
   useEffect(() => {
     let active = true;
@@ -372,6 +382,96 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   }, [previewUrl]);
 
   useEffect(() => () => inspection.current?.abort(), []);
+
+  useEffect(() => {
+    let active = true;
+    let pollTimer;
+    let elapsedTimer;
+    const controller = new AbortController();
+
+    const formatPhaseDetail = (ev) => {
+      const total = ev.total_pages || 0;
+      const current = Math.max(0, Math.min(ev.completed_pages || 0, total));
+      const base = {
+        opening: 'Opening PDF',
+        waiting: 'Queued for OCR',
+        reading: 'Reading PDF pages',
+        starting: 'Starting OCR engine',
+        extracting: `${current}/${total} pages processed`,
+        grid_ocr: ev.detail || `Reading bordered tables (${current}/${total})`,
+        table_assist: ev.detail || `Refining handwritten tables (${current}/${total})`,
+        layout: 'Organizing extracted content',
+        translating: `Translating (${current}/${total} pages)`,
+        exporting: 'Building Word and PDF',
+        finalizing: 'Final checks',
+      }[ev.phase] || ev.detail || 'Processing PDF';
+      return ev.filename ? `${ev.filename} · ${base}` : base;
+    };
+
+    const applyActiveEvent = (ev) => {
+      const pct = Math.min(99, Math.max(0, Math.floor(100 * (ev.fraction ?? 0))));
+      const total = ev.total_pages || null;
+      const current = ev.completed_pages || 0;
+      setProgress({
+        value: pct,
+        detail: formatPhaseDetail(ev),
+        extracted: current,
+        total,
+        indeterminate: Boolean(ev.indeterminate),
+        phaseLabel: ev.phase === 'waiting' ? 'Queued' : 'Starting',
+      });
+      if (typeof ev.elapsed_seconds === 'number') setElapsed(ev.elapsed_seconds);
+      if (ev.stop_requested) setStopping(true);
+    };
+
+    const pollReconnected = async (token) => {
+      if (!active || submitLock.current || reconnectedToken.current !== token) return;
+      const data = await readProgress(token, controller.signal).catch(() => null);
+      if (!active || reconnectedToken.current !== token) return;
+      if (!data || !data.active) {
+        const finalPhase = data?.phase || 'completed';
+        const stopped = finalPhase === 'stopped' || Boolean(data?.stop_requested);
+        const failed = finalPhase === 'failed';
+        reconnectedToken.current = null;
+        window.clearInterval(elapsedTimer);
+        setStopping(false);
+        setBusy(false);
+        setProgress({
+          value: stopped || failed ? Math.min(99, Math.floor(100 * (data?.fraction ?? 0))) : 100,
+          stopped,
+          attention: failed,
+          detail: stopped ? 'Extraction stopped from backend'
+            : failed ? (data?.detail || 'Extraction failed')
+            : `${data?.filename || 'Document'} · Extraction complete (open from previous extractions)`,
+          extracted: data?.completed_pages || 0,
+          total: data?.total_pages || null,
+        });
+        setRefresh((v) => v + 1);
+        return;
+      }
+      applyActiveEvent(data);
+      pollTimer = window.setTimeout(() => pollReconnected(token), 400);
+    };
+
+    readActiveProgress(controller.signal)
+      .then((data) => {
+        if (!active || !data?.active || !data?.token || submitLock.current) return;
+        reconnectedToken.current = data.token;
+        setBusy(true);
+        if (data.ocr_engine === 'indic' || data.ocr_engine === 'vl') setOcrEngine(data.ocr_engine);
+        applyActiveEvent(data);
+        elapsedTimer = window.setInterval(() => setElapsed((prev) => prev + 1), 1000);
+        pollTimer = window.setTimeout(() => pollReconnected(data.token), 400);
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      window.clearTimeout(pollTimer);
+      window.clearInterval(elapsedTimer);
+      controller.abort();
+    };
+  }, []);
 
   async function selectFiles(entries) {
     if (submitLock.current || previewLock.current) return;
@@ -508,10 +608,13 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
             const baseDetail = {
               opening: 'Opening PDF', waiting: 'Queued for OCR', reading: 'Reading PDF pages',
               starting: 'Starting OCR engine',
-              extracting: `${current}/${total} pages processed`, layout: 'Organizing extracted content',
+              extracting: `${current}/${total} pages processed`,
+              grid_ocr: event.detail || `Reading bordered tables (${current}/${total})`,
+              table_assist: event.detail || `Refining handwritten tables (${current}/${total})`,
+              layout: 'Organizing extracted content',
               translating: `Translating to ${selectedTargetLang.toUpperCase()} (${current}/${total} pages)`,
               exporting: 'Building Word and PDF', finalizing: 'Final checks',
-            }[event.phase] || 'Processing PDF';
+            }[event.phase] || event.detail || 'Processing PDF';
             const indeterminate = Boolean(event.indeterminate);
             const phaseLabel = event.phase === 'waiting' ? 'Queued' : 'Starting';
             const engineNote = selectedOcrEngine === 'indic'
@@ -520,11 +623,13 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
             const llmNote = useLlmCorrection ? ' · LLM correction' : '';
             const detail = event.phase === 'extracting'
               ? `${baseDetail}${engineNote}${llmNote}` : baseDetail;
+            const extractedDisplay = (event.phase === 'grid_ocr' || event.phase === 'table_assist')
+              ? (item.pages || 0) : current;
             shownPercent = Math.max(shownPercent,
               Math.min(99, Math.floor(100 * (completedWork + fraction * fileWork) / totalWork)));
             setProgress({
               value: shownPercent, detail: `${prefix} · ${detail}`,
-              extracted: extractedPages + current, total: runPageTotal,
+              extracted: extractedPages + extractedDisplay, total: runPageTotal,
               indeterminate, phaseLabel,
             });
           }, stop.signal, {
@@ -584,10 +689,21 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     }
   }
 
-  function stopExtraction() {
-    if (!stopController.current || stopController.current.signal.aborted) return;
-    setStopping(true);
-    stopController.current.abort();
+  async function stopExtraction() {
+    if (stopController.current && !stopController.current.signal.aborted) {
+      setStopping(true);
+      stopController.current.abort();
+      return;
+    }
+    if (reconnectedToken.current) {
+      const token = reconnectedToken.current;
+      setStopping(true);
+      try {
+        await stopProgress(token, { force: true });
+      } catch {
+        // Keep polling until backend confirms stop.
+      }
+    }
   }
 
   const healthLabel = { checking: 'Checking server', offline: 'Server offline', connected: 'Server connected', degraded: 'Server needs attention' }[health.status];
@@ -889,7 +1005,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
             <p>{busy ? (ocrEngine === 'indic'
               ? (llmCorrection ? 'Running offline IndicOCR Q8_0 with LLM correction.' : 'Running offline IndicOCR Q8_0 (AI4Bharat / Bodhan AI) via llama.cpp.')
               : (llmCorrection ? 'Extraction can take longer for scanned pages or images (LLM OCR correction enabled).' : 'Extraction can take longer for scanned pages or images.'))
-              : progress?.stopped ? 'Select Extract to try again.' : progress?.attention ? 'Check the message in the upload panel, then try again.' : 'Extract a PDF or image to see its text, tables, and available downloads.'}</p>
+              : progress?.stopped ? 'Select Preview preprocessing or Continue to OCR to try again.' : progress?.attention ? 'Check the message in the upload panel, then try again.' : 'Extract a PDF or image to see its text, tables, and available downloads.'}</p>
             {!busy && <div className="format-list">
               <Chip size="small" icon={<TextSnippetOutlined />} label="Text" />
               <Chip size="small" icon={<TableChartOutlined />} label="Tables" />

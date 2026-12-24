@@ -1,7 +1,6 @@
 """PDF validation, digital fast-path (with table detection), and scanned VLM extraction."""
 from __future__ import annotations
 
-import html
 import math
 import os
 import re
@@ -24,9 +23,22 @@ from layout_sort import (
     group_adjacent_text_boxes,
     regions_to_text,
     sort_reading_order,
-    table_representation,
 )
-from indic_ocr import predict_indic_batch
+from digital_pdf_worker import (
+    DigitalExtractionCancelled,
+    _extract_page_via_pymupdf as _extract_digital_page_impl,
+    _pymupdf_table_to_html,
+    _rect_overlap_ratio,
+    extract_digital_pages_parallel,
+    get_digital_parallel_min_pages,
+    get_digital_worker_count,
+)
+from indic_ocr import (
+    INDIC_PLAIN_TEXT_PROMPT,
+    INDIC_TABLE_HTML_PROMPT,
+    _transcribe_with_recovery as _indic_transcribe_crop,
+    predict_indic_batch,
+)
 from llm_corrector import new_llm_stats
 from ocr_engines import (
     OCR_ENGINE_INDIC,
@@ -41,8 +53,22 @@ from vlm_server import (
     create_ocr_pipeline,
     get_active_vl_backend,
     get_managed_llama_status,
+    indic_llama_assets_available,
     recover_managed_llama_server,
 )
+
+try:
+    from grid_table_ocr import (
+        GridOCRCancelledError,
+        detect_physical_table_grid,
+        is_grid_table_fallback_enabled,
+        merge_grid_table_into_regions,
+        ocr_physical_grid_table,
+    )
+    _GRID_TABLE_AVAILABLE = True
+except ImportError:
+    GridOCRCancelledError = RuntimeError
+    _GRID_TABLE_AVAILABLE = False
 
 try:
     from tqdm import tqdm
@@ -55,7 +81,6 @@ try:
     import numpy as np
     from pdf_to_images import (
         OUTPUT_WHITE_MARGIN as _OCR_WHITE_MARGIN,
-        preprocess as _preprocess_image,
         preprocess_adaptive as _preprocess_adaptive,
         save_png as _save_png,
     )
@@ -321,6 +346,31 @@ def _filter_seal_boxes(boxes: list[dict]) -> list[dict]:
     return kept
 
 
+def _get_table_max_new_tokens(env_var: str = "PADDLEOCR_VL_TABLE_MAX_NEW_TOKENS", default: int = 4096) -> int:
+    """Return max generation tokens for pages/crops containing dense tables."""
+    raw = os.environ.get(env_var, "").strip()
+    if raw:
+        try:
+            return max(1024, int(raw))
+        except ValueError:
+            pass
+    return default
+
+
+_TABLE_BLOCK_LABELS = frozenset({"table", "table_body", "table_caption"})
+
+
+def _layout_has_table_box(layout_results: list[dict]) -> bool:
+    for det in layout_results or []:
+        for box in (det.get("boxes") or []) if isinstance(det, dict) else []:
+            if not isinstance(box, dict):
+                continue
+            label = str(box.get("label") or "").strip().lower().replace("-", "_").replace(" ", "_")
+            if label in _TABLE_BLOCK_LABELS:
+                return True
+    return False
+
+
 def _predict_with_grouped_text(
     pipeline,
     batch_paths: list[str],
@@ -390,6 +440,11 @@ def _predict_with_grouped_text(
     )
     model_settings["return_layout_polygon_points"] = True
 
+    effective_max_new_tokens = (
+        max(max_new_tokens, _get_table_max_new_tokens("PADDLEOCR_VL_TABLE_MAX_NEW_TOKENS", 4096))
+        if _layout_has_table_box(grouped_layout_results)
+        else max_new_tokens
+    )
     parsing_res_lists, table_res_lists, spotting_res_list, imgs_in_doc = paddlex_pipe.get_layout_parsing_results(
         images=image_arrays,
         layout_det_results=grouped_layout_results,
@@ -397,7 +452,7 @@ def _predict_with_grouped_text(
         use_chart_recognition=model_settings["use_chart_recognition"],
         use_seal_recognition=model_settings["use_seal_recognition"],
         use_ocr_for_image_block=model_settings["use_ocr_for_image_block"],
-        vlm_kwargs={"max_new_tokens": max_new_tokens, **vlm_extra_args},
+        vlm_kwargs={"max_new_tokens": effective_max_new_tokens, **vlm_extra_args},
         merge_layout_blocks=model_settings["merge_layout_blocks"],
         layout_shape_mode="auto",
     )
@@ -462,9 +517,12 @@ def _predict_batch_with_recovery(
     max_new_tokens: int = 1024,
     max_group_pixels: int = 450000,
     exclude_seals: bool = False,
+    cancel_check=None,
 ):
     """Run VLM batch prediction with automatic llama-server restart and CPU fallback on crash."""
     extra_kwargs = {"exclude_seals": True} if exclude_seals else {}
+    if cancel_check is not None and cancel_check():
+        raise ExtractionStoppedError("Extraction stopped by user.")
     try:
         preds = _predict_with_grouped_text(
             pipeline,
@@ -476,6 +534,8 @@ def _predict_batch_with_recovery(
         )
         return preds, pipeline
     except Exception as first_exc:
+        if cancel_check is not None and cancel_check():
+            raise ExtractionStoppedError("Extraction stopped by user.") from first_exc
         if get_active_vl_backend() != "llama-cpp-server" or not _is_recoverable_vlm_error(first_exc):
             raise
 
@@ -522,6 +582,8 @@ def _predict_batch_with_recovery(
             )
             return preds, pipeline
         except Exception as second_exc:
+            if cancel_check is not None and cancel_check():
+                raise ExtractionStoppedError("Extraction stopped by user.") from second_exc
             if not _is_recoverable_vlm_error(second_exc):
                 raise
             print(
@@ -553,10 +615,16 @@ def _predict_scanned_batch(
     max_group_pixels: int = 450000,
     page_dims: list[tuple[float, float]] | None = None,
     exclude_seals: bool = False,
+    cancel_check=None,
 ):
     """Run PaddleOCR-VL 1.5 or IndicOCR Q8_0 across `batch_paths`."""
     if ocr_engine == OCR_ENGINE_INDIC:
-        per_page_regions = predict_indic_batch(batch_paths, page_dims=page_dims)
+        try:
+            per_page_regions = predict_indic_batch(
+                batch_paths, page_dims=page_dims, cancel_check=cancel_check
+            )
+        except InterruptedError as exc:
+            raise ExtractionStoppedError("Extraction stopped by user.") from exc
         return per_page_regions, pipeline, "indic_ocr"
 
     predictions, pipeline = _predict_batch_with_recovery(
@@ -566,6 +634,7 @@ def _predict_scanned_batch(
         max_new_tokens=max_new_tokens,
         max_group_pixels=max_group_pixels,
         exclude_seals=exclude_seals,
+        cancel_check=cancel_check,
     )
     per_page_regions = [
         (
@@ -580,16 +649,128 @@ def _predict_scanned_batch(
     return per_page_regions, pipeline, "paddleocr_vl"
 
 
+def _page_has_table_covering_grid(regions: list[dict], grid_bbox, min_coverage: float = 0.50) -> bool:
+    """Return True if an existing detected table region already covers `grid_bbox`."""
+    for reg in regions:
+        if reg.get("type") != "table":
+            continue
+        rbox = bbox_to_xyxy(reg.get("bbox"))
+        if rbox is not None and _rect_overlap_ratio(grid_bbox, rbox) >= min_coverage:
+            return True
+    return False
+
+
+def _get_table_assist_pixel_limits() -> tuple[float, float]:
+    """Return `(max_dim, max_pixels)` cap for handwriting table-assist crops (matches IndicOCR native budget)."""
+    raw_dim = os.environ.get("PADDLEOCR_TABLE_ASSIST_MAX_DIM", "").strip()
+    raw_px = os.environ.get("PADDLEOCR_TABLE_ASSIST_MAX_PIXELS", "").strip()
+    try:
+        max_dim = max(640.0, float(raw_dim)) if raw_dim else 1440.0
+    except ValueError:
+        max_dim = 1440.0
+    try:
+        max_px = max(300_000.0, float(raw_px)) if raw_px else 1_450_000.0
+    except ValueError:
+        max_px = 1_450_000.0
+    return max_dim, max_px
+
+
+def _compute_table_assist_scale(crop_width: int, crop_height: int) -> float:
+    """Upscale small tables up to 2x while keeping large tables inside IndicOCR's 1440px / 1.45M px budget."""
+    w = max(1, int(crop_width))
+    h = max(1, int(crop_height))
+    max_dim, max_px = _get_table_assist_pixel_limits()
+    return min(
+        2.0,
+        max_dim / float(max(w, h)),
+        math.sqrt(max_px / float(w * h)),
+    )
+
+
+def _make_grid_whole_table_fn(engine: str, pipeline, vlm_extra_args: dict | None = None):
+    """Build a 1-shot table OCR callable used when a physical grid exceeds the cell-by-cell cap."""
+    if engine == OCR_ENGINE_INDIC:
+        def _indic_whole(crop_path: Path, grid) -> dict | None:
+            pages = predict_indic_batch(
+                [str(crop_path)],
+                page_dims=[(grid.bbox[2] - grid.bbox[0], grid.bbox[3] - grid.bbox[1])],
+                max_tokens=_get_table_max_new_tokens("PADDLEOCR_INDIC_TABLE_MAX_TOKENS", 3072),
+                prompt_text=INDIC_TABLE_HTML_PROMPT,
+            )
+            regs = pages[0] if pages else []
+            tables = [r for r in regs if r.get("type") == "table"]
+            return tables[0] if tables else None
+        return _indic_whole
+
+    extra = vlm_extra_args or {}
+
+    def _vl_whole(crop_path: Path, _grid) -> dict | None:
+        preds, _ = _predict_batch_with_recovery(
+            pipeline,
+            [str(crop_path)],
+            vlm_extra_args=extra,
+            max_new_tokens=_get_table_max_new_tokens("PADDLEOCR_VL_TABLE_MAX_NEW_TOKENS", 4096),
+            max_group_pixels=450000,
+        )
+        if not preds or preds[0] is None:
+            return None
+        regs = build_regions(get_result_payload(preds[0]))
+        tables = [r for r in regs if r.get("type") == "table"]
+        return tables[0] if tables else None
+
+    return _vl_whole
+
+
+def _make_grid_cell_ocr_fn(engine: str, pipeline, vlm_extra_args: dict | None = None):
+    """Build a cell-level OCR callable using either offline IndicOCR or the active VL pipeline."""
+    if engine == OCR_ENGINE_INDIC:
+        def _indic_cell(crop_path: Path, _spec) -> str:
+            return _indic_transcribe_crop(
+                crop_path,
+                prompt_text=INDIC_PLAIN_TEXT_PROMPT,
+                max_tokens=512,
+            )
+        return _indic_cell, "IndicOCR Q8_0 (grid)"
+
+    extra = vlm_extra_args or {}
+
+    def _vl_cell(crop_path: Path, _spec) -> str:
+        preds, _ = _predict_batch_with_recovery(
+            pipeline,
+            [str(crop_path)],
+            vlm_extra_args=extra,
+            max_new_tokens=512,
+            max_group_pixels=450000,
+        )
+        if not preds or preds[0] is None:
+            return ""
+        regs = build_regions(get_result_payload(preds[0]))
+        return "\n".join(
+            str(r.get("content") or "").strip()
+            for r in regs
+            if str(r.get("content") or "").strip()
+        ).strip()
+
+    return _vl_cell, "PaddleOCR-VL 1.5 (grid)"
+
+
 def _assist_handwritten_tables(
     regions: list[dict],
     image_path: Path,
     temp_dir: Path,
     page_number: int,
+    cancel_check=None,
+    table_progress_callback=None,
 ) -> dict:
     """Re-OCR table crops locally while retaining the detected table geometry."""
     from PIL import Image
 
-    table_regions = [region for region in regions if region.get("type") == "table"]
+    # Skip tables already built via cell-by-cell physical grid OCR to avoid double OCR.
+    table_regions = [
+        region
+        for region in regions
+        if region.get("type") == "table" and not region.get("has_physical_grid")
+    ]
     stats = {
         "enabled": True,
         "engine": "IndicOCR Q8_0",
@@ -606,9 +787,23 @@ def _assist_handwritten_tables(
         page_image = source_image.convert("RGB")
     image_width, image_height = page_image.size
     for region_index, region in enumerate(table_regions):
+        if cancel_check is not None and cancel_check():
+            raise ExtractionStoppedError("Extraction stopped by user.")
+        if table_progress_callback is not None:
+            try:
+                table_progress_callback(region_index, len(table_regions))
+            except Exception:
+                pass
         bounds = bbox_to_xyxy(region.get("bbox"))
         if bounds is None:
             region["ocr_assist_status"] = "missing_table_bounds"
+            stats["tables_skipped"] += 1
+            continue
+
+        # Skip rowspan/colspan tables before invoking IndicOCR: apply_table_ocr_candidate()
+        # never alters merged-cell grids, so running IndicOCR on them wastes minutes.
+        if re.search(r"\b(?:rowspan|colspan)\s*=", str(region.get("table_html") or ""), re.IGNORECASE):
+            region["ocr_assist_status"] = "merged_cells_not_assisted"
             stats["tables_skipped"] += 1
             continue
 
@@ -631,11 +826,7 @@ def _assist_handwritten_tables(
             min(image_width, right + padding),
             min(image_height, bottom + padding),
         ))
-        scale = min(
-            2.0,
-            2800.0 / max(crop.size),
-            math.sqrt(5_000_000.0 / float(crop.width * crop.height)),
-        )
+        scale = _compute_table_assist_scale(crop.width, crop.height)
         if abs(scale - 1.0) > 0.001:
             crop = crop.resize(
                 (max(1, round(crop.width * scale)), max(1, round(crop.height * scale))),
@@ -654,6 +845,7 @@ def _assist_handwritten_tables(
                 [str(crop_path)],
                 page_dims=[(crop.width, crop.height)],
                 max_tokens=2600,
+                prompt_text=INDIC_TABLE_HTML_PROMPT,
             )
         finally:
             if not should_keep_temp_files():
@@ -687,6 +879,11 @@ def _assist_handwritten_tables(
             if candidate_tables and not region.get("ocr_assist_candidate_table_data"):
                 region["ocr_assist_candidate_table_data"] = candidate_tables[0].get("table_data") or []
                 region["ocr_assist_status"] = status
+        if table_progress_callback is not None:
+            try:
+                table_progress_callback(region_index + 1, len(table_regions))
+            except Exception:
+                pass
 
     return stats
 
@@ -700,268 +897,15 @@ def _page_has_extractable_text(fitz_page, min_chars: int = 50) -> bool:
         return False
 
 
-def _rect_overlap_ratio(inner_xyxy, outer_xyxy) -> float:
-    """Return fraction of `inner_xyxy` area covered by `outer_xyxy`."""
-    ix1, iy1, ix2, iy2 = inner_xyxy
-    ox1, oy1, ox2, oy2 = outer_xyxy
-    area = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-    if area <= 0.0:
-        return 0.0
-    inter_w = max(0.0, min(ix2, ox2) - max(ix1, ox1))
-    inter_h = max(0.0, min(iy2, oy2) - max(iy1, oy1))
-    return (inter_w * inter_h) / area
-
-
-def _pymupdf_table_to_html(fitz_page, table_obj) -> tuple[str, list[list[str]]]:
-    """Build HTML <table> (preserving spans) and 2D rows from a PyMuPDF Table."""
-    rows_obj = getattr(table_obj, "rows", None) or []
-    if not rows_obj:
-        return "", []
-
-    grid_rects = [list(r.cells) for r in rows_obj]
-    n_rows = len(grid_rects)
-    n_cols = max((len(r) for r in grid_rects), default=0)
-    if n_rows < 2 or n_cols < 2:
-        return "", []
-
-    for r in grid_rects:
-        while len(r) < n_cols:
-            r.append(None)
-
-    seen_rects: dict[tuple[float, float, float, float], tuple[int, int]] = {}
-    span_bounds: dict[tuple[int, int], list[int]] = {}
-    cell_texts: dict[tuple[int, int], str] = {}
-
-    for r_idx in range(n_rows):
-        for c_idx in range(n_cols):
-            rect = grid_rects[r_idx][c_idx]
-            if rect is None:
-                continue
-            key = tuple(round(float(v), 2) for v in rect)
-            if key in seen_rects:
-                orig_pos = seen_rects[key]
-                bounds = span_bounds[orig_pos]
-                bounds[0] = max(bounds[0], r_idx)
-                bounds[1] = max(bounds[1], c_idx)
-            else:
-                seen_rects[key] = (r_idx, c_idx)
-                span_bounds[(r_idx, c_idx)] = [r_idx, c_idx]
-                try:
-                    import pymupdf as fitz
-                    raw_text = fitz_page.get_text("text", clip=fitz.Rect(rect))
-                except Exception:
-                    raw_text = ""
-                cell_texts[(r_idx, c_idx)] = " ".join(str(raw_text or "").split())
-
-    non_empty_cells = sum(1 for v in cell_texts.values() if v)
-    if non_empty_cells < 2:
-        return "", []
-
-    keep_cols: list[int] = []
-    for c_idx in range(n_cols):
-        col_widths = [
-            float(grid_rects[r_idx][c_idx][2]) - float(grid_rects[r_idx][c_idx][0])
-            for r_idx in range(n_rows)
-            if grid_rects[r_idx][c_idx] is not None
-        ]
-        max_w = max(col_widths, default=0.0)
-        has_content_or_span = any(
-            cell_texts.get((r_idx, c_idx), "")
-            or any(
-                orig_r <= r_idx <= bounds[0] and orig_c <= c_idx <= bounds[1]
-                for (orig_r, orig_c), bounds in span_bounds.items()
-                if (orig_r, orig_c) != (r_idx, c_idx) and bounds[1] > orig_c
-            )
-            for r_idx in range(n_rows)
-        )
-        if has_content_or_span or max_w > 12.0:
-            keep_cols.append(c_idx)
-
-    if len(keep_cols) < 2:
-        return "", []
-
-    col_remap = {old_c: new_c for new_c, old_c in enumerate(keep_cols)}
-    remap_span_bounds = {
-        (r, col_remap[c]): [max_r, col_remap[max_c]]
-        for (r, c), (max_r, max_c) in span_bounds.items()
-        if c in col_remap and max_c in col_remap
-    }
-    remap_texts = {
-        (r, col_remap[c]): txt
-        for (r, c), txt in cell_texts.items()
-        if c in col_remap
-    }
-    n_cols = len(keep_cols)
-
-    covered: set[tuple[int, int]] = set()
-    html_parts = ['<table class="ocr-table"><tbody>']
-    for r_idx in range(n_rows):
-        html_parts.append("<tr>")
-        tag = "th" if r_idx == 0 else "td"
-        for c_idx in range(n_cols):
-            if (r_idx, c_idx) in covered:
-                continue
-            if (r_idx, c_idx) in remap_span_bounds:
-                max_r, max_c = remap_span_bounds[(r_idx, c_idx)]
-                rowspan = max_r - r_idx + 1
-                colspan = max_c - c_idx + 1
-                for dr in range(rowspan):
-                    for dc in range(colspan):
-                        if dr != 0 or dc != 0:
-                            covered.add((r_idx + dr, c_idx + dc))
-                attrs = []
-                if colspan > 1:
-                    attrs.append(f'colspan="{colspan}"')
-                if rowspan > 1:
-                    attrs.append(f'rowspan="{rowspan}"')
-                attr_str = (" " + " ".join(attrs)) if attrs else ""
-                text = remap_texts.get((r_idx, c_idx), "")
-                html_parts.append(f"<{tag}{attr_str}>{html.escape(text)}</{tag}>")
-            else:
-                html_parts.append(f"<{tag}></{tag}>")
-        html_parts.append("</tr>")
-    html_parts.append("</tbody></table>")
-    table_html = "\n".join(html_parts)
-    _, table_data = table_representation(table_html)
-    return table_html, table_data
-
-
-def _extract_page_via_pymupdf(fitz_page, page_no: int, prep_start: float) -> dict:
+def _extract_page_via_pymupdf(fitz_page, page_no: int, prep_start: float, cancel_check=None) -> dict:
     """Fast digital-PDF extraction using PyMuPDF — no VLM needed."""
-    table_regions = []
-    table_bboxes: list[tuple[float, float, float, float]] = []
-    if hasattr(fitz_page, "find_tables"):
-        try:
-            found = fitz_page.find_tables()
-            for tab in getattr(found, "tables", None) or []:
-                tab_bbox = getattr(tab, "bbox", None)
-                if not tab_bbox or len(tab_bbox) < 4:
-                    continue
-                table_html, table_data = _pymupdf_table_to_html(fitz_page, tab)
-                if not table_html or not table_data:
-                    continue
-                bbox_list = [round(float(v), 2) for v in tab_bbox[:4]]
-                table_bboxes.append((bbox_list[0], bbox_list[1], bbox_list[2], bbox_list[3]))
-                table_regions.append({
-                    "type": "table",
-                    "bbox": bbox_list,
-                    "content": table_html,
-                    "table_html": table_html,
-                    "table_data": table_data,
-                })
-        except Exception:
-            pass
-
-    page_dict = fitz_page.get_text("dict", flags=11)
-    pw = page_dict.get("width", fitz_page.rect.width)
-    ph = page_dict.get("height", fitz_page.rect.height)
-
-    regions = []
-    next_id = 0
-    for block in page_dict.get("blocks", []):
-        btype = block.get("type", 0)
-        bbox_raw = block.get("bbox")
-        if bbox_raw and len(bbox_raw) == 4:
-            bbox = [round(float(v), 2) for v in bbox_raw]
-        else:
-            bbox = None
-
-        if btype == 0:
-            lines_info = []
-            kept_boxes = []
-            for line in block.get("lines", []):
-                line_bbox = line.get("bbox")
-                if table_bboxes and line_bbox and len(line_bbox) == 4:
-                    if any(_rect_overlap_ratio(line_bbox, tb) >= 0.5 for tb in table_bboxes):
-                        continue
-                span_texts = [s.get("text", "") for s in line.get("spans", [])]
-                line_str = "".join(span_texts).strip()
-                if line_str:
-                    lines_info.append((line_str, line_bbox))
-                    if line_bbox and len(line_bbox) == 4:
-                        kept_boxes.append(line_bbox)
-
-            if not lines_info:
-                continue
-
-            # Geometry-aware paragraph and wrapped-line reconstruction for digital PDFs
-            block_x0 = min(float(b[0]) for b in kept_boxes) if kept_boxes else 0.0
-            block_x1 = max(float(b[2]) for b in kept_boxes) if kept_boxes else 0.0
-            block_w = max(1.0, block_x1 - block_x0)
-            heights = [float(b[3]) - float(b[1]) for _, b in lines_info if b and len(b) == 4]
-            med_h = sorted(heights)[len(heights) // 2] if heights else 12.0
-
-            parts = [lines_info[0][0]]
-            for (prev_str, prev_box), (curr_str, curr_box) in zip(lines_info, lines_info[1:]):
-                is_para_break = False
-                is_hard_line = bool(
-                    re.match(r"^(?:[•\-\*\u2460-\u2473]|\(?[a-zA-Z0-9]{1,3}[.)]\s+|#{1,6}\s+)", curr_str)
-                )
-                if prev_box and curr_box and len(prev_box) == 4 and len(curr_box) == 4:
-                    dy = float(curr_box[1]) - float(prev_box[3])
-                    line_h = max(med_h, float(prev_box[3]) - float(prev_box[1]), 6.0)
-                    indented = (float(curr_box[0]) - block_x0) > (line_h * 0.9)
-                    prev_short = (block_x1 - float(prev_box[2])) > (block_w * 0.20)
-                    if dy > (line_h * 0.55) or (indented and prev_short):
-                        is_para_break = True
-                elif prev_str.endswith((".", "?", "!")) and curr_str[:1].isupper():
-                    is_para_break = False
-
-                if is_para_break:
-                    parts.append("\n\n" + curr_str)
-                elif is_hard_line or prev_str.endswith(":"):
-                    parts.append("\n" + curr_str)
-                elif prev_str.endswith("-") and len(prev_str) > 2 and curr_str[:1].islower():
-                    parts[-1] = parts[-1][:-1] + curr_str
-                elif not prev_str.endswith((".", "?", "!")) or not curr_str[:1].isupper():
-                    parts.append(" " + curr_str)
-                else:
-                    parts.append(" " + curr_str)
-
-            content = "".join(parts).strip()
-            if kept_boxes and len(lines_info) < len(block.get("lines", [])):
-                bbox = [
-                    round(min(b[0] for b in kept_boxes), 2),
-                    round(min(b[1] for b in kept_boxes), 2),
-                    round(max(b[2] for b in kept_boxes), 2),
-                    round(max(b[3] for b in kept_boxes), 2),
-                ]
-            regions.append({
-                "region_id": next_id,
-                "order": next_id,
-                "type": "text",
-                "bbox": bbox,
-                "content": content,
-            })
-            next_id += 1
-        elif btype == 1:
-            if table_bboxes and bbox and any(_rect_overlap_ratio(bbox, tb) >= 0.8 for tb in table_bboxes):
-                continue
-            regions.append({
-                "region_id": next_id,
-                "order": next_id,
-                "type": "figure",
-                "bbox": bbox,
-                "content": "[IMAGE]",
-            })
-            next_id += 1
-
-    for treg in table_regions:
-        regions.append({
-            "region_id": next_id,
-            "order": next_id,
-            **treg,
-        })
-        next_id += 1
-
-    prep_time = time.perf_counter() - prep_start
-    return {
-        "regions": regions,
-        "width": pw,
-        "height": ph,
-        "prep_time": prep_time,
-        "extraction_method": "pymupdf",
-    }
+    return _extract_digital_page_impl(
+        fitz_page,
+        page_no,
+        prep_start,
+        cancel_check=cancel_check,
+        cancelled_exc_type=ExtractionStoppedError,
+    )
 
 
 DEFAULT_MAX_PAGE_DIM = 1440
@@ -1122,6 +1066,7 @@ def _process_image_file(
     pages=None,
     progress_callback=None,
     cancel_check=None,
+    detail_callback=None,
     enable_llm_correction: bool = False,
     enable_handwriting_table_assist: bool = False,
     enable_stamp_removal: bool = False,
@@ -1147,6 +1092,8 @@ def _process_image_file(
             "table_min_pixels": 112896,
             "table_max_pixels": 1003520,
         }
+    elif engine == OCR_ENGINE_VL:
+        vlm_extra_args = {"temperature": 0.0}
     else:
         vlm_extra_args = {}
 
@@ -1184,16 +1131,60 @@ def _process_image_file(
                     max_new_tokens=1024,
                     max_group_pixels=450000,
                     page_dims=[(width, height)],
+                    cancel_check=cancel_check,
                     **scan_kwargs,
                 )
                 original_regions = per_page_regions[0] if per_page_regions else []
+                if _GRID_TABLE_AVAILABLE and is_grid_table_fallback_enabled():
+                    grid = detect_physical_table_grid(prepared_png)
+                    if grid is not None and not _page_has_table_covering_grid(original_regions, grid.bbox):
+                        use_indic_grid = engine == OCR_ENGINE_INDIC or (
+                            enable_handwriting_table_assist and indic_llama_assets_available()
+                        )
+                        grid_ocr_engine = OCR_ENGINE_INDIC if use_indic_grid else OCR_ENGINE_VL
+                        cell_fn, eng_label = _make_grid_cell_ocr_fn(grid_ocr_engine, pipeline, vlm_extra_args)
+                        whole_fn = _make_grid_whole_table_fn(grid_ocr_engine, pipeline, vlm_extra_args)
+
+                        def _img_cell_prog(c_done: int, c_tot: int) -> None:
+                            if detail_callback is not None:
+                                msg = (
+                                    "Grid OCR · whole table"
+                                    if c_tot == 1
+                                    else f"Grid OCR · cell {c_done}/{c_tot}"
+                                )
+                                detail_callback("grid_ocr", c_done, c_tot, msg)
+
+                        try:
+                            grid_reg = ocr_physical_grid_table(
+                                prepared_png,
+                                grid,
+                                ocr_cell_fn=cell_fn,
+                                ocr_whole_table_fn=whole_fn,
+                                temp_dir=temp_dir,
+                                page_number=1,
+                                engine_label=eng_label,
+                                keep_temp=should_keep_temp_files(),
+                                cancel_check=cancel_check,
+                                cell_progress_callback=_img_cell_prog if detail_callback is not None else None,
+                            )
+                        except GridOCRCancelledError as exc:
+                            raise ExtractionStoppedError("Extraction stopped by user.") from exc
+                        if grid_reg is not None:
+                            original_regions = merge_grid_table_into_regions(original_regions, grid_reg)
                 if enable_handwriting_table_assist:
                     assist_start = time.perf_counter()
+
+                    def _img_tbl_prog(t_done: int, t_tot: int) -> None:
+                        if detail_callback is not None:
+                            detail_callback("table_assist", t_done, t_tot, f"Table assist · table {t_done}/{t_tot}")
+
                     table_assist_stats = _assist_handwritten_tables(
                         original_regions,
                         prepared_png,
                         temp_dir,
                         page_number=1,
+                        cancel_check=cancel_check,
+                        table_progress_callback=_img_tbl_prog if detail_callback is not None else None,
                     )
                     table_assist_stats["elapsed_seconds"] = round(
                         time.perf_counter() - assist_start,
@@ -1291,6 +1282,7 @@ def process_pdf(
     interactive=True,
     progress_callback=None,
     cancel_check=None,
+    detail_callback=None,
     enable_llm_correction: bool = False,
     enable_handwriting_table_assist: bool = False,
     enable_stamp_removal: bool = False,
@@ -1310,6 +1302,7 @@ def process_pdf(
             pages=pages,
             progress_callback=progress_callback,
             cancel_check=cancel_check,
+            detail_callback=detail_callback,
             enable_llm_correction=enable_llm_correction,
             enable_handwriting_table_assist=enable_handwriting_table_assist,
             enable_stamp_removal=enable_stamp_removal,
@@ -1327,6 +1320,7 @@ def process_pdf(
     except Exception as exc:
         raise PDFCorruptError(f"Failed to open PDF (corrupt or invalid format): {exc}") from exc
 
+    effective_password = password
     if getattr(doc, "needs_pass", False) or getattr(doc, "is_encrypted", False):
         authenticated = False
         if password is not None:
@@ -1338,6 +1332,8 @@ def process_pdf(
                 )
                 if entered_pwd != "":
                     authenticated = bool(doc.authenticate(entered_pwd))
+                    if authenticated:
+                        effective_password = entered_pwd
             except (EOFError, KeyboardInterrupt):
                 authenticated = False
 
@@ -1358,6 +1354,7 @@ def process_pdf(
         doc_start = time.perf_counter()
 
         pages_data = []
+        pending_grid_ocr = []
         pending_table_assist = []
         page_dimensions = {}
         total_prep_time = 0.0
@@ -1380,12 +1377,16 @@ def process_pdf(
                 "table_min_pixels": 112896,
                 "table_max_pixels": 1003520,
             }
+        elif engine == OCR_ENGINE_VL:
+            vlm_extra_args = {"temperature": 0.0}
         else:
             vlm_extra_args = {}
         page_batch_size = 1
 
         digital_pages = set()
         for page_no in target_pages:
+            if cancel_check is not None and cancel_check():
+                raise ExtractionStoppedError("Extraction stopped by user.")
             if _page_has_extractable_text(doc[page_no - 1]):
                 digital_pages.add(page_no)
 
@@ -1404,17 +1405,16 @@ def process_pdf(
                 total_target_pages = len(target_pages)
 
                 digital_results: dict[int, dict] = {}
-                for page_no in target_pages:
-                    if page_no not in digital_pages:
-                        continue
-                    if cancel_check is not None and cancel_check():
-                        raise ExtractionStoppedError("Extraction stopped by user.")
-                    prep_start = time.perf_counter()
-                    page_obj = doc[page_no - 1]
-                    result = _extract_page_via_pymupdf(page_obj, page_no, prep_start)
+                digital_page_list = [p for p in target_pages if p in digital_pages]
+                worker_count = get_digital_worker_count()
+                min_parallel_pages = get_digital_parallel_min_pages()
+
+                def _record_digital_result(page_no: int, result: dict, *, track_prep_time: bool = True) -> None:
+                    nonlocal completed_count, total_prep_time
                     digital_results[page_no] = result
                     page_dimensions[page_no] = (result["width"], result["height"])
-                    total_prep_time += result["prep_time"]
+                    if track_prep_time:
+                        total_prep_time += result["prep_time"]
                     completed_count += 1
                     pbar.set_postfix({"method": "pymupdf", "regions": len(result["regions"])})
                     pbar.update(1)
@@ -1423,6 +1423,35 @@ def process_pdf(
                             progress_callback(completed_count, total_target_pages)
                         except Exception:
                             pass
+
+                if digital_page_list and worker_count > 1 and len(digital_page_list) >= min_parallel_pages:
+                    print(
+                        f"  [Speed] Parallel PyMuPDF: {min(worker_count, len(digital_page_list))} workers "
+                        f"for {len(digital_page_list)} digital page(s)"
+                    )
+                    digital_wall_start = time.perf_counter()
+                    try:
+                        extract_digital_pages_parallel(
+                            pdf_path,
+                            digital_page_list,
+                            password=effective_password,
+                            workers=worker_count,
+                            cancel_check=cancel_check,
+                            on_page_done=lambda pno, res: _record_digital_result(
+                                pno, res, track_prep_time=False
+                            ),
+                        )
+                    except DigitalExtractionCancelled as exc:
+                        raise ExtractionStoppedError(str(exc)) from exc
+                    total_prep_time += time.perf_counter() - digital_wall_start
+                else:
+                    for page_no in digital_page_list:
+                        if cancel_check is not None and cancel_check():
+                            raise ExtractionStoppedError("Extraction stopped by user.")
+                        prep_start = time.perf_counter()
+                        page_obj = doc[page_no - 1]
+                        result = _extract_page_via_pymupdf(page_obj, page_no, prep_start, cancel_check=cancel_check)
+                        _record_digital_result(page_no, result)
 
                 prev_ocr_tail = None
                 llm_stats = new_llm_stats() if enable_llm_correction else None
@@ -1467,6 +1496,7 @@ def process_pdf(
                         max_new_tokens=1024,
                         max_group_pixels=450000,
                         page_dims=[(m["width"], m["height"]) for m in batch_meta],
+                        cancel_check=cancel_check,
                         **scan_kwargs,
                     )
                     inf_time = time.perf_counter() - inf_start
@@ -1475,6 +1505,34 @@ def process_pdf(
 
                     for idx, meta in enumerate(batch_meta):
                         original_regions = per_page_regions[idx] if idx < len(per_page_regions) else []
+                        detected_grid = None
+                        defer_grid_to_indic = False
+                        if _GRID_TABLE_AVAILABLE and is_grid_table_fallback_enabled():
+                            detected_grid = detect_physical_table_grid(meta["img_path"])
+                            if detected_grid is not None and not _page_has_table_covering_grid(original_regions, detected_grid.bbox):
+                                if engine == OCR_ENGINE_VL and enable_handwriting_table_assist and indic_llama_assets_available():
+                                    defer_grid_to_indic = True
+                                else:
+                                    cell_fn, eng_label = _make_grid_cell_ocr_fn(engine, pipeline, vlm_extra_args)
+                                    whole_fn = _make_grid_whole_table_fn(engine, pipeline, vlm_extra_args)
+                                    try:
+                                        grid_reg = ocr_physical_grid_table(
+                                            meta["img_path"],
+                                            detected_grid,
+                                            ocr_cell_fn=cell_fn,
+                                            ocr_whole_table_fn=whole_fn,
+                                            temp_dir=temp_dir,
+                                            page_number=meta["page_no"],
+                                            engine_label=eng_label,
+                                            keep_temp=should_keep_temp_files(),
+                                            cancel_check=cancel_check,
+                                        )
+                                    except GridOCRCancelledError as exc:
+                                        raise ExtractionStoppedError("Extraction stopped by user.") from exc
+                                    if grid_reg is not None:
+                                        original_regions = merge_grid_table_into_regions(original_regions, grid_reg)
+                            else:
+                                detected_grid = None
 
                         before_text = regions_to_text(original_regions)
                         regions, page_layout = sort_reading_order(
@@ -1548,7 +1606,12 @@ def process_pdf(
                             },
                         }
                         pages_data.append(page_data)
-                        has_table_regions = any(region.get("type") == "table" for region in regions)
+                        if defer_grid_to_indic and detected_grid is not None:
+                            pending_grid_ocr.append((page_data, meta["img_path"], meta["page_no"], meta["width"], meta["height"], detected_grid))
+                        has_table_regions = any(
+                            region.get("type") == "table" and not region.get("has_physical_grid")
+                            for region in regions
+                        )
                         if enable_handwriting_table_assist and engine == OCR_ENGINE_VL and has_table_regions:
                             pending_table_assist.append((page_data, meta["img_path"], meta["page_no"]))
 
@@ -1561,45 +1624,156 @@ def process_pdf(
                             except Exception:
                                 pass
 
-                        if not should_keep_temp_files() and not (
-                            enable_handwriting_table_assist
-                            and engine == OCR_ENGINE_VL
-                            and has_table_regions
-                        ):
+                        keep_for_assist = (
+                            (enable_handwriting_table_assist and engine == OCR_ENGINE_VL and has_table_regions)
+                            or defer_grid_to_indic
+                        )
+                        if not should_keep_temp_files() and not keep_for_assist:
                             try:
                                 meta["img_path"].unlink(missing_ok=True)
                             except Exception:
                                 pass
 
-                for page_data, image_path, page_no in pending_table_assist:
-                    if cancel_check is not None and cancel_check():
-                        raise ExtractionStoppedError("Extraction stopped by user.")
-                    assist_start = time.perf_counter()
-                    page_stats = _assist_handwritten_tables(
-                        page_data["regions"],
-                        image_path,
-                        temp_dir,
-                        page_number=page_no,
-                    )
-                    page_elapsed = time.perf_counter() - assist_start
-                    page_stats["elapsed_seconds"] = round(page_elapsed, 2)
-                    page_data["handwriting_table_assist"] = page_stats
-                    page_data["timings"]["handwriting_table_assist_seconds"] = round(page_elapsed, 2)
-                    page_data["timings"]["inference_seconds"] = round(
-                        page_data["timings"]["inference_seconds"] + page_elapsed,
-                        2,
-                    )
-                    page_data["_comparison"]["after"] = regions_to_text(page_data["regions"])
-                    total_inf_time += page_elapsed
-                    if table_assist_summary is not None:
-                        for key in ("tables_found", "tables_attempted", "tables_updated", "review_cells", "tables_skipped"):
-                            table_assist_summary[key] += page_stats[key]
-                        table_assist_summary["elapsed_seconds"] = round(
-                            table_assist_summary["elapsed_seconds"] + page_elapsed,
+                try:
+                    total_grids = len(pending_grid_ocr)
+                    for g_idx, (page_data, image_path, page_no, pw, ph, grid) in enumerate(pending_grid_ocr):
+                        if cancel_check is not None and cancel_check():
+                            raise ExtractionStoppedError("Extraction stopped by user.")
+                        if detail_callback is not None:
+                            try:
+                                detail_callback(
+                                    "grid_ocr",
+                                    g_idx,
+                                    total_grids,
+                                    f"Grid OCR page {page_no} ({g_idx + 1}/{total_grids})",
+                                )
+                            except Exception:
+                                pass
+                        grid_start = time.perf_counter()
+                        cell_fn, eng_label = _make_grid_cell_ocr_fn(OCR_ENGINE_INDIC, pipeline, vlm_extra_args)
+                        whole_fn = _make_grid_whole_table_fn(OCR_ENGINE_INDIC, pipeline, vlm_extra_args)
+
+                        def _make_grid_prog(cur_idx: int, cur_pg: int):
+                            def _cb(c_done: int, c_tot: int) -> None:
+                                if detail_callback is not None:
+                                    label = (
+                                        f"Grid OCR page {cur_pg} ({cur_idx + 1}/{total_grids}) · whole table"
+                                        if c_tot == 1
+                                        else f"Grid OCR page {cur_pg} ({cur_idx + 1}/{total_grids}) · cell {c_done}/{c_tot}"
+                                    )
+                                    detail_callback("grid_ocr", cur_idx, total_grids, label)
+                            return _cb
+
+                        try:
+                            grid_reg = ocr_physical_grid_table(
+                                image_path,
+                                grid,
+                                ocr_cell_fn=cell_fn,
+                                ocr_whole_table_fn=whole_fn,
+                                temp_dir=temp_dir,
+                                page_number=page_no,
+                                engine_label=eng_label,
+                                keep_temp=should_keep_temp_files(),
+                                cancel_check=cancel_check,
+                                cell_progress_callback=_make_grid_prog(g_idx, page_no) if detail_callback is not None else None,
+                            )
+                        except GridOCRCancelledError as exc:
+                            raise ExtractionStoppedError("Extraction stopped by user.") from exc
+                        grid_elapsed = time.perf_counter() - grid_start
+                        if grid_reg is not None:
+                            merged_regs = merge_grid_table_into_regions(page_data["regions"], grid_reg)
+                            ordered_regs, new_layout = sort_reading_order(merged_regs, page_width=pw, page_height=ph)
+                            page_data["regions"] = ordered_regs
+                            page_data["layout"]["column_count"] = new_layout["column_count"]
+                            page_data["layout"]["column_boundaries"] = [round(v, 2) for v in new_layout.get("column_boundaries", [])]
+                            page_data["grid_table_ocr"] = dict(grid_reg.get("grid_table_ocr") or {})
+                            page_data["grid_table_ocr"]["elapsed_seconds"] = round(grid_elapsed, 2)
+                            page_data["_comparison"]["after"] = regions_to_text(ordered_regs)
+                        page_data["timings"]["grid_table_ocr_seconds"] = round(grid_elapsed, 2)
+                        page_data["timings"]["inference_seconds"] = round(
+                            page_data["timings"]["inference_seconds"] + grid_elapsed,
                             2,
                         )
+                        total_inf_time += grid_elapsed
+                        if detail_callback is not None:
+                            try:
+                                detail_callback(
+                                    "grid_ocr",
+                                    g_idx + 1,
+                                    total_grids,
+                                    f"Grid OCR page {page_no} done ({g_idx + 1}/{total_grids})",
+                                )
+                            except Exception:
+                                pass
+
+                    total_assists = len(pending_table_assist)
+                    for a_idx, (page_data, image_path, page_no) in enumerate(pending_table_assist):
+                        if cancel_check is not None and cancel_check():
+                            raise ExtractionStoppedError("Extraction stopped by user.")
+                        if detail_callback is not None:
+                            try:
+                                detail_callback(
+                                    "table_assist",
+                                    a_idx,
+                                    total_assists,
+                                    f"Table assist page {page_no} ({a_idx + 1}/{total_assists})",
+                                )
+                            except Exception:
+                                pass
+                        assist_start = time.perf_counter()
+
+                        def _make_assist_prog(cur_idx: int, cur_pg: int):
+                            def _cb(t_done: int, t_tot: int) -> None:
+                                if detail_callback is not None:
+                                    detail_callback(
+                                        "table_assist",
+                                        cur_idx,
+                                        total_assists,
+                                        f"Table assist page {cur_pg} ({cur_idx + 1}/{total_assists}) · table {t_done}/{t_tot}",
+                                    )
+                            return _cb
+
+                        page_stats = _assist_handwritten_tables(
+                            page_data["regions"],
+                            image_path,
+                            temp_dir,
+                            page_number=page_no,
+                            cancel_check=cancel_check,
+                            table_progress_callback=_make_assist_prog(a_idx, page_no) if detail_callback is not None else None,
+                        )
+                        page_elapsed = time.perf_counter() - assist_start
+                        page_stats["elapsed_seconds"] = round(page_elapsed, 2)
+                        page_data["handwriting_table_assist"] = page_stats
+                        page_data["timings"]["handwriting_table_assist_seconds"] = round(page_elapsed, 2)
+                        page_data["timings"]["inference_seconds"] = round(
+                            page_data["timings"]["inference_seconds"] + page_elapsed,
+                            2,
+                        )
+                        page_data["_comparison"]["after"] = regions_to_text(page_data["regions"])
+                        total_inf_time += page_elapsed
+                        if table_assist_summary is not None:
+                            for key in ("tables_found", "tables_attempted", "tables_updated", "review_cells", "tables_skipped"):
+                                table_assist_summary[key] += page_stats[key]
+                            table_assist_summary["elapsed_seconds"] = round(
+                                table_assist_summary["elapsed_seconds"] + page_elapsed,
+                                2,
+                            )
+                        if detail_callback is not None:
+                            try:
+                                detail_callback(
+                                    "table_assist",
+                                    a_idx + 1,
+                                    total_assists,
+                                    f"Table assist page {page_no} done ({a_idx + 1}/{total_assists})",
+                                )
+                            except Exception:
+                                pass
+                finally:
                     if not should_keep_temp_files():
-                        image_path.unlink(missing_ok=True)
+                        for _, img_p, *_ in pending_grid_ocr:
+                            img_p.unlink(missing_ok=True)
+                        for _, img_p, _ in pending_table_assist:
+                            img_p.unlink(missing_ok=True)
 
                 for page_no, result in digital_results.items():
                     original_regions = result["regions"]

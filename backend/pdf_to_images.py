@@ -280,16 +280,24 @@ def analyze_page_contrast(gray):
     }
 
 
-def remove_colored_stamps(img):
-    """Remove saturated colored stamps/seals/ink signatures while preserving black/gray text.
+def remove_colored_stamps(img, scope="all"):
+    """Remove saturated colored stamps/seals/ink signatures while preserving neutral black/gray text.
 
-    Works best on red, blue, green, purple, and orange ink stamps over black printed text.
-    Grayscale inputs are returned unchanged. Pixels blended very dark by overlapping black
-    ink remain protected so underlying characters stay readable.
+    - `scope="all"`: removes all chromatic ink regions (red, blue, green, purple, orange)
+      while keeping dark neutral printed/handwritten black text overlapping a stamp.
+    - `scope="full"`: removes chromatic stamp/pen ink (including blue/purple handwritten ink
+      inside stamps and routing notes) AND blanks out the interiors of confirmed closed
+      rectangular/circular stamp boxes so even dark/neutral handwritten inward numbers &
+      dates inside stamps are completely neglected, while preserving neutral black body text
+      outside stamps.
+    - `scope="seals_only"`: removes only dense circular/compact rubber seals so blue-pen
+      notes and thin rectangular inward stamps remain intact.
+    Grayscale inputs are returned unchanged.
     """
     if img is None or getattr(img, "ndim", 0) != 3 or img.shape[2] < 3:
-        return img, {"stamp_removal_applied": False, "stamps_removed_pixels": 0}
+        return img, {"stamp_removal_applied": False, "stamps_removed_pixels": 0, "stamp_scope": scope}
 
+    h, w = img.shape[:2]
     bgr = img[:, :, :3]
     b = bgr[:, :, 0].astype(np.float32)
     g = bgr[:, :, 1].astype(np.float32)
@@ -307,22 +315,104 @@ def remove_colored_stamps(img):
     b_diff = lab[:, :, 2].astype(np.float32) - 128.0
     chroma = np.hypot(a_diff, b_diff)
 
-    # Strong colored ink (red/blue/green/purple/orange) plus lighter anti-aliased stamp halos.
-    strong_color = (sat >= 52) & (c_diff >= 30.0) & (val >= 60)
-    subtle_tint = (chroma >= 14.0) & (c_diff >= 22.0) & (val >= 140)
-    color_mask = strong_color | subtle_tint
+    if scope == "full":
+        # Catch purple/blue/red/green stamps and dark blue-pen ink while leaving aged/yellowed
+        # paper (typically c_diff 8..14) and neutral black body text/grid rules (cdiff <= 9) intact.
+        strong_color = (sat >= 36) & (c_diff >= 18.0) & (val >= 45)
+        subtle_tint = (chroma >= 11.0) & (c_diff >= 16.0) & (val >= 85)
+        color_mask = strong_color | subtle_tint
+        # Protect only genuinely neutral black/gray body text (measured p90 cdiff=6..7 on scanned forms).
+        dark_text_core = (c_max <= 95.0) & (c_diff <= 9.0)
+    else:
+        # Strong colored ink (red/blue/green/purple/orange) plus lighter anti-aliased stamp halos.
+        strong_color = (sat >= 52) & (c_diff >= 30.0) & (val >= 60)
+        subtle_tint = (chroma >= 14.0) & (c_diff >= 22.0) & (val >= 140)
+        color_mask = strong_color | subtle_tint
+        # Protect dark neutral or slightly ink-tinted printed black/gray text overlapping a stamp.
+        dark_text_core = (c_max <= 95.0) & (c_diff <= 65.0)
 
-    # Protect dark neutral or slightly ink-tinted printed black/gray text overlapping a stamp.
-    dark_text_core = (c_max <= 95.0) & (c_diff <= 65.0)
     mask = color_mask & (~dark_text_core)
     raw_hits = int(mask.sum())
     if raw_hits < 40:
-        return bgr, {"stamp_removal_applied": True, "stamps_removed_pixels": 0}
+        return bgr, {"stamp_removal_applied": True, "stamps_removed_pixels": 0, "stamp_scope": scope}
+
+    interior_mask = np.zeros((h, w), dtype=bool)
+    if scope == "full":
+        raw_mask_u8 = mask.astype(np.uint8) * 255
+        # Close tiny breaks in thin rectangular inward stamp borders and circular seals.
+        close_k = max(9, (min(h, w) // 40) | 1)
+        closed = cv2.morphologyEx(
+            raw_mask_u8,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (close_k, close_k)),
+        )
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_area = max(350.0, w * h * 0.005)
+        max_area = w * h * 0.14
+        for cnt in contours:
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            outer_area = float(cv2.contourArea(cnt))
+            if outer_area < min_area or outer_area > max_area:
+                continue
+            aspect = bw / max(1.0, float(bh))
+            outer_fill = outer_area / max(1.0, float(bw * bh))
+            # Match either circular/compact rubber seals OR rectangular inward/office stamp frames.
+            is_seal = (0.60 <= aspect <= 1.55) and (outer_fill >= 0.42)
+            is_rect_stamp = (0.22 <= aspect <= 4.50) and (outer_fill >= 0.55)
+            if not (is_seal or is_rect_stamp):
+                continue
+            comp_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.drawContours(comp_u8, [cnt], -1, 255, thickness=-1)
+            raw_in_blob = int((raw_mask_u8[comp_u8 > 0] > 0).sum())
+            ink_density = raw_in_blob / max(1.0, float(bw * bh))
+            if ink_density >= 0.035:
+                # For rectangular stamps, expand slightly over border edges to wipe stamp labels & handwritten entries.
+                if is_rect_stamp:
+                    pad = max(3, min(8, int(round(min(bw, bh) * 0.06))))
+                    rx0, ry0 = max(0, bx - pad), max(0, by - pad)
+                    rx1, ry1 = min(w, bx + bw + pad), min(h, by + bh + pad)
+                    interior_mask[ry0:ry1, rx0:rx1] = True
+                else:
+                    interior_mask |= comp_u8 > 0
+
+    if scope == "seals_only":
+        raw_mask_u8 = mask.astype(np.uint8) * 255
+        close_k = max(11, (min(h, w) // 32) | 1)
+        closed = cv2.morphologyEx(
+            raw_mask_u8,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k)),
+        )
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        scoped_mask = np.zeros((h, w), dtype=bool)
+        min_area = max(400.0, w * h * 0.008)
+        for cnt in contours:
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            outer_area = float(cv2.contourArea(cnt))
+            if outer_area < min_area:
+                continue
+            aspect = bw / max(1.0, float(bh))
+            outer_fill = outer_area / max(1.0, float(bw * bh))
+            if not (0.65 <= aspect <= 1.50 and outer_fill >= 0.48):
+                continue
+            comp_u8 = np.zeros((h, w), dtype=np.uint8)
+            cv2.drawContours(comp_u8, [cnt], -1, 255, thickness=-1)
+            raw_in_blob = int((raw_mask_u8[comp_u8 > 0] > 0).sum())
+            ink_density = raw_in_blob / max(1.0, float(bw * bh))
+            # Match circular/compact official seals (hollow or solid); preserve thin rectangular inward stamps & pen notes.
+            if ink_density >= 0.09:
+                scoped_mask |= (comp_u8 > 0) & mask
+        if int(scoped_mask.sum()) < 40:
+            return bgr, {"stamp_removal_applied": True, "stamps_removed_pixels": 0, "stamp_scope": scope}
+        mask = scoped_mask
 
     # Dilate 1px to remove thin colored fringes around stamps without clipping black strokes.
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     mask_u8 = cv2.dilate((mask.astype(np.uint8) * 255), kernel, iterations=1)
-    final_mask = (mask_u8 > 0) & (~dark_text_core)
+    if scope == "full":
+        final_mask = ((mask_u8 > 0) & (~dark_text_core)) | interior_mask
+    else:
+        final_mask = (mask_u8 > 0) & (~dark_text_core)
 
     paper_mask = (~final_mask) & (c_max >= 170.0) & (sat <= 35)
     if int(paper_mask.sum()) >= 100:
@@ -335,22 +425,143 @@ def remove_colored_stamps(img):
     return cleaned, {
         "stamp_removal_applied": True,
         "stamps_removed_pixels": int(final_mask.sum()),
+        "stamp_scope": scope,
     }
 
 
-def preprocess_adaptive(img, max_skew=10.0, preserve_color=True, remove_stamps=False):
+def detect_degraded_archival_form(gray, contrast_stats=None):
+    """Detect degraded lined/taped archival forms without affecting clean handwritten pages."""
+    if gray is None or gray.ndim != 2 or min(gray.shape[:2]) < 120:
+        return False, {"inner_v": [], "inner_h_count": 0, "tape_blobs": []}
+
+    h, w = gray.shape
+    stats = contrast_stats or analyze_page_contrast(gray)
+    inv = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 25, 15)
+
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(40, h // 18)))
+    v_lines = cv2.morphologyEx(inv, cv2.MORPH_OPEN, v_kernel)
+    v_cols = np.where((v_lines > 0).sum(axis=0) > h * 0.30)[0]
+    v_groups = []
+    for x in v_cols:
+        if not v_groups or x > v_groups[-1][-1] + max(8, w // 50):
+            v_groups.append([int(x)])
+        else:
+            v_groups[-1].append(int(x))
+    inner_v = [int(np.mean(g)) for g in v_groups if w * 0.04 < np.mean(g) < w * 0.96]
+
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, w // 12), 1))
+    h_lines = cv2.morphologyEx(inv, cv2.MORPH_OPEN, h_kernel)
+    h_rows = np.where((h_lines > 0).sum(axis=1) > w * 0.35)[0]
+    h_groups = []
+    for y in h_rows:
+        if not h_groups or y > h_groups[-1][-1] + max(4, h // 120):
+            h_groups.append([int(y)])
+        else:
+            h_groups[-1].append(int(y))
+    inner_h = [int(np.mean(g)) for g in h_groups if h * 0.03 < np.mean(g) < h * 0.97]
+
+    # Large uniform mid-gray sticky-tape / dark stain patches (not dark text blocks or photos).
+    mid_gray = ((gray >= 110) & (gray <= 205)).astype(np.uint8) * 255
+    mid_open = cv2.morphologyEx(mid_gray, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
+    num_labels, labels, comp_stats, _ = cv2.connectedComponentsWithStats(mid_open)
+    tape_blobs = []
+    for idx in range(1, num_labels):
+        area = int(comp_stats[idx, cv2.CC_STAT_AREA])
+        if area < (w * h * 0.015) or area > (w * h * 0.25):
+            continue
+        vals = gray[labels == idx]
+        if vals.size and float(np.std(vals)) <= 32.0:
+            tape_blobs.append({
+                "bbox": (
+                    int(comp_stats[idx, cv2.CC_STAT_LEFT]),
+                    int(comp_stats[idx, cv2.CC_STAT_TOP]),
+                    int(comp_stats[idx, cv2.CC_STAT_WIDTH]),
+                    int(comp_stats[idx, cv2.CC_STAT_HEIGHT]),
+                ),
+                "area": area,
+                "label_id": idx,
+            })
+
+    # Guard against double-enhancing an already flattened pure-white normalized output
+    # (for example, re-uploading a preprocessed PNG after bicubic upscaling lifts ink_p02 slightly).
+    already_normalized = bool(
+        stats.get("is_clean")
+        and stats.get("bg_p90", 0.0) >= 254.0
+        and stats.get("bg_std", 99.0) <= 2.0
+        and not tape_blobs
+    )
+    # Never trigger on clean dark-ink digital tables, already-normalized pages, or normal handwritten notebooks.
+    is_archival = (not already_normalized) and (
+        (len(tape_blobs) >= 1 and len(inner_v) >= 1)
+        or (len(inner_v) >= 2 and len(inner_h) >= 3 and stats.get("ink_p02", 0.0) >= 70.0)
+    )
+    return is_archival, {
+        "inner_v": inner_v,
+        "inner_h_count": len(inner_h),
+        "tape_blobs": tape_blobs,
+    }
+
+
+def _enhance_degraded_archival_form(gray, form_info):
+    """Remove solid mid-gray tape blobs, flatten bleed-through, and lift faint pencil notes."""
+    out_gray = gray.copy()
+    h, w = out_gray.shape[:2]
+
+    paper_vals = out_gray[out_gray >= 200]
+    fill_val = int(np.median(paper_vals)) if paper_vals.size >= 100 else 255
+
+    tape_blobs = form_info.get("tape_blobs") or []
+    tape_removed_px = 0
+    if tape_blobs:
+        mid_gray = ((out_gray >= 110) & (out_gray <= 205)).astype(np.uint8) * 255
+        mid_open = cv2.morphologyEx(mid_gray, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
+        _, labels, comp_stats, _ = cv2.connectedComponentsWithStats(mid_open)
+        tape_mask = np.zeros((h, w), dtype=bool)
+        dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        for blob in tape_blobs:
+            lbl_id = blob.get("label_id")
+            if lbl_id is None or lbl_id >= comp_stats.shape[0]:
+                continue
+            comp_u8 = (labels == lbl_id).astype(np.uint8) * 255
+            dil = cv2.dilate(comp_u8, dil_kernel, iterations=1)
+            # Protect dark ink strokes (<105) passing across tape.
+            tape_mask |= (dil > 0) & (out_gray >= 105)
+        tape_removed_px = int(tape_mask.sum())
+        out_gray[tape_mask] = fill_val
+
+    # Local illumination flattening removes back-side bleed-through while keeping faint pencil visible.
+    kernel = max(41, (w // 12) | 1)
+    bg = cv2.GaussianBlur(out_gray, (kernel, kernel), 0)
+    bg = np.maximum(bg, 1)
+    norm = cv2.divide(out_gray, bg, scale=255).astype(np.float32)
+
+    paper_clean = norm >= 246.0
+    norm[paper_clean] = 255.0
+    stroke_mask = ~paper_clean
+    if np.any(stroke_mask):
+        scaled = np.clip((norm[stroke_mask] - 10.0) / (246.0 - 10.0), 0.0, 1.0)
+        norm[stroke_mask] = np.power(scaled, 2.2) * 255.0
+    enhanced = np.clip(norm, 0, 255).astype(np.uint8)
+    return enhanced, {"tape_removed_pixels": tape_removed_px}
+
+
+def preprocess_adaptive(img, max_skew=10.0, preserve_color=True, remove_stamps=False, stamp_scope="seals_only"):
     """Contrast-aware preprocessing that protects crisp Devanagari/English strokes.
 
-    - Optional `remove_stamps=True` strips colored ink stamps/seals/signatures before
-      crop and contrast analysis so stamps do not darken into gray OCR noise.
+    - Optional `remove_stamps=True` (default ON across API/CLI) uses `stamp_scope="seals_only"`
+      by default to strip dense circular/compact rubber seals while protecting blue-pen
+      handwriting (e.g. ballpoint notes/tables) and neutral black text. `scope="full"` and
+      `scope="all"` remain available programmatically for black-ink-only scans.
     - Clean, evenly lit pages keep original color/sharpness (deskew + white margin only),
       avoiding the thin-matra erosion caused by aggressive 92nd-percentile clipping.
+    - Degraded lined/taped archival forms receive targeted tape suppression, bleed-through
+      flattening, and faint-pencil enhancement without affecting normal English/Marathi pages.
     - Faint, low-contrast, or unevenly shadowed pages receive gentle illumination
       normalization, deskew, soft percentile stretch (1..97), and mild CLAHE.
     """
-    stamp_info = {"stamp_removal_applied": False, "stamps_removed_pixels": 0}
+    stamp_info = {"stamp_removal_applied": False, "stamps_removed_pixels": 0, "stamp_scope": stamp_scope}
     if remove_stamps:
-        img, stamp_info = remove_colored_stamps(img)
+        img, stamp_info = remove_colored_stamps(img, scope=stamp_scope)
 
     gray_full = to_gray(img)
     y0, y1, x0, x1 = _outer_edge_crop_bounds(gray_full)
@@ -358,6 +569,28 @@ def preprocess_adaptive(img, max_skew=10.0, preserve_color=True, remove_stamps=F
     stats = analyze_page_contrast(cropped_gray)
     info = dict(stats)
     info.update(stamp_info)
+
+    is_archival, form_info = detect_degraded_archival_form(cropped_gray, contrast_stats=stats)
+    if is_archival:
+        info["strategy"] = "archival_form"
+        info["form_vertical_lines"] = form_info["inner_v"]
+        info["form_tape_blobs"] = len(form_info["tape_blobs"])
+        norm, archival_info = _enhance_degraded_archival_form(cropped_gray, form_info)
+        info.update(archival_info)
+        angle = estimate_skew(norm, max_angle=max_skew)
+        info["skew_deg"] = angle
+        if abs(angle) >= 0.3:
+            norm = rotate_keep_size(norm, angle)
+        norm = cv2.copyMakeBorder(
+            norm,
+            OUTPUT_WHITE_MARGIN,
+            OUTPUT_WHITE_MARGIN,
+            OUTPUT_WHITE_MARGIN,
+            OUTPUT_WHITE_MARGIN,
+            cv2.BORDER_CONSTANT,
+            value=255,
+        )
+        return norm, info
 
     if stats["is_clean"]:
         info["strategy"] = "clean_color" if (preserve_color and img.ndim == 3) else "clean_gray"

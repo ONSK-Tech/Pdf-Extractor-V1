@@ -140,6 +140,23 @@ def inspect_extraction_quality(
                 "message": f"Page {page_no} {engine_label} inference took {inf_s:.1f}s (> {slow_page_threshold:.0f}s).",
             })
 
+        flagged_grid_cells = [
+            cell
+            for reg in page.get("regions", [])
+            for cell in (reg.get("grid_review_cells") or [])
+            if isinstance(cell, dict)
+        ]
+        if flagged_grid_cells:
+            reasons = sorted({str(c.get("reason") or "review") for c in flagged_grid_cells})
+            warnings.append({
+                "code": "grid_cells_need_review",
+                "page_number": page_no,
+                "message": (
+                    f"Page {page_no} has {len(flagged_grid_cells)} grid-table cell(s) flagged for review "
+                    f"({', '.join(reasons)})."
+                ),
+            })
+
     for err in screenshot_errors or []:
         warnings.append({
             "code": "screenshot_error",

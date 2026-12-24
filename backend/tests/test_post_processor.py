@@ -1,7 +1,6 @@
 """Unit and integration verification suite for `post_processor.py`, table safety, fidelity checks, and exports."""
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
 import zipfile

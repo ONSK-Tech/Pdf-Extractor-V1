@@ -12,6 +12,7 @@ Supports:
 from __future__ import annotations
 
 import base64
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -27,10 +28,18 @@ from vlm_server import (
     recover_managed_llama_server,
 )
 
-# Official IndicOCR text prompt from backend/models/indic-ocr-GGUF/idp_contract.py
+# Official IndicOCR prompts from backend/models/indic-ocr-GGUF/idp_contract.py.
+# Keep these EXACTLY as trained: IndicBlockOCR-Q8_0 is a small fine-tuned VLM and
+# negative/custom instructions ("do NOT use LaTeX", "blank") push it out of distribution.
 INDIC_TEXT_PROMPT = (
     "Transcribe the text in this image. Write any mathematical expressions in LaTeX, "
     "using $...$ for inline math and $$...$$ for display equations."
+)
+INDIC_PLAIN_TEXT_PROMPT = INDIC_TEXT_PROMPT
+INDIC_TABLE_HTML_PROMPT = (
+    "Convert this table image to HTML. Preserve the structure exactly, using colspan and "
+    "rowspan for merged cells and <br/> for line breaks within a cell. "
+    "Output only the HTML table."
 )
 
 _HTML_TABLE_BLOCK_RE = re.compile(r"(<table\b[^>]*>.*?</table>)", re.IGNORECASE | re.DOTALL)
@@ -61,13 +70,24 @@ def _is_recoverable_error(exc: Exception) -> bool:
     )
 
 
+def _default_indic_timeout() -> float:
+    raw = os.environ.get("INDIC_OCR_TIMEOUT", "").strip()
+    if raw:
+        try:
+            return max(30.0, float(raw))
+        except ValueError:
+            pass
+    return 300.0
+
+
 def _call_indic_completion(
     server_url: str,
     image_path: Path | str,
     prompt_text: str = INDIC_TEXT_PROMPT,
     max_tokens: int = 1600,
-    timeout: float = 180.0,
+    timeout: float | None = None,
 ) -> str:
+    effective_timeout = _default_indic_timeout() if timeout is None else float(timeout)
     marker = get_llama_media_marker(server_url)
     prompt_str = (
         f"<|im_start|>user\n{marker}{prompt_text}<|im_end|>\n"
@@ -81,10 +101,15 @@ def _call_indic_completion(
         },
         "temperature": 0,
         "repeat_penalty": 1.05,
+        "repeat_last_n": 128,
+        "dry_multiplier": 0.35,
+        "dry_base": 1.75,
+        "dry_allowed_length": 5,
+        "dry_penalty_last_n": 256,
         "n_predict": int(max_tokens),
         "cache_prompt": False,
     }
-    resp = requests.post(_completion_endpoint(server_url), json=payload, timeout=timeout)
+    resp = requests.post(_completion_endpoint(server_url), json=payload, timeout=effective_timeout)
     resp.raise_for_status()
     return str(resp.json().get("content") or "").strip()
 
@@ -93,8 +118,11 @@ def _transcribe_with_recovery(
     image_path: Path | str,
     prompt_text: str = INDIC_TEXT_PROMPT,
     max_tokens: int = 1600,
-    timeout: float = 180.0,
+    timeout: float | None = None,
+    cancel_check=None,
 ) -> str:
+    if cancel_check is not None and cancel_check():
+        raise InterruptedError("Extraction stopped by user.")
     if not indic_llama_assets_available():
         raise FileNotFoundError(
             "IndicOCR GGUF assets not found under backend/models/indic-ocr-GGUF/ "
@@ -109,6 +137,8 @@ def _transcribe_with_recovery(
             server_url, image_path, prompt_text=prompt_text, max_tokens=max_tokens, timeout=timeout
         )
     except Exception as first_exc:
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError("Extraction stopped by user.") from first_exc
         if not _is_recoverable_error(first_exc):
             raise
         cur = get_managed_llama_status()
@@ -125,6 +155,8 @@ def _transcribe_with_recovery(
                 rec["server_url"], image_path, prompt_text=prompt_text, max_tokens=max_tokens, timeout=timeout
             )
         except Exception as second_exc:
+            if cancel_check is not None and cancel_check():
+                raise InterruptedError("Extraction stopped by user.") from second_exc
             if force_cpu or not _is_recoverable_error(second_exc):
                 raise
             print(
@@ -282,11 +314,17 @@ def predict_indic_batch(
     image_paths: list[str],
     page_dims: list[tuple[float, float]] | None = None,
     max_tokens: int = 1600,
+    prompt_text: str = INDIC_TEXT_PROMPT,
+    cancel_check=None,
 ) -> list[list[dict[str, Any]]]:
     """Run offline `IndicBlockOCR-Q8_0` across `image_paths` and return per-page regions."""
     results: list[list[dict[str, Any]]] = []
     for idx, img_path in enumerate(image_paths):
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError("Extraction stopped by user.")
         pw, ph = page_dims[idx] if (page_dims and idx < len(page_dims)) else (1000.0, 1400.0)
-        raw_text = _transcribe_with_recovery(img_path, max_tokens=max_tokens)
+        raw_text = _transcribe_with_recovery(
+            img_path, prompt_text=prompt_text, max_tokens=max_tokens, cancel_check=cancel_check
+        )
         results.append(parse_indic_markdown_to_regions(raw_text, page_width=pw, page_height=ph))
     return results

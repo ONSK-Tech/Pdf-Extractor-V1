@@ -8,7 +8,7 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
-from table_export.html_parser import parse_html_tables, html_to_dataframes
+from table_export.html_parser import parse_html_tables
 
 def test_merged_and_empty_cells():
     html_sample = """
@@ -46,6 +46,18 @@ def test_merged_and_empty_cells():
     for r in t.grid:
         print("     ", r)
 
+def test_br_preserves_multiline_cell_text():
+    html_sample = """
+    <table>
+      <tr><th>Hearing</th></tr>
+      <tr><td>6/7/2000<br/>3 PM<br>Note</td></tr>
+    </table>
+    """
+    t = parse_html_tables(html_sample)[0]
+    assert t.grid[1][0] == "6/7/2000\n3 PM\nNote", repr(t.grid[1][0])
+    print("[OK] <br/> newlines preserved verbatim inside table cells.")
+
+
 def test_real_ppstructure_html():
     real_file = _BACKEND_DIR / "outputs" / "table_html" / "table_1_p01_r9.html"
     if real_file.exists():
@@ -59,5 +71,6 @@ def test_real_ppstructure_html():
 
 if __name__ == "__main__":
     test_merged_and_empty_cells()
+    test_br_preserves_multiline_cell_text()
     test_real_ppstructure_html()
     print("\nALL STEP 2 TESTS PASSED!")

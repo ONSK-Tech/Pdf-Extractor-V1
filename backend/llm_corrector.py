@@ -244,15 +244,6 @@ def _record_llm_model(stats: dict[str, Any] | None, model: str) -> None:
     stats["model"] = model if len(models_used) == 1 else "mixed"
 
 
-def _is_valid_length_ratio(original: str, corrected: str) -> bool:
-    orig_len = len(original.strip())
-    corr_len = len(corrected.strip())
-    if orig_len == 0 or corr_len == 0:
-        return False
-    ratio = corr_len / orig_len
-    return MIN_LENGTH_RATIO <= ratio <= MAX_LENGTH_RATIO
-
-
 def _validate_devanagari_structure(original: str, candidate: str) -> tuple[bool, str]:
     char_ratio = len(candidate) / max(1, len(original))
     if not MIN_LENGTH_RATIO <= char_ratio <= MAX_LENGTH_RATIO:

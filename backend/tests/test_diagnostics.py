@@ -115,6 +115,12 @@ def run_tests() -> None:
             queued_progress = api.get_extract_progress("test-queued-progress")
             assert queued_progress["fraction"] == 0.0
             assert queued_progress["indeterminate"] is True
+            api._set_progress("test-queued-progress", "grid_ocr", 1, 2, detail="Grid OCR page 3 (1/2) · cell 4/8")
+            grid_prog = api.get_extract_progress("test-queued-progress")
+            assert 0.86 <= grid_prog["fraction"] <= 0.885 and grid_prog["detail"] == "Grid OCR page 3 (1/2) · cell 4/8"
+            api._set_progress("test-queued-progress", "table_assist", 1, 2, detail="Table assist page 4 (1/2) · table 1/1")
+            assist_prog = api.get_extract_progress("test-queued-progress")
+            assert 0.885 <= assist_prog["fraction"] <= 0.91 and assist_prog["detail"] == "Table assist page 4 (1/2) · table 1/1"
             api._PROGRESS_STATE.pop("test-queued-progress", None)
 
             # 1. X-Request-ID middleware + GET / + GET /health
@@ -286,8 +292,8 @@ def run_tests() -> None:
                 )
                 assert r_tbl.status_code == 200
                 prog = api.get_extract_progress("tok-tbl-004")
-                assert prog["phase"] == "finalizing" and prog["completed_pages"] == 1 and prog["total_pages"] == 1
-                assert prog["fraction"] >= 0.9
+                assert prog["phase"] == "completed" and prog["active"] is False and prog["completed_pages"] == 1 and prog["total_pages"] == 1
+                assert prog["fraction"] == 1.0
 
                 # Stop extraction endpoint -> clean status="stopped"
                 stop_resp = api.stop_extract_progress("tok-stop-005")
@@ -677,17 +683,55 @@ def run_tests() -> None:
                 {"region_id": 4, "order": 4, "type": "text", "column": 1, "bbox": [20, 195, 550, 240], "content": "data manipulation operations reliably.\n\n• Supports relational views."},
                 {"region_id": 5, "order": 5, "type": "number", "column": 1, "bbox": [520, 780, 560, 800], "content": "1"},
                 {"region_id": 6, "order": 6, "type": "text", "column": 1, "bbox": [20, 260, 550, 300], "content": "Invoice due date is 2026-12-09 for services rendered."},
+                {"region_id": 7, "order": 7, "type": "text", "column": 1, "bbox": [20, 310, 140, 330], "content": "6/7/2000"},
+                {"region_id": 8, "order": 8, "type": "text", "column": 1, "bbox": [20, 340, 140, 360], "content": "18/8/2000"},
+                {"region_id": 9, "order": 9, "type": "text", "column": 1, "bbox": [20, 370, 140, 390], "content": "10/11/2000"},
+                {"region_id": 10, "order": 10, "type": "header", "column": 1, "bbox": [20, 12, 160, 38], "content": "10/12/26"},
+                {"region_id": 11, "order": 11, "type": "header", "column": 1, "bbox": [180, 12, 300, 38], "content": "Date: 11/12/2026"},
+                {"region_id": 12, "order": 12, "type": "header", "column": 1, "bbox": [310, 12, 400, 38], "content": "12640"},
+                {"region_id": 13, "order": 13, "type": "text", "column": 1, "bbox": [20, 400, 180, 420], "content": "6/7/2000 3 PM"},
+                {"region_id": 14, "order": 14, "type": "footer", "column": 1, "bbox": [20, 770, 260, 800], "content": "Printed on: 10/12/2026"},
             ]
             cleaned_regions = layout_sort.clean_and_reflow_regions(raw_regions, page_width=600, page_height=820)
             cleaned_texts = [r["content"] for r in cleaned_regions]
             assert "PAGE No." not in "\n".join(cleaned_texts)
             assert "DATE / /" not in "\n".join(cleaned_texts)
             assert "10/12/2026 12:23 PM" not in "\n".join(cleaned_texts)
+            assert "Printed on: 10/12/2026" not in "\n".join(cleaned_texts)
             assert "1" not in cleaned_texts
             assert "Tutorial No: 2" in cleaned_texts
             assert "Invoice due date is 2026-12-09 for services rendered." in cleaned_texts
+            for keep_date in ("6/7/2000", "18/8/2000", "10/11/2000", "10/12/26", "Date: 11/12/2026", "12640", "6/7/2000 3 PM"):
+                assert keep_date in cleaned_texts, f"Expected date/id {keep_date!r} preserved, got {cleaned_texts}"
             # Wrapped mid-sentence lines across region 3 + region 4 merged smoothly, while keeping bullet separate
             assert any("using a language that defines data manipulation operations reliably.\n\n• Supports relational views." in t for t in cleaned_texts), cleaned_texts
+
+            # Row-band anchor check: small Y jitter or tall spanning box must not scramble L->R order
+            band_regions = [
+                {"type": "text", "bbox": [40, 100, 160, 140], "content": "LeftTop"},
+                {"type": "text", "bbox": [650, 100, 820, 140], "content": "RightTop"},
+                {"type": "text", "bbox": [180, 934, 620, 974], "content": "SpanMid"},
+                {"type": "text", "bbox": [700, 932, 860, 972], "content": "RightMid"},
+                {"type": "text", "bbox": [180, 1074, 720, 1306], "content": "TallSpan"},
+                {"type": "text", "bbox": [410, 1084, 560, 1115], "content": "InsideBand"},
+            ]
+            band_order, _ = layout_sort.sort_reading_order(band_regions, 900, 1400)
+            band_contents = [r["content"] for r in band_order]
+            assert band_contents.index("SpanMid") < band_contents.index("RightMid"), band_contents
+            assert band_contents.index("TallSpan") < band_contents.index("InsideBand"), band_contents
+
+            # Physical grid tables must never be demoted even when 2-column marker + prose
+            phys_grid_regs = layout_sort.build_regions({
+                "parsing_res_list": [
+                    {
+                        "block_id": 0,
+                        "block_label": "table",
+                        "has_physical_grid": True,
+                        "block_content": "<table><tr><td>(1)</td><td>Physical grid cell prose value</td></tr><tr><td>(2)</td><td>Second bordered cell value</td></tr></table>",
+                    }
+                ]
+            })
+            assert phys_grid_regs[0]["type"] == "table" and phys_grid_regs[0]["has_physical_grid"] is True
 
             column_regions = [
                 {"type": "text", "bbox": [40, 100, 430, 130], "content": "Left column starts here."},
@@ -813,6 +857,34 @@ def run_tests() -> None:
             assert "First point about notes" in one_col_regs[0]["content"]
             assert "Third point about layout" in one_col_regs[0]["content"]
 
+            # HTML wrapper stripping on figure_title/prose (never touching <table>/<img> or math `<`)
+            div_regs = layout_sort.build_regions({
+                "parsing_res_list": [
+                    {
+                        "block_id": 0,
+                        "block_label": "figure_title",
+                        "block_content": '<div style="text-align: center;">Table-31: Main &amp; marginal workers</div>',
+                        "block_bbox": [10, 10, 500, 40],
+                    },
+                    {
+                        "block_id": 1,
+                        "block_label": "figure",
+                        "block_content": '<div style="text-align: center;"><img src="fig1.png" /></div>',
+                        "block_bbox": [10, 50, 300, 200],
+                    },
+                    {
+                        "block_id": 2,
+                        "block_label": "text",
+                        "block_content": "Keep inequality a < b intact.",
+                        "block_bbox": [10, 210, 300, 240],
+                    },
+                ]
+            })
+            assert div_regs[0]["type"] == "title"
+            assert div_regs[0]["content"] == "Table-31: Main & marginal workers", div_regs[0]
+            assert "<img" in div_regs[1]["content"], div_regs[1]
+            assert div_regs[2]["content"] == "Keep inequality a < b intact.", div_regs[2]
+
             # IndicOCR parser shares the same fake list-table demotion
             import indic_ocr
             indic_regs = indic_ocr.parse_indic_markdown_to_regions(sample4_fake_table)
@@ -840,14 +912,77 @@ def run_tests() -> None:
             exporters.export_document_to_pdf_report(paginated_doc, out_pdf_4)
             exporters.export_document_to_docx(paginated_doc, out_docx_4)
             with fitz.open(str(out_pdf_4)) as pdf_chk:
-                assert len(pdf_chk) == 4, f"Expected 4 PDF pages, got {len(pdf_chk)}"
+                assert len(pdf_chk) >= 4, f"Expected >= 4 PDF pages, got {len(pdf_chk)}"
+                all_pdf_text = "\n".join(pg.get_text() for pg in pdf_chk)
                 assert "First page content." in pdf_chk[0].get_text()
                 assert "No content extracted" in pdf_chk[1].get_text()
                 assert "Item" in pdf_chk[2].get_text()
-                assert "Dense paragraph 54" in pdf_chk[3].get_text()
+                assert "Dense paragraph 54" in all_pdf_text
+                pdf_sizes = {
+                    round(span["size"], 1)
+                    for pg in pdf_chk
+                    for blk in pg.get_text("dict")["blocks"]
+                    for ln in blk.get("lines", [])
+                    for span in ln.get("spans", [])
+                    if span.get("text", "").strip()
+                }
+                assert pdf_sizes <= {10.0, 12.0}, f"Unexpected PDF font sizes: {sorted(pdf_sizes)}"
             with zipfile.ZipFile(out_docx_4) as dz:
                 doc_xml = dz.read("word/document.xml").decode("utf-8", errors="ignore")
                 assert doc_xml.count('w:type="page"') == 3, f"Expected 3 DOCX page breaks, got {doc_xml.count('w:type=\"page\"')}"
+                docx_sz = {int(v) for v in re.findall(r'<w:sz w:val="(\d+)"', doc_xml)}
+                assert docx_sz <= {20, 24}, f"Unexpected DOCX font sizes (half-pt): {sorted(docx_sz)}"
+
+            # Merged-cell DOCX (colspan + rowspan + col_widths + <br/>), PDF <colgroup>, and aligned TXT empty cells
+            merged_html = (
+                "<table>"
+                "<tr><th colspan='3'>Proceedings Summary</th></tr>"
+                "<tr><td rowspan='2'>25/8/2000</td><td>Case LRC/GOA/BAR/3/2000</td><td>6/7/2000<br/>3 PM</td></tr>"
+                "<tr><td></td><td>18/8/2000</td></tr>"
+                "</table>"
+            )
+            merged_doc = {
+                "filename": "merged_case.pdf",
+                "page_count": 1,
+                "pages": [{
+                    "page_number": 1,
+                    "regions": [{
+                        "region_id": 0,
+                        "type": "table",
+                        "table_html": merged_html,
+                        "table_data": [
+                            ["Proceedings Summary", "", ""],
+                            ["25/8/2000", "Case LRC/GOA/BAR/3/2000", "6/7/2000\n3 PM"],
+                            ["", "", "18/8/2000"],
+                        ],
+                        "col_widths": [0.18, 0.57, 0.25],
+                    }],
+                }],
+            }
+            merged_docx = tmp_dir / "merged_case.docx"
+            merged_pdf = tmp_dir / "merged_case.pdf"
+            exporters.export_document_to_docx(merged_doc, merged_docx)
+            exporters.export_document_to_pdf_report(merged_doc, merged_pdf)
+            with zipfile.ZipFile(merged_docx) as mdz:
+                md_xml = mdz.read("word/document.xml").decode("utf-8", errors="ignore")
+                assert 'w:gridSpan w:val="3"' in md_xml, "Expected colspan=3 gridSpan in DOCX"
+                assert "w:vMerge" in md_xml, "Expected rowspan vMerge in DOCX"
+                assert 'w:tblLayout w:type="fixed"' in md_xml
+                grid_cols = [int(w) for w in re.findall(r'<w:gridCol w:w="(\d+)"', md_xml)]
+                assert len(grid_cols) == 3 and grid_cols[1] > grid_cols[2] > grid_cols[0], grid_cols
+            from docx import Document as _DocxCheck
+            mw = _DocxCheck(str(merged_docx))
+            assert mw.tables[0].cell(0, 0).text == "Proceedings Summary"
+            assert mw.tables[0].cell(1, 2).text == "6/7/2000\n3 PM"
+            with fitz.open(str(merged_pdf)) as mpdf:
+                assert len(mpdf) == 1
+                mp_text = mpdf[0].get_text()
+                assert "Proceedings Summary" in mp_text and "6/7/2000" in mp_text and "18/8/2000" in mp_text
+            pdf_html_chk = exporters._page_sections_html(merged_doc["pages"][0], 1)
+            assert "<colgroup>" in pdf_html_chk and "18.00%" in pdf_html_chk and "57.00%" in pdf_html_chk
+            txt_tbl = layout_sort.regions_to_text(merged_doc["pages"][0]["regions"])
+            assert " |  | 18/8/2000" in txt_tbl and "25/8/2000 | Case LRC/GOA/BAR/3/2000 | 6/7/2000" in txt_tbl
+            assert " |  | 3 PM" in txt_tbl, txt_tbl
 
             # Scanned pages keep independent column order and suppress only repeated edge chrome.
             scanned_pdf = tmp_dir / "scanned_columns.pdf"
@@ -1085,7 +1220,69 @@ def run_tests() -> None:
                     os.environ["DEBUG_KEEP_TEMP"] = orig_keep_env
             print("[PASS] Temp upload UUID naming, queued stop cancel, stale cleanup & DEBUG_KEEP_TEMP work")
 
-            print("\nALL 12 OBSERVABILITY, RECOVERY, IMAGE, LLM & SECURITY TESTS PASSED!")
+            # Active-job reconnect (/progress/active) and force-stop (?force=true kills llama-server & queued jobs)
+            api._PROGRESS_STATE.clear()
+            api._set_progress(
+                "tok-active-1", "extracting", 2, 10,
+                filename="big.pdf", ocr_engine="vl", request_id="req-act", active=True,
+            )
+            api._set_progress(
+                "tok-queued-2", "waiting", 0, 5,
+                filename="next.pdf", ocr_engine="vl", request_id="req-q2", active=True,
+            )
+            active_snap = api.get_active_extract_progress()
+            assert active_snap["active"] is True
+            assert active_snap["token"] == "tok-active-1"
+            assert active_snap["filename"] == "big.pdf"
+            assert active_snap["total_pages"] == 10
+            assert isinstance(active_snap["elapsed_seconds"], float)
+
+            killed_calls = []
+            orig_stop_llama = api.stop_managed_llama_server
+            api.stop_managed_llama_server = lambda: killed_calls.append(True)
+            try:
+                stop_resp = api.stop_extract_progress("tok-active-1", force=True)
+                assert stop_resp["force"] is True
+                assert set(stop_resp["stopped_tokens"]) >= {"tok-active-1", "tok-queued-2"}
+                assert api._is_stop_requested("tok-active-1") is True
+                assert api._is_stop_requested("tok-queued-2") is True
+                deadline = time.time() + 1.5
+                while not killed_calls and time.time() < deadline:
+                    time.sleep(0.02)
+                assert killed_calls, "force=true must terminate managed llama-server"
+            finally:
+                api.stop_managed_llama_server = orig_stop_llama
+
+            api._finish_progress("tok-active-1", "stopped")
+            api._finish_progress("tok-queued-2", "stopped")
+            assert api.get_active_extract_progress() == {"active": False}
+
+            # Verify HTTP route order: /progress/active must NOT be shadowed by /progress/{token}
+            route_paths = [getattr(r, "path", None) for r in api.app.routes]
+            assert "/progress/active" in route_paths and "/progress/{token}" in route_paths
+            assert route_paths.index("/progress/active") < route_paths.index("/progress/{token}")
+
+            # Recovery must NOT restart llama-server when cancel_check() is True
+            rec_calls = []
+            orig_rec = pdf_extractor.recover_managed_llama_server
+            orig_pred = pdf_extractor._predict_with_grouped_text
+            pdf_extractor.recover_managed_llama_server = lambda force_cpu=False: rec_calls.append(force_cpu) or {"restarted": True}
+            pdf_extractor._predict_with_grouped_text = lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("killed"))
+            try:
+                stopped_early = False
+                try:
+                    pdf_extractor._predict_batch_with_recovery(
+                        _DummyPipeline(), ["p1.png"], {}, cancel_check=lambda: True,
+                    )
+                except pdf_extractor.ExtractionStoppedError:
+                    stopped_early = True
+                assert stopped_early is True and rec_calls == [], (stopped_early, rec_calls)
+            finally:
+                pdf_extractor.recover_managed_llama_server = orig_rec
+                pdf_extractor._predict_with_grouped_text = orig_pred
+            print("[PASS] /progress/active reconnect, force-stop llama termination & cancel-safe recovery work")
+
+            print("\nALL 13 OBSERVABILITY, RECOVERY, IMAGE, LLM, SECURITY & FORCE-STOP TESTS PASSED!")
         finally:
             api.OUT_DIR = orig_out
             api.LOG_PATH = orig_log

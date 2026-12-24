@@ -109,6 +109,43 @@ def rows_to_html(rows):
     return "\n".join(out)
 
 
+_DOT_OR_EMPTY_CELL_RE = re.compile(r"^[\s._\-…]*$")
+
+
+def collapse_runaway_table_rows(rows: list, *, min_run: int = 3) -> list:
+    """Collapse runaway consecutive blank or dot-only OCR loop rows while preserving real rows.
+
+    Only collapses runs of >= `min_run` consecutive rows where EVERY cell is empty or pure
+    dots/dashes/underscores (e.g. 123x dotted lines or 163x blank rows from VLM loops).
+    Real data rows and short 1-2 blank row gaps stay untouched.
+    """
+    if not isinstance(rows, list) or len(rows) < min_run:
+        return rows
+
+    def _is_empty_or_dots(row) -> bool:
+        if not isinstance(row, (list, tuple)):
+            return False
+        return all(_DOT_OR_EMPTY_CELL_RE.match(str(c or "")) for c in row)
+
+    out: list = []
+    idx = 0
+    n = len(rows)
+    while idx < n:
+        if not _is_empty_or_dots(rows[idx]):
+            out.append(rows[idx])
+            idx += 1
+            continue
+        end = idx
+        while end < n and _is_empty_or_dots(rows[end]):
+            end += 1
+        if (end - idx) >= min_run:
+            out.append(rows[idx])
+        else:
+            out.extend(rows[idx:end])
+        idx = end
+    return out
+
+
 def table_representation(content):
     content = plain_text(content)
     if not content:
@@ -119,7 +156,11 @@ def table_representation(content):
             try:
                 extracted = parse_html_tables(content)
                 if extracted and extracted[0].grid:
-                    return content, extracted[0].grid
+                    grid = extracted[0].grid
+                    collapsed = collapse_runaway_table_rows(grid)
+                    if len(collapsed) < len(grid) and not _HTML_SPAN_ATTR_RE.search(content):
+                        return rows_to_html(collapsed), collapsed
+                    return content, grid
             except Exception:
                 pass
         parser = TableHTMLParser()
@@ -129,19 +170,41 @@ def table_representation(content):
             pass
         rows = parser.rows
         if rows:
+            collapsed = collapse_runaway_table_rows(rows)
+            if len(collapsed) < len(rows) and not _HTML_SPAN_ATTR_RE.search(content):
+                return rows_to_html(collapsed), collapsed
             return content, rows
 
     rows = markdown_table_to_rows(content)
     if rows:
+        rows = collapse_runaway_table_rows(rows)
         return rows_to_html(rows), rows
 
     rows = [[content]]
     return rows_to_html(rows), rows
 
 
+_HTML_WRAPPER_TAG_RE = re.compile(r"</?(?:div|p|center|span)\b[^>]*>", re.IGNORECASE)
+_HTML_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_PROTECTED_HTML_BLOCK_RE = re.compile(r"<(?:table|img)\b", re.IGNORECASE)
+
+
+def _strip_html_wrapper_tags(text: str) -> str:
+    """Remove PaddleOCR-VL HTML layout wrappers (e.g. <div style='text-align: center;'>) from prose/titles."""
+    if not text or "<" not in text or _PROTECTED_HTML_BLOCK_RE.search(text):
+        return text
+    if not _HTML_WRAPPER_TAG_RE.search(text) and not _HTML_BR_TAG_RE.search(text):
+        return text
+    cleaned = _HTML_BR_TAG_RE.sub("\n", text)
+    cleaned = _HTML_WRAPPER_TAG_RE.sub("", cleaned)
+    cleaned = html.unescape(cleaned)
+    cleaned = "\n".join(line.strip() for line in cleaned.splitlines())
+    return cleaned.strip()
+
+
 def normalize_label(label):
     raw = str(label or "text").strip().lower().replace("-", "_").replace(" ", "_")
-    if raw in {"doc_title", "title", "paragraph_title", "section_title", "heading"}:
+    if raw in {"doc_title", "title", "paragraph_title", "section_title", "heading", "figure_title", "table_title"}:
         return "title"
     if raw in {"table", "table_body", "table_caption"}:
         return "table"
@@ -199,14 +262,17 @@ def _has_explicit_table_header(table_html: str) -> bool:
     return sum(1 for cell in th_cells if cell) >= 2
 
 
-def table_to_list_text(table_html: str, table_data) -> str | None:
+def table_to_list_text(table_html: str, table_data, has_physical_grid: bool = False) -> str | None:
     """Convert ruled-paper/list misclassifications back into plain bulleted/numbered text.
 
-    Only demotes tables when there are no merged cells (`colspan`/`rowspan`), no explicit
-    `<thead>`/`<th>` multi-column header, and the extracted grid is clearly either:
+    Only demotes tables when `has_physical_grid` is False, there are no merged cells
+    (`colspan`/`rowspan`), no explicit `<thead>`/`<th>` multi-column header, and the
+    extracted grid is clearly either:
     - A 2-column marker + prose list (col 0 has only markers like `(1)`, `1.`, `•`, `①`), or
     - A 1-column stack of >= 3 non-numeric text lines.
     """
+    if has_physical_grid:
+        return None
     if not isinstance(table_data, (list, tuple)) or not table_data:
         return None
     html_str = str(table_html or "")
@@ -302,6 +368,8 @@ def build_regions(payload, exclude_seal_regions: bool = False):
         if exclude_seal_regions and (raw_label in _SEAL_LIKE_LABELS or label in _SEAL_LIKE_LABELS):
             continue
         content = plain_text(block.get("block_content") or block.get("content"))
+        if label != "table":
+            content = _strip_html_wrapper_tags(content)
         bbox = to_builtin(block.get("block_bbox") or block.get("bbox"))
         region = {
             "region_id": block.get("block_id", idx),
@@ -311,8 +379,15 @@ def build_regions(payload, exclude_seal_regions: bool = False):
             "content": content,
         }
         if label == "table":
+            has_physical_grid = bool(block.get("has_physical_grid"))
+            if has_physical_grid:
+                region["has_physical_grid"] = True
             table_html, table_data = table_representation(content)
-            list_text = table_to_list_text(table_html, table_data)
+            list_text = table_to_list_text(
+                table_html,
+                table_data,
+                has_physical_grid=has_physical_grid,
+            )
             if list_text:
                 region["type"] = "text"
                 region["content"] = list_text
@@ -468,8 +543,8 @@ def sort_reading_order(regions, page_width, page_height=None):
     for index, region in enumerate(regions):
         box = region.get("_bbox_xyxy")
         if region.get("column") == 0 and box:
-            anchors.append((box[1], box[3], index))
-    anchors.sort(key=lambda item: (item[0], item[1], item[2]))
+            anchors.append((box[1], box[3], index, box[0]))
+    anchors.sort(key=lambda item: (item[0], item[1], item[3], item[2]))
 
     def sort_key(item):
         region, original_index = item
@@ -477,16 +552,31 @@ def sort_reading_order(regions, page_width, page_height=None):
         if box:
             x1, y1, x2, y2 = box
         else:
-            x1 = y1 = 0.0
+            x1 = y1 = x2 = y2 = 0.0
 
         if region.get("column") == 0 and box:
             anchor_position = next(
                 (i for i, anchor in enumerate(anchors) if anchor[2] == original_index),
                 len(anchors),
             )
-            return (anchor_position, 1, 0, y1, x1, original_index)
+            return (anchor_position, 1, x1, y1, original_index)
 
-        section = sum(1 for anchor_y, _anchor_bottom, _idx in anchors if anchor_y < y1)
+        # Keep non-spanning blocks that sit vertically inside a spanning anchor's row band
+        # ordered left-to-right alongside that anchor instead of jumping ahead/behind due
+        # to small Y jitter or tall multi-line cells.
+        if box and anchors:
+            block_h = max(1.0, y2 - y1)
+            best_anchor = None
+            best_overlap = 0.0
+            for pos, (anchor_y, anchor_bottom, _idx, _ax1) in enumerate(anchors):
+                overlap = min(y2, anchor_bottom) - max(y1, anchor_y)
+                if overlap >= 0.5 * block_h and overlap > best_overlap:
+                    best_overlap = overlap
+                    best_anchor = pos
+            if best_anchor is not None:
+                return (best_anchor, 1, x1, y1, original_index)
+
+        section = sum(1 for anchor_y, _anchor_bottom, _idx, _ax1 in anchors if anchor_y < y1)
         column = int(region.get("column", 1) or 1)
         if layout["column_count"] <= 1:
             return (section, 0, 1, y1, x1, original_index)
@@ -511,8 +601,16 @@ def regions_to_text(regions):
         content = region.get("content") or ""
         if region.get("type") == "table":
             lines.append("[TABLE]")
-            for row in region.get("table_data", []):
-                lines.append(" | ".join(str(cell) for cell in row))
+            rows = [r for r in (region.get("table_data") or []) if isinstance(r, (list, tuple))]
+            max_cols = max((len(r) for r in rows), default=0)
+            for row in rows:
+                padded = [str(c if c is not None else "").replace("\r\n", "\n").replace("\r", "\n") for c in row]
+                if len(padded) < max_cols:
+                    padded.extend([""] * (max_cols - len(padded)))
+                cell_lines = [cell.split("\n") for cell in padded]
+                row_line_count = max((len(cl) for cl in cell_lines), default=1)
+                for sub_idx in range(row_line_count):
+                    lines.append(" | ".join(cl[sub_idx] if sub_idx < len(cl) else "" for cl in cell_lines))
         elif content:
             lines.append(f"[{region.get('type', 'TEXT').upper()}] {content}")
     return "\n".join(lines)
@@ -615,13 +713,45 @@ _STANDALONE_LIST_OR_HEADING_RE = re.compile(
     r"^(?:#{1,6}\s+|[•\-\*\u2460-\u2473]|\(?[a-zA-Z0-9\u0966-\u096F]{1,3}[.)]\s+|rule\s+\d+\b|tutorial\s+no\b|que(?:stion)?\.?\s*\d*\b)",
     re.IGNORECASE,
 )
+_STANDALONE_DATE_OR_CODE_RE = re.compile(
+    r"^(?:(?:date|dated|inward\s*no\.?|sr\.?\s*no\.?|no\.?)\s*[:/\-]?\s*)?"
+    r"(?:\d{1,4}[/\-\.]\d{1,2}(?:[/\-\.]\d{1,4})?|\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?)"
+    r"(?:\s+\d{1,2}(?::\d{2})?\s*(?:am|pm))?\.?$",
+    re.IGNORECASE,
+)
+
+
+def _is_standalone_date_or_code_line(line: str) -> bool:
+    s = line.strip()
+    return bool(s and _STANDALONE_DATE_OR_CODE_RE.match(s))
 _MATH_LINE_CHARS = set("πσ∧∨∑∫≈≠≤≥∞√⊂⊃∈∉∪∩→←⇒⇔")
 _SENTENCE_ENDING_CHARS = (".", "?", "!", ":", ";", "।", "॥")
 _REFLOWABLE_REGION_TYPES = frozenset({"text", "paragraph", "content", "caption", "footnote"})
 
 
+_NUMERIC_DATE_RE = re.compile(
+    r"\b(?:\d{4}[/\-\.]\d{1,2}[/\-\.]\d{1,2}|\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4})\b"
+)
+_MONTH_DATE_RE = re.compile(
+    r"\b(?:\d{1,2}\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"(?:\s+\d{1,2})?(?:,?\s*\d{2,4})?\b",
+    re.IGNORECASE,
+)
+_TIME_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b", re.IGNORECASE)
+_META_PREFIX_RE = re.compile(
+    r"\b(?:timestamp|printed\s+on|created\s+on|scanned\s+(?:by|on|with))\s*[:/\-]?",
+    re.IGNORECASE,
+)
+
+
 def _is_standalone_chrome_or_datetime_line(line: str, region_type: str = "text", in_margin: bool = False) -> bool:
-    """Return True if a single line is pure page chrome (PAGE No./DATE //) or a typed date/time stamp."""
+    """Return True if a single line is empty page chrome, a page number, or an explicit date+time/metadata stamp.
+
+    Standalone document/form/stamp dates (e.g. ``6/7/2000``, ``18/8/2000``, ``10/12/26``, ``Date: 10/12/26``)
+    and bare header identifiers (e.g. inward numbers ``12640``/``5990``) are always preserved.
+    """
+    del in_margin  # Kept in signature for compatibility; margin dates/inward IDs are valid content.
     s = line.strip()
     if not s:
         return True
@@ -630,25 +760,17 @@ def _is_standalone_chrome_or_datetime_line(line: str, region_type: str = "text",
     if region_type == "number" and re.fullmatch(r"(?:page\s*)?\d{1,4}", s, re.IGNORECASE):
         return True
 
-    has_date_or_time = bool(
-        re.search(r"\b\d{1,4}[/\-\.]\d{1,2}[/\-\.]\d{1,4}\b", s)
-        or re.search(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b", s, re.IGNORECASE)
-        or re.search(r"\b(?:date|time|dated|timestamp|printed\s+on|created\s+on)\s*[:/\-]", s, re.IGNORECASE)
-    )
-    if not has_date_or_time and region_type not in {"header", "footer"} and not in_margin:
+    has_date = bool(_NUMERIC_DATE_RE.search(s) or _MONTH_DATE_RE.search(s))
+    has_time = bool(_TIME_RE.search(s))
+    has_meta_prefix = bool(_META_PREFIX_RE.search(s))
+    if not ((has_date and has_time) or has_meta_prefix):
         return False
 
     remainder = s
     for pat in _DATE_TIME_PATTERNS:
         remainder = pat.sub(" ", remainder)
     remainder = re.sub(r"[\s/\-:\.,|_#\[\]()]+", "", remainder)
-    if not remainder:
-        # Pure numeric string like "1234" shouldn't be deleted from general text unless it's a header/footer/number or had date/time tokens
-        if not has_date_or_time and region_type not in {"header", "footer", "number"} and not in_margin:
-            return False
-        # Require at least one explicit date/time or page label or header/footer/number context
-        return bool(has_date_or_time or region_type in {"header", "footer", "number"})
-    return False
+    return not remainder
 
 
 def _looks_like_heading_line(line: str) -> bool:
@@ -698,10 +820,12 @@ def reflow_text_lines(text: str) -> str:
         merged_lines: list[str] = [lines[0]]
         for curr in lines[1:]:
             prev = merged_lines[-1]
-            # Keep formulas, headings, and list/bullet lines strictly on separate lines
+            # Keep formulas, headings, standalone dates/codes, and list/bullet lines strictly on separate lines
             if (
                 _is_math_or_formula_line(prev)
                 or _is_math_or_formula_line(curr)
+                or _is_standalone_date_or_code_line(prev)
+                or _is_standalone_date_or_code_line(curr)
                 or _STANDALONE_LIST_OR_HEADING_RE.match(curr)
                 or _looks_like_heading_line(prev)
             ):
@@ -808,6 +932,8 @@ def clean_and_reflow_regions(regions: list[dict], page_width: float | None = Non
                 and bool(prev_last_line)
                 and bool(curr_first_line)
                 and not _STANDALONE_LIST_OR_HEADING_RE.match(curr_first_line)
+                and not _is_standalone_date_or_code_line(prev_last_line)
+                and not _is_standalone_date_or_code_line(curr_first_line)
                 and not _looks_like_heading_line(prev_last_line)
                 and not _looks_like_heading_line(curr_first_line)
                 and not _is_math_or_formula_line(prev_last_line)

@@ -10,8 +10,8 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from table_export.html_parser import parse_html_tables
-from table_export.table_merger import PageTable, merge_multipage_tables
-from table_export.excel_exporter import export_tables_to_excel, sanitize_sheet_title
+from table_export.table_merger import PageTable
+from table_export.excel_exporter import export_tables_to_excel
 
 
 def test_excel_export_workflow():
@@ -70,6 +70,42 @@ def test_excel_export_workflow():
     ws2 = wb[sheet_names[1]]
     assert ws2["A2"].value == "Q1"
     assert ws2["B2"].value == 100000, f"Expected numeric 100000, got {ws2['B2'].value}"
+
+    # Verify '@' text-safe preservation for dates, fractions/survey IDs, leading zeros, trailing zeros & >15-digit IDs
+    html_text_safe = """
+    <table>
+      <tr><th>Field</th><th>Value</th></tr>
+      <tr><td>Survey</td><td>197/0</td></tr>
+      <tr><td>Date</td><td>6/7/2000</td></tr>
+      <tr><td>ShortDate</td><td>3/10</td></tr>
+      <tr><td>Code</td><td>00124</td></tr>
+      <tr><td>Amount</td><td>12.50</td></tr>
+      <tr><td>AccountID</td><td>1234567890123456</td></tr>
+      <tr><td>MultiLine</td><td>6/7/2000<br/>3 PM</td></tr>
+    </table>
+    """
+    t_safe = parse_html_tables(html_text_safe, default_title="TextSafe")[0]
+    safe_path = _BACKEND_DIR / "outputs" / "test_text_safe.xlsx"
+    export_tables_to_excel([PageTable(page_number=1, table=t_safe, region_id=1)], safe_path)
+    wb_safe = openpyxl.load_workbook(safe_path)
+    ws_safe = wb_safe[wb_safe.sheetnames[0]]
+    expected_text_rows = [
+        (2, "197/0"),
+        (3, "6/7/2000"),
+        (4, "3/10"),
+        (5, "00124"),
+        (6, "12.50"),
+        (7, "1234567890123456"),
+        (8, "6/7/2000\n3 PM"),
+    ]
+    for row_no, expected_val in expected_text_rows:
+        c = ws_safe.cell(row=row_no, column=2)
+        assert c.value == expected_val, f"Row {row_no}: expected {expected_val!r}, got {c.value!r}"
+        assert c.number_format == "@", f"Row {row_no}: expected '@', got {c.number_format!r}"
+    assert ws_safe.row_dimensions[8].height >= 30.0
+    safe_path.unlink(missing_ok=True)
+    out_path.unlink(missing_ok=True)
+    print("[OK] Excel '@' text-safe preservation verified for dates, fractions, leading/trailing zeros & long IDs.")
 
     print("\nALL STEP 4 TESTS PASSED!")
 

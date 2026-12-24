@@ -135,13 +135,19 @@ def _compute_progress_fraction(phase: str, completed_pages: int, total_pages: in
     if phase == "extracting":
         ratio = (completed_pages / total_pages) if total_pages > 0 else 0.0
         return round(min(0.86, max(0.08, 0.08 + 0.78 * ratio)), 3)
+    if phase == "grid_ocr":
+        ratio = (completed_pages / total_pages) if total_pages > 0 else 0.0
+        return round(min(0.885, max(0.86, 0.86 + 0.025 * ratio)), 3)
+    if phase == "table_assist":
+        ratio = (completed_pages / total_pages) if total_pages > 0 else 0.0
+        return round(min(0.91, max(0.885, 0.885 + 0.025 * ratio)), 3)
     if phase == "layout":
-        return 0.88
+        return 0.915
     if phase == "translating":
         ratio = (completed_pages / total_pages) if total_pages > 0 else 0.0
-        return round(min(0.93, max(0.88, 0.88 + 0.05 * ratio)), 3)
+        return round(min(0.94, max(0.915, 0.915 + 0.025 * ratio)), 3)
     if phase == "exporting":
-        return 0.94
+        return 0.95
     if phase == "finalizing":
         return 0.97
     return 0.0
@@ -152,6 +158,12 @@ def _set_progress(
     phase: str,
     completed_pages: int = 0,
     total_pages: int = 0,
+    detail: str = "",
+    *,
+    filename: Optional[str] = None,
+    ocr_engine: Optional[str] = None,
+    request_id: Optional[str] = None,
+    active: bool = True,
 ) -> None:
     if not token:
         return
@@ -162,37 +174,108 @@ def _set_progress(
     with _PROGRESS_LOCK:
         if len(_PROGRESS_STATE) > 100:
             cutoff = now - 7200
-            stale = [k for k, v in _PROGRESS_STATE.items() if v.get("updated_at", 0) < cutoff]
+            stale = [
+                k for k, v in _PROGRESS_STATE.items()
+                if not v.get("active") and v.get("updated_at", 0) < cutoff
+            ]
             for k in stale:
                 _PROGRESS_STATE.pop(k, None)
         existing = _PROGRESS_STATE.get(clean_token) or {}
+        started_at = existing.get("started_at") or now
         _PROGRESS_STATE[clean_token] = {
             "phase": phase,
             "completed_pages": int(completed_pages),
             "total_pages": int(total_pages),
             "fraction": _compute_progress_fraction(phase, int(completed_pages), int(total_pages)),
+            "detail": str(detail or ""),
+            "filename": filename if filename is not None else str(existing.get("filename") or ""),
+            "ocr_engine": ocr_engine if ocr_engine is not None else str(existing.get("ocr_engine") or ""),
+            "request_id": request_id if request_id is not None else str(existing.get("request_id") or ""),
+            "active": bool(active),
+            "started_at": started_at,
             "stop_requested": bool(existing.get("stop_requested", False)),
             "updated_at": now,
         }
 
 
-def _request_stop(token: Optional[str]) -> bool:
+def _finish_progress(token: Optional[str], final_phase: str, detail: str = "") -> None:
     if not token:
-        return False
+        return
     clean_token = str(token).strip()
     if not clean_token:
-        return False
+        return
+    now = time.time()
     with _PROGRESS_LOCK:
-        existing = _PROGRESS_STATE.get(clean_token) or {
-            "phase": "waiting",
-            "completed_pages": 0,
-            "total_pages": 0,
-            "fraction": 0.05,
-        }
-        existing["stop_requested"] = True
-        existing["updated_at"] = time.time()
-        _PROGRESS_STATE[clean_token] = existing
-    return True
+        existing = _PROGRESS_STATE.get(clean_token)
+        if existing is None:
+            return
+        existing["phase"] = final_phase
+        existing["active"] = False
+        if detail:
+            existing["detail"] = str(detail)
+        if final_phase == "completed":
+            existing["fraction"] = 1.0
+        existing["updated_at"] = now
+
+
+def _serialize_progress(token: str, entry: dict) -> dict:
+    now = time.time()
+    started = float(entry.get("started_at") or now)
+    end_ts = now if entry.get("active") else float(entry.get("updated_at") or now)
+    return {
+        "token": token,
+        "active": bool(entry.get("active", False)),
+        "filename": str(entry.get("filename") or ""),
+        "ocr_engine": str(entry.get("ocr_engine") or ""),
+        "request_id": str(entry.get("request_id") or ""),
+        "phase": entry["phase"],
+        "completed_pages": entry["completed_pages"],
+        "total_pages": entry["total_pages"],
+        "fraction": entry.get("fraction", 0.0),
+        "detail": entry.get("detail", ""),
+        "indeterminate": entry.get("phase") in {"waiting", "starting"},
+        "stop_requested": bool(entry.get("stop_requested", False)),
+        "elapsed_seconds": round(max(0.0, end_ts - started), 1),
+    }
+
+
+def _request_stop(token: Optional[str], *, force: bool = False) -> list[str]:
+    stopped_tokens: list[str] = []
+    now = time.time()
+    with _PROGRESS_LOCK:
+        if token:
+            clean_token = str(token).strip()
+            if clean_token:
+                existing = _PROGRESS_STATE.get(clean_token) or {
+                    "phase": "waiting",
+                    "completed_pages": 0,
+                    "total_pages": 0,
+                    "fraction": 0.05,
+                    "active": False,
+                    "started_at": now,
+                }
+                existing["stop_requested"] = True
+                existing["updated_at"] = now
+                _PROGRESS_STATE[clean_token] = existing
+                stopped_tokens.append(clean_token)
+        if force:
+            for key, entry in _PROGRESS_STATE.items():
+                if entry.get("active"):
+                    entry["stop_requested"] = True
+                    entry["updated_at"] = now
+                    if key not in stopped_tokens:
+                        stopped_tokens.append(key)
+    if force:
+        # Terminate llama-server on a daemon thread so /stop returns immediately
+        # and any blocked VLM HTTP request aborts right away instead of hanging.
+        def _kill_vlm():
+            try:
+                stop_managed_llama_server()
+            except Exception:
+                pass
+
+        threading.Thread(target=_kill_vlm, daemon=True).start()
+    return stopped_tokens
 
 
 def _is_stop_requested(token: Optional[str]) -> bool:
@@ -419,80 +502,25 @@ def _export_document_bundle(
                     screenshots.append(fallback_png)
     screenshot_seconds = time.perf_counter() - screenshot_start
 
-    total_api_seconds = (
-        time.perf_counter() - request_start
-        if request_start is not None
-        else document.get("timings", {}).get("processing_seconds", 0.0)
-        + document.get("timings", {}).get("translation_seconds", 0.0)
-        + html_seconds
-        + excel_seconds
-        + screenshot_seconds
-    )
-
-    extra_timings = {
-        "HTML": html_seconds,
-        "Excel": excel_seconds,
-        "Screenshots": screenshot_seconds,
-        "Total Request": total_api_seconds,
-    }
-
-    # 4. Write extracted_text.txt into this bundle folder and optionally mirror latest to OUT_DIR
-    extracted_text = format_extracted_text(documents, extra_timings=extra_timings)
-    extracted_text_path = target_dir / "extracted_text.txt"
-    extracted_text_path.write_text(extracted_text, encoding="utf-8")
-    if mirror_top_txt and target_dir != OUT_DIR:
-        (OUT_DIR / "extracted_text.txt").write_text(extracted_text, encoding="utf-8")
-    print(f"Saved: {extracted_text_path}")
-
-    # 5. Write structured_output.json matching CLI schema (clean copy without _comparison)
-    json_docs = copy.deepcopy(documents)
-    for d in json_docs:
-        for p in d.get("pages", []):
-            p.pop("_comparison", None)
-
-    structured_json_path = target_dir / "structured_output.json"
-    json_start = time.perf_counter()
-    performance_info = {
-        "html_generation_seconds": round(html_seconds, 2),
-        "excel_generation_seconds": round(excel_seconds, 2),
-        "screenshot_seconds": round(screenshot_seconds, 2),
-        "total_pipeline_seconds": round(total_api_seconds, 2),
-    }
-    structured_result = build_structured_result(
-        documents=json_docs,
-        errors=[],
-        performance=performance_info,
-    )
-    structured_json_path.write_text(
-        json.dumps(to_builtin(structured_result), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    json_seconds = time.perf_counter() - json_start
-    structured_result["performance"]["json_generation_seconds"] = round(json_seconds, 2)
-    serialized_json = json.dumps(to_builtin(structured_result), ensure_ascii=False, indent=2)
-    structured_json_path.write_text(serialized_json, encoding="utf-8")
-
-    doc_timings = dict(document.get("timings", {}))
-    doc_timings.update({
-        "html_generation_seconds": round(html_seconds, 2),
-        "excel_generation_seconds": round(excel_seconds, 2),
-        "screenshot_seconds": round(screenshot_seconds, 2),
-        "total_api_seconds": round(total_api_seconds, 2),
-    })
-
-    # 6. Build Word (.docx), searchable PDF (.pdf), HTML gallery ZIP + download descriptors
+    # 4. Build Word (.docx), searchable PDF (.pdf), and HTML gallery ZIP before finalizing timings
+    # so total_api_seconds / Runtime matches the true end-to-end request duration.
+    docx_start = time.perf_counter()
     docx_path: Optional[Path] = None
     try:
         docx_path = export_document_to_docx(document, target_dir / f"{pdf_stem}_extracted.docx")
     except Exception as exc:
         _log_status(filename, "WARNING", f"[{request_id or '-'}] DOCX export skipped: {exc}")
+    docx_seconds = time.perf_counter() - docx_start
 
+    pdf_start = time.perf_counter()
     report_pdf_path: Optional[Path] = None
     try:
         report_pdf_path = export_document_to_pdf_report(document, target_dir / f"{pdf_stem}_extracted.pdf")
     except Exception as exc:
         _log_status(filename, "WARNING", f"[{request_id or '-'}] PDF report export skipped: {exc}")
+    pdf_seconds = time.perf_counter() - pdf_start
 
+    zip_start = time.perf_counter()
     gallery_zip_path: Optional[Path] = None
     if table_count > 0 and table_dir.is_dir():
         zip_name = f"{pdf_stem}_table_html.zip"
@@ -502,6 +530,80 @@ def _export_document_bundle(
                 if item.is_file():
                     zf.write(item, arcname=item.name)
         gallery_zip_path = candidate_zip
+    zip_seconds = time.perf_counter() - zip_start
+
+    # 5. Write extracted_text.txt and structured_output.json with complete end-to-end timings
+    json_docs = copy.deepcopy(documents)
+    for d in json_docs:
+        for p in d.get("pages", []):
+            p.pop("_comparison", None)
+
+    structured_json_path = target_dir / "structured_output.json"
+    json_start = time.perf_counter()
+    total_api_seconds = (
+        time.perf_counter() - request_start
+        if request_start is not None
+        else document.get("timings", {}).get("processing_seconds", 0.0)
+        + document.get("timings", {}).get("translation_seconds", 0.0)
+        + html_seconds
+        + excel_seconds
+        + screenshot_seconds
+        + docx_seconds
+        + pdf_seconds
+        + zip_seconds
+    )
+    performance_info = {
+        "html_generation_seconds": round(html_seconds, 2),
+        "excel_generation_seconds": round(excel_seconds, 2),
+        "screenshot_seconds": round(screenshot_seconds, 2),
+        "docx_generation_seconds": round(docx_seconds, 2),
+        "pdf_generation_seconds": round(pdf_seconds, 2),
+        "zip_generation_seconds": round(zip_seconds, 2),
+        "total_pipeline_seconds": round(total_api_seconds, 2),
+    }
+    structured_result = build_structured_result(
+        documents=json_docs,
+        errors=[],
+        performance=performance_info,
+    )
+    serialized_json = json.dumps(to_builtin(structured_result), ensure_ascii=False, indent=2)
+    structured_json_path.write_text(serialized_json, encoding="utf-8")
+    json_seconds = time.perf_counter() - json_start
+
+    total_api_seconds = (
+        time.perf_counter() - request_start
+        if request_start is not None
+        else total_api_seconds + json_seconds
+    )
+
+    extra_timings = {
+        "HTML": html_seconds,
+        "Excel": excel_seconds,
+        "Screenshots": screenshot_seconds,
+        "Word": docx_seconds,
+        "PDF": pdf_seconds,
+        "ZIP": zip_seconds,
+        "JSON": json_seconds,
+        "Total Request": total_api_seconds,
+    }
+    extracted_text = format_extracted_text(documents, extra_timings=extra_timings)
+    extracted_text_path = target_dir / "extracted_text.txt"
+    extracted_text_path.write_text(extracted_text, encoding="utf-8")
+    if mirror_top_txt and target_dir != OUT_DIR:
+        (OUT_DIR / "extracted_text.txt").write_text(extracted_text, encoding="utf-8")
+    print(f"Saved: {extracted_text_path}")
+
+    doc_timings = dict(document.get("timings", {}))
+    doc_timings.update({
+        "html_generation_seconds": round(html_seconds, 2),
+        "excel_generation_seconds": round(excel_seconds, 2),
+        "screenshot_seconds": round(screenshot_seconds, 2),
+        "docx_generation_seconds": round(docx_seconds, 2),
+        "pdf_generation_seconds": round(pdf_seconds, 2),
+        "zip_generation_seconds": round(zip_seconds, 2),
+        "json_generation_seconds": round(json_seconds, 2),
+        "total_api_seconds": round(total_api_seconds, 2),
+    })
 
     prefix = url_prefix.strip("/")
     downloads = []
@@ -1071,10 +1173,6 @@ def _acquire_ocr_lock_cancellable(
             return True
 
 
-def _is_supported_upload(filename: Optional[str]) -> tuple[bool, str]:
-    return validate_upload_extension(filename)
-
-
 def _handle_extract_exception(
     request_id: str,
     filename: str,
@@ -1280,28 +1378,45 @@ def preview_preprocessing(
             pass
 
 
+@app.get("/progress/active", summary="Return the currently running extraction job for UI reconnect")
+def get_active_extract_progress():
+    with _PROGRESS_LOCK:
+        active_items = [
+            (tok, entry) for tok, entry in _PROGRESS_STATE.items() if entry.get("active")
+        ]
+        if not active_items:
+            return {"active": False}
+        # Prefer the actively executing job over queued jobs waiting on ocr_lock.
+        running = [(tok, entry) for tok, entry in active_items if entry.get("phase") != "waiting"]
+        pool = running if running else active_items
+        tok, entry = max(pool, key=lambda item: float(item[1].get("updated_at") or 0.0))
+        return _serialize_progress(tok, entry)
+
+
 @app.get("/progress/{token}", summary="Poll live page extraction progress for an active upload")
 def get_extract_progress(token: str):
     with _PROGRESS_LOCK:
         entry = _PROGRESS_STATE.get(token)
-    if entry is None:
-        raise HTTPException(status_code=404, detail="Progress token not found.")
-    return {
-        "phase": entry["phase"],
-        "completed_pages": entry["completed_pages"],
-        "total_pages": entry["total_pages"],
-        "fraction": entry.get("fraction", 0.0),
-        "indeterminate": entry.get("phase") in {"waiting", "starting"},
-        "stop_requested": bool(entry.get("stop_requested", False)),
-    }
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Progress token not found.")
+        return _serialize_progress(token, entry)
 
 
-@app.post("/progress/{token}/stop", summary="Request cancellation of an active upload extraction")
-def stop_extract_progress(token: str):
-    _request_stop(token)
+@app.post("/progress/{token}/stop", summary="Request cancellation or force-stop of active backend extraction")
+def stop_extract_progress(
+    token: str,
+    force: bool = Query(
+        default=False,
+        description="When true, stop all active/queued jobs and immediately terminate managed llama-server",
+    ),
+):
+    force_flag = _parse_bool_form(force, default=False)
+    stopped_tokens = _request_stop(token, force=force_flag)
     return {
         "status": "stopping",
         "token": token,
+        "force": force_flag,
+        "stopped_tokens": stopped_tokens,
         "stop_requested": True,
     }
 
@@ -1339,6 +1454,12 @@ def extract_pdf(
 ):
     """Single, simple endpoint to extract a PDF or image with request-level tracing and diagnostics."""
     request_id = getattr(request.state, "request_id", None) or new_request_id()
+    effective_progress_token = (
+        progress_token.strip()
+        if isinstance(progress_token, str) and progress_token.strip()
+        else f"auto-{request_id}"
+    )
+    progress_token = effective_progress_token
     llm_correction_enabled = _parse_bool_form(enable_llm_correction, default=False)
     explicit_table_assist = (
         None
@@ -1613,7 +1734,16 @@ def extract_pdf(
 
                 # 4. Verify VLM health + run OCR pipeline
                 stage = "ocr_extraction"
-                _set_progress(progress_token, "waiting", 0, total_doc_pages)
+                _set_progress(
+                    progress_token,
+                    "waiting",
+                    0,
+                    total_doc_pages,
+                    filename=filename,
+                    ocr_engine=clean_ocr_engine,
+                    request_id=request_id,
+                    active=True,
+                )
                 if _is_stop_requested(progress_token):
                     raise ExtractionStoppedError("Extraction stopped by user.")
                 print(f"\n[{request_id}] Processing: {filename}")
@@ -1648,6 +1778,10 @@ def extract_pdf(
                         )
                     if progress_token and "cancel_check" in proc_params:
                         extract_kwargs["cancel_check"] = lambda: _is_stop_requested(progress_token)
+                    if progress_token and "detail_callback" in proc_params:
+                        extract_kwargs["detail_callback"] = lambda ph, done, tot, msg="": _set_progress(
+                            progress_token, ph, done, tot, detail=msg
+                        )
                     if "enable_llm_correction" in proc_params:
                         extract_kwargs["enable_llm_correction"] = llm_correction_enabled
                     if "enable_handwriting_table_assist" in proc_params:
@@ -1735,10 +1869,12 @@ def extract_pdf(
                     "warning_count": len(quality.get("warnings", [])),
                     "total_seconds": round(time.perf_counter() - request_start, 2),
                 })
+                _finish_progress(progress_token, "completed")
                 return JSONResponse(content=to_builtin(response_data))
             except (ExtractionStoppedError, HTTPException):
                 raise
             except Exception as exc:
+                _finish_progress(progress_token, "failed", str(exc))
                 return _handle_extract_exception(request_id, filename, pdf_path, stage, exc)
             finally:
                 if pdf_path is not None and not should_keep_temp_files():
@@ -1748,6 +1884,7 @@ def extract_pdf(
                         pass
 
     except ExtractionStoppedError:
+        _finish_progress(progress_token, "stopped", "Extraction stopped by user.")
         _log_status(filename, "INFO", f"[{request_id}] Stopped by user at {stage}")
         record_api_event(OUT_DIR, {
             "request_id": request_id,
@@ -1767,6 +1904,7 @@ def extract_pdf(
             },
         )
     except HTTPException as exc:
+        _finish_progress(progress_token, "failed", str(exc.detail))
         _log_status(filename, "WARNING", f"[{request_id}] {stage}: {exc.detail}")
         record_api_event(OUT_DIR, {
             "request_id": request_id,
@@ -1785,6 +1923,7 @@ def extract_pdf(
             },
         )
     except Exception as exc:
+        _finish_progress(progress_token, "failed", str(exc))
         return _handle_extract_exception(request_id, filename, pdf_path, stage, exc)
     finally:
         try:

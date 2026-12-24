@@ -19,15 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
-import sys
 import time
 import unicodedata
 from pathlib import Path
 from typing import Any
-
-import cv2
-import numpy as np
 
 from pdf_to_images import preprocess, render_page, save_png
 

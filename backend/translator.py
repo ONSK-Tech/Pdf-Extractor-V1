@@ -17,7 +17,6 @@ Note on Windows DLL load order:
 from __future__ import annotations
 
 import copy
-import html
 import json
 import os
 import re

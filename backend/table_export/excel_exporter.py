@@ -12,13 +12,13 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import List, Union, Optional
+from typing import List, Union
 
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
-from .html_parser import ExtractedTable, CellMerge
+from .html_parser import ExtractedTable
 from .table_merger import PageTable
 
 
@@ -60,6 +60,24 @@ def sanitize_sheet_title(raw_title: str, max_len: int = 31) -> str:
     return clean[:max_len]
 
 
+_STRICT_NUMERIC_RE = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
+
+
+def _should_store_as_number(str_val: str) -> bool:
+    """Return True only when converting `str_val` to int/float cannot lose digits or formatting."""
+    if not _STRICT_NUMERIC_RE.match(str_val):
+        return False
+    unsigned = str_val.lstrip("-")
+    int_part, _, frac_part = unsigned.partition(".")
+    # Excel floats lose precision beyond 15 significant digits (bank/Aadhaar/case IDs).
+    if len(int_part) + len(frac_part) > 15:
+        return False
+    # Preserve trailing-zero decimals like "12.50" or "100.00" as exact text.
+    if frac_part.endswith("0"):
+        return False
+    return True
+
+
 def _write_table_to_worksheet(ws: openpyxl.worksheet.worksheet.Worksheet, table_obj: Union[ExtractedTable, PageTable]):
     """Write an ExtractedTable or PageTable into an openpyxl Worksheet."""
     if isinstance(table_obj, PageTable):
@@ -91,15 +109,18 @@ def _write_table_to_worksheet(ws: openpyxl.worksheet.worksheet.Worksheet, table_
             if val is None or str(val).strip() == "" or str(val).lower() == "nan":
                 cell.value = ""
             else:
-                # Try to preserve numeric values if they are pure numbers
-                str_val = str(val).strip()
-                if re.match(r"^-?\d+(\.\d+)?$", str_val):
+                str_val = str(val).replace("\r\n", "\n").replace("\r", "\n").strip()
+                if _should_store_as_number(str_val):
                     try:
                         cell.value = float(str_val) if "." in str_val else int(str_val)
                     except ValueError:
                         cell.value = str_val
+                        cell.number_format = "@"
                 else:
+                    # Force Excel Text format ('@') so dates (6/7/2000), fractions/survey IDs (197/0, 3/10),
+                    # leading-zero codes (00124), and long IDs are never auto-reformatted or truncated.
                     cell.value = str_val
+                    cell.number_format = "@"
 
             # Apply cell styles
             cell.border = CELL_BORDER
@@ -131,7 +152,7 @@ def _write_table_to_worksheet(ws: openpyxl.worksheet.worksheet.Worksheet, table_
                 # Safely ignore overlapping or out-of-bound merge errors
                 pass
 
-    # 3. Auto-adjust column widths
+    # 3. Auto-adjust column widths and multi-line row heights
     for col_idx in range(1, num_cols + 1):
         col_letter = get_column_letter(col_idx)
         max_len = 0
@@ -145,6 +166,15 @@ def _write_table_to_worksheet(ws: openpyxl.worksheet.worksheet.Worksheet, table_
         # Clamp width between 10 and 60 characters
         adjusted_width = min(max(max_len + 3, 10), 60)
         ws.column_dimensions[col_letter].width = adjusted_width
+
+    for r_idx in range(1, num_rows + 1):
+        max_lines = 1
+        for col_idx in range(1, num_cols + 1):
+            cell_val = ws.cell(row=r_idx, column=col_idx).value
+            if cell_val is not None and "\n" in str(cell_val):
+                max_lines = max(max_lines, len(str(cell_val).split("\n")))
+        if max_lines > 1:
+            ws.row_dimensions[r_idx].height = max(18.0, max_lines * 15.0)
 
 
 def export_tables_to_excel(

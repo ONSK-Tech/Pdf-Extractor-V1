@@ -7,11 +7,10 @@ strips repeated header rows, and combines the DataFrames and openpyxl merge rang
 
 from __future__ import annotations
 
-import copy
 import re
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from typing import List, Optional
+from typing import List
 
 import pandas as pd
 
@@ -39,17 +38,28 @@ def _normalize_text(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
 
 
+_PLACEHOLDER_HEADER_RE = re.compile(r"^(?:column_\d+|\d+)$", re.IGNORECASE)
+
+
 def _headers_match(headers1: List[str], headers2: List[str], threshold: float = 0.8) -> bool:
-    """Determine whether two lists of column headers match closely."""
+    """Determine whether two lists of meaningful column headers match closely."""
     if len(headers1) != len(headers2) or len(headers1) == 0:
+        return False
+
+    # Never treat generic placeholder headers (Column_1/Column_2) or blank headers as proof of match.
+    if all(not str(h or "").strip() or _PLACEHOLDER_HEADER_RE.match(str(h).strip()) for h in headers1):
+        return False
+    if all(not str(h or "").strip() or _PLACEHOLDER_HEADER_RE.match(str(h).strip()) for h in headers2):
         return False
 
     matches = 0
     for h1, h2 in zip(headers1, headers2):
         n1, n2 = _normalize_text(h1), _normalize_text(h2)
-        if n1 == n2:
+        if not n1 and not n2:
             matches += 1
-        elif SequenceMatcher(None, n1, n2).ratio() >= threshold:
+        elif n1 == n2:
+            matches += 1
+        elif n1 and n2 and SequenceMatcher(None, n1, n2).ratio() >= threshold:
             matches += 1
 
     return (matches / len(headers1)) >= threshold
@@ -58,13 +68,12 @@ def _headers_match(headers1: List[str], headers2: List[str], threshold: float = 
 def is_continuation(prev: PageTable, curr: PageTable, threshold: float = 0.8) -> bool:
     """Determine if `curr` is a multi-page continuation of `prev`.
     
-    Rules:
+    Rules (conservative to avoid fusing unrelated tables):
     1. Must be consecutive pages (curr.page_number == max(prev.pages_spanned) + 1).
     2. Column count in DataFrames/grids must match.
     3. Either:
-       a) Headers match directly.
-       b) First row of curr matches prev headers (continuation page repeated headers).
-       c) Column count matches and curr appears headerless (pure data continuation).
+       a) Meaningful headers match directly.
+       b) First row of curr matches prev meaningful headers (repeated header row).
     """
     # 1. Page continuity: curr must be immediately after the last spanned page
     last_page = max(prev.pages_spanned)
@@ -82,22 +91,15 @@ def is_continuation(prev: PageTable, curr: PageTable, threshold: float = 0.8) ->
     prev_headers = [str(c) for c in prev.table.df.columns]
     curr_headers = [str(c) for c in curr.table.df.columns]
 
-    # Check 3a: Both tables have matching DataFrame columns
+    # Check 3a: Both tables have matching meaningful DataFrame columns
     if _headers_match(prev_headers, curr_headers, threshold=threshold):
         return True
 
-    # Check 3b: First row of curr grid matches prev headers
+    # Check 3b: First row of curr grid matches prev meaningful headers
     if curr.table.grid and len(curr.table.grid) > 0:
         curr_first_row = [str(c) for c in curr.table.grid[0]]
         if _headers_match(prev_headers, curr_first_row, threshold=threshold):
             return True
-
-    # Check 3c: curr has default integer / auto columns and matches column count
-    auto_col_pattern = re.compile(r"^(column_\d+|\d+)$", re.IGNORECASE)
-    all_curr_auto = all(auto_col_pattern.match(str(c)) for c in curr_headers)
-    if all_curr_auto and not prev.table.df.empty:
-        # If curr has generic auto column names but same column count, it's likely a continuation
-        return True
 
     return False
 

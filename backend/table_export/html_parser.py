@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import html
 import re
-from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from dataclasses import dataclass
+from typing import List, Dict, Optional
 
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -60,9 +60,9 @@ def clean_cell_text(cell_tag) -> str:
     if cell_tag is None:
         return ""
 
-    # Replace <br> or <br/> with a newline
+    # Replace <br> or <br/> with a real newline to preserve multi-line cell content
     for br in cell_tag.find_all(["br", "br/"]):
-        br.replace_with(" ")
+        br.replace_with("\n")
 
     text = cell_tag.get_text()
     if text is None:
@@ -70,11 +70,15 @@ def clean_cell_text(cell_tag) -> str:
 
     # Unescape HTML entities (e.g. &amp;, &nbsp;, &gt;)
     text = html.unescape(text)
-    # Replace non-breaking spaces with standard space
-    text = text.replace("\xa0", " ")
-    # Clean whitespace while preserving internal single spaces
-    text = re.sub(r"[ \t]+", " ", text).strip()
-    return text
+    # Replace non-breaking spaces and CRLF line endings
+    text = text.replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
+    # Clean horizontal whitespace per line while keeping internal newlines intact
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
 
 
 def _deduplicate_headers(headers: List[str]) -> List[str]:

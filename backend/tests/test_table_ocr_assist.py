@@ -82,3 +82,38 @@ def test_applies_candidate_and_keeps_original_values_for_review():
     assert region["ocr_review_cells"] == [
         {"row": 1, "column": 0, "original": "old", "candidate": "new"}
     ]
+
+
+def test_merged_table_skipped_before_indic_inference(tmp_path):
+    from PIL import Image
+    import pdf_extractor
+
+    img_path = tmp_path / "merged.png"
+    Image.new("RGB", (400, 300), (255, 255, 255)).save(img_path)
+
+    orig_predict = pdf_extractor.predict_indic_batch
+    try:
+        def _fail_if_called(*args, **kwargs):
+            raise AssertionError("IndicOCR must NOT run on rowspan/colspan tables that apply_table_ocr_candidate rejects")
+        pdf_extractor.predict_indic_batch = _fail_if_called
+
+        region = {
+            "type": "table",
+            "bbox": [10, 20, 390, 280],
+            "table_html": '<table><tr><td rowspan="2">Sr.</td><td>Val</td></tr></table>',
+            "table_data": [["Sr.", "Val"]],
+        }
+        stats = pdf_extractor._assist_handwritten_tables([region], img_path, tmp_path, page_number=1)
+        assert stats["tables_attempted"] == 0
+        assert stats["tables_skipped"] == 1
+        assert region["ocr_assist_status"] == "merged_cells_not_assisted"
+    finally:
+        pdf_extractor.predict_indic_batch = orig_predict
+
+
+def test_table_max_new_tokens_only_expands_when_table_present():
+    import pdf_extractor
+
+    assert pdf_extractor._get_table_max_new_tokens("PADDLEOCR_VL_TABLE_MAX_NEW_TOKENS", 4096) == 4096
+    assert pdf_extractor._layout_has_table_box([{"boxes": [{"label": "text"}]}]) is False
+    assert pdf_extractor._layout_has_table_box([{"boxes": [{"label": "text"}, {"label": "table"}]}]) is True

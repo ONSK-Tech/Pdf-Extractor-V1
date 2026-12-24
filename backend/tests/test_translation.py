@@ -6,7 +6,6 @@ import json
 import os
 import sys
 import tempfile
-import zipfile
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace

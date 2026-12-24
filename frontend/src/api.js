@@ -67,6 +67,27 @@ export async function preprocessPreview(file, password, signal, options = {}) {
   return data;
 }
 
+export async function readActiveProgress(signal) {
+  const response = await fetch(apiUrl('/progress/active'), { signal, cache: 'no-store' });
+  if (!response.ok) return { active: false };
+  return response.json();
+}
+
+export async function readProgress(token, signal) {
+  const response = await fetch(apiUrl(`/progress/${encodeURIComponent(token)}`), { signal, cache: 'no-store' });
+  if (!response.ok) return null;
+  return response.json();
+}
+
+export async function stopProgress(token, { force = true, signal } = {}) {
+  const suffix = force ? '?force=true' : '';
+  const response = await fetch(apiUrl(`/progress/${encodeURIComponent(token)}/stop${suffix}`), {
+    method: 'POST',
+    signal,
+  });
+  return response.ok;
+}
+
 export async function extractPdf(file, password, onProgress, stopSignal, options = {}) {
   const body = new FormData();
   body.set('file', file);
@@ -83,13 +104,14 @@ export async function extractPdf(file, password, onProgress, stopSignal, options
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
   body.set('progress_token', token);
   const stopUrl = apiUrl(`/progress/${token}/stop`);
+  const forceStopUrl = apiUrl(`/progress/${token}/stop?force=true`);
   const controller = new AbortController();
   let pollTimer;
   let stopAccepted = false;
 
   async function requestStop() {
     try {
-      const reply = await fetch(stopUrl, {
+      const reply = await fetch(forceStopUrl, {
         method: 'POST', signal: controller.signal,
       });
       stopAccepted = reply.ok;

@@ -9,10 +9,8 @@ Tests:
     5. Error log verification (verifies outputs/ocr_errors.log entries)
 """
 
-import os
 import shutil
 import sys
-import tempfile
 import pymupdf as fitz
 from pathlib import Path
 
@@ -22,11 +20,7 @@ if str(_BACKEND_DIR) not in sys.path:
 
 from pipeline import (
     process_pdf_safe,
-    parse_page_range,
     log_ocr_event,
-    PDFCorruptError,
-    PDFPasswordProtectedError,
-    PDFZeroPagesError,
 )
 
 TEST_DIR = _BACKEND_DIR / "outputs" / "test_suite_temp"
