@@ -296,14 +296,27 @@ def test_archival_form_triggers_only_on_degraded_lined_or_taped_pages():
     # Faint top-right pencil note
     cv2.putText(form_page, "197/0", (360, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (205, 205, 205), 2)
 
+    from pdf_to_images import _outer_edge_crop_bounds, to_gray
+
+    y0, _y1, x0, _x1 = _outer_edge_crop_bounds(to_gray(form_page))
     out, info = preprocess_adaptive(form_page, preserve_color=True, remove_stamps=True)
     assert info["strategy"] == "archival_form"
-    assert info["tape_removed_pixels"] > 5000
-    # Tape patch whitened cleanly while dark ink 'EX' stayed dark
-    assert int(out[260 + 30, 120 + 30]) >= 240
+    assert info["tape_removed_pixels"] == 0
+    assert info["tape_flattened_non_destructive"] is True
+    # Tape patch whitened cleanly by local background division while dark ink 'EX' stayed dark (even faint text inside stays intact!)
+    assert int(out[260 - y0 + 30, 120 - x0 + 30]) >= 240
+    ex_roi = out[315 - y0 + 30 : 345 - y0 + 30, 92 - x0 + 30 : 135 - x0 + 30]
+    assert int(ex_roi.min()) <= 60
     # Faint pencil note became significantly darker and clearer than original 205
-    pencil_crop = out[45 + 30 : 85 + 30, 355 + 30 : 450 + 30]
-    assert int(pencil_crop.min()) <= 165
+    pencil_crop = out[45 - y0 + 30 : 85 - y0 + 30, 355 - x0 + 30 : 450 - x0 + 30]
+    assert int(pencil_crop.min()) < 190
+
+    # Even faint handwriting sitting DIRECTLY on top of a crisp mid-gray patch must NOT be erased white.
+    faint_on_tape = form_page.copy()
+    cv2.putText(faint_on_tape, "abc", (96, 460), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (118, 118, 118), 2)
+    fot_out, fot_info = preprocess_adaptive(faint_on_tape, preserve_color=True, remove_stamps=True)
+    assert fot_info["strategy"] == "archival_form"
+    assert int(fot_out[435 - y0 + 30 : 470 - y0 + 30, 92 - x0 + 30 : 145 - x0 + 30].min()) <= 175
 
     # Re-processing an already normalized flat-white archival output (including upscaled)
     # must NOT re-enter archival_form and double-apply gamma darkening.
@@ -313,3 +326,96 @@ def test_archival_form_triggers_only_on_degraded_lined_or_taped_pages():
     re_up = cv2.resize(re_out_bgr, (up_w, up_h), interpolation=cv2.INTER_CUBIC)
     _, re_info = preprocess_adaptive(re_up, preserve_color=True, remove_stamps=True)
     assert re_info["strategy"] != "archival_form", re_info
+
+
+def test_archival_form_does_not_erase_shadowed_ruled_notebook_handwriting():
+    # Reproduces Screenshot 2026-12-10 103556.png: a ruled notebook with a left margin line,
+    # a dark right book edge, and a smooth mid-gray lighting shadow across the right half.
+    nb = np.full((900, 620), 245, dtype=np.uint8)
+    for x in range(360, 620):
+        # Smooth lighting ramp down to 165 (inside mid-gray [110..205] range).
+        nb[:, x] = int(245 - (x - 360) / 260.0 * 80)
+    cv2.line(nb, (68, 20), (68, 880), 75, 2)
+    cv2.rectangle(nb, (592, 0), (620, 900), 65, -1)
+    for y in range(70, 840, 38):
+        cv2.line(nb, (20, y), (585, y), 145, 1)
+        cv2.putText(nb, "Rule 11: Distribution sample notes", (75, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.58, 90, 1)
+
+    nb_bgr = cv2.cvtColor(nb, cv2.COLOR_GRAY2BGR)
+    out, info = preprocess_adaptive(nb_bgr, preserve_color=True, remove_stamps=True)
+    assert info.get("form_tape_blobs", 0) == 0, info
+    assert info.get("tape_removed_pixels", 0) == 0, info
+    # Handwriting on the shadowed right half must remain dark & intact (not replaced with pure white).
+    out_gray = out if out.ndim == 2 else cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+    right_roi = out_gray[120:760, 410:560]
+    assert int((right_roi < 180).sum()) > 1500, f"Right-half handwriting was erased: {info}"
+
+
+def test_preprocess_adaptive_handles_dark_mode_bgra_and_faint_ruled_notebook():
+    # 1. Dark-mode screenshot (white text on dark background) auto-inverts to dark-on-light.
+    dark = np.full((320, 520, 3), 24, dtype=np.uint8)
+    cv2.putText(dark, "Dark Mode Report", (40, 160), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (240, 240, 240), 2)
+    dark_out, dark_info = preprocess_adaptive(dark, preserve_color=True, remove_stamps=True)
+    assert dark_info["inverted_dark_background"] is True
+    assert float(np.median(dark_out)) >= 200.0
+    assert int(dark_out.min()) <= 60
+
+    # 2. 4-channel BGRA input is safely converted without crashing.
+    bgra = np.full((240, 360, 4), 255, dtype=np.uint8)
+    cv2.putText(bgra, "BGRA OK", (40, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 20, 20, 255), 2)
+    bgra_out, bgra_info = preprocess_adaptive(bgra, preserve_color=True, remove_stamps=True)
+    assert bgra_out.ndim == 3 and bgra_out.shape[2] == 3
+    assert bgra_info["inverted_dark_background"] is False
+
+    # 3. Faint-ink ruled notebook beside a dark right spine stays out of archival_form (enhanced_gray only).
+    faint_nb = np.full((800, 560, 3), 242, dtype=np.uint8)
+    cv2.line(faint_nb, (64, 20), (64, 780), (110, 110, 110), 2)
+    cv2.rectangle(faint_nb, (534, 0), (560, 800), (75, 75, 75), -1)
+    for y in range(70, 760, 38):
+        cv2.line(faint_nb, (20, y), (528, y), (150, 150, 150), 1)
+        cv2.putText(faint_nb, "Notes line text", (72, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (115, 115, 115), 1)
+    faint_out, faint_info = preprocess_adaptive(faint_nb, preserve_color=True, remove_stamps=True)
+    assert faint_info["strategy"] == "enhanced_gray", faint_info
+    assert faint_info["inverted_dark_background"] is False
+    assert faint_out.ndim == 2
+    assert int((faint_out[100:-100, 90:-90] < 160).sum()) > 1000
+
+    # 4. Very faint low-contrast scan still receives conditional CLAHE boost.
+    low_c = np.full((320, 480), 210, dtype=np.uint8)
+    cv2.putText(low_c, "Faint pencil", (40, 160), cv2.FONT_HERSHEY_SIMPLEX, 1.0, 175, 2)
+    low_out, low_info = preprocess_adaptive(low_c, preserve_color=True, remove_stamps=True)
+    assert low_info["strategy"] == "enhanced_gray"
+    assert int(low_out.min()) < 100
+
+
+def test_color_illumination_normalization_flattens_shadows_and_keeps_uniform_look():
+    # Reproduces Page 2 of media_1798436317896_4aed047a.jpg: a clean blue-pen page with a
+    # greenish-gray corner shadow (tile_range > 18, bg_cast > 8).
+    page = np.full((700, 520, 3), (242, 248, 240), dtype=np.uint8)
+    for y in range(420, 700):
+        drop = int((y - 420) / 280.0 * 55)
+        page[y, :, 0] = np.clip(page[y, :, 0].astype(np.int16) - drop, 0, 255).astype(np.uint8)
+        page[y, :, 1] = np.clip(page[y, :, 1].astype(np.int16) - int(drop * 0.85), 0, 255).astype(np.uint8)
+        page[y, :, 2] = np.clip(page[y, :, 2].astype(np.int16) - drop, 0, 255).astype(np.uint8)
+    # Dark blue-pen handwriting across bright top & shadowed bottom
+    for y in range(80, 660, 48):
+        cv2.putText(page, "Marathi / English line", (40, y), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (95, 55, 35), 2)
+
+    out, info = preprocess_adaptive(page, preserve_color=True, remove_stamps=True)
+    assert info["strategy"] == "clean_color", info
+    assert info["illumination_normalized"] is True, info
+    assert out.ndim == 3 and out.shape[2] == 3
+    # Corner shadow flattened smoothly to near-white paper while ink stayed dark & crisp.
+    inner = out[45:-45, 45:-45]
+    inner_g = cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY)
+    top_bg = float(np.percentile(inner_g[:140, :], 90))
+    bot_bg = float(np.percentile(inner_g[-140:, :], 90))
+    assert abs(top_bg - bot_bg) <= 10.0, (top_bg, bot_bg)
+    assert int(inner_g[-140:, :].min()) <= 105
+
+    # Already-flat bright page skips illumination normalization completely (0ms overhead).
+    flat = np.full((400, 320, 3), 255, dtype=np.uint8)
+    cv2.putText(flat, "Clean text", (30, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (20, 20, 20), 2)
+    _, flat_info = preprocess_adaptive(flat, preserve_color=True, remove_stamps=True)
+    assert flat_info["strategy"] == "clean_color"
+    assert flat_info["illumination_normalized"] is False

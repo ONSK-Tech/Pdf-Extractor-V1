@@ -270,14 +270,60 @@ def analyze_page_contrast(gray):
                 if tile.size:
                     tile_bgs.append(float(np.percentile(tile, 90.0)))
     bg_std = float(np.std(tile_bgs)) if len(tile_bgs) >= 4 else 0.0
+    bg_tile_range = float(max(tile_bgs) - min(tile_bgs)) if len(tile_bgs) >= 4 else 0.0
     is_clean = bool(bg_p90 >= 195.0 and ink_p02 <= 95.0 and spread >= 120.0 and bg_std <= 18.0)
     return {
         "ink_p02": round(float(ink_p02), 1),
         "bg_p90": round(float(bg_p90), 1),
         "contrast_spread": round(spread, 1),
         "bg_std": round(bg_std, 1),
+        "bg_tile_range": round(bg_tile_range, 1),
         "is_clean": is_clean,
     }
+
+
+def _estimate_bg_color_cast(bgr, gray):
+    """Return channel spread (max-min) of the median bright paper background pixels."""
+    if bgr is None or bgr.ndim != 3 or gray is None or gray.size == 0:
+        return 0.0
+    thresh = np.percentile(gray, 85.0)
+    bg_mask = gray >= thresh
+    if int(bg_mask.sum()) < 64:
+        return 0.0
+    bg_bgr = np.median(bgr[bg_mask], axis=0)
+    return float(bg_bgr.max() - bg_bgr.min())
+
+
+def _normalize_color_illumination(bgr, *, remove_cast: bool = False):
+    """Gently flatten uneven shadows in LAB luminance without eroding thin strokes or ink color.
+
+    Zero p92 clipping and zero thresholding: preserves anti-aliased Devanagari matras and
+    blue-pen strokes while turning corner shadows and tinted casts into clean white paper.
+    """
+    h, w = bgr.shape[:2]
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+
+    kernel = max(51, (w // 20) | 1)
+    bg_l = cv2.GaussianBlur(l_ch, (kernel, kernel), 0)
+    l_norm = np.clip(
+        (l_ch.astype(np.float32) * 255.0) / np.maximum(bg_l.astype(np.float32), 1.0),
+        0,
+        255,
+    ).astype(np.uint8)
+
+    if remove_cast:
+        paper_mask = l_norm >= 235
+        if int(paper_mask.sum()) >= 100:
+            a_shift = 128.0 - float(np.median(a_ch[paper_mask]))
+            b_shift = 128.0 - float(np.median(b_ch[paper_mask]))
+            # Limit shift conservatively so heavily colored graphic pages keep natural hues.
+            a_shift = float(np.clip(a_shift, -24.0, 24.0))
+            b_shift = float(np.clip(b_shift, -24.0, 24.0))
+            a_ch = np.clip(a_ch.astype(np.float32) + a_shift, 0, 255).astype(np.uint8)
+            b_ch = np.clip(b_ch.astype(np.float32) + b_shift, 0, 255).astype(np.uint8)
+
+    return cv2.cvtColor(cv2.merge((l_norm, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
 
 
 def remove_colored_stamps(img, scope="all"):
@@ -460,27 +506,47 @@ def detect_degraded_archival_form(gray, contrast_stats=None):
             h_groups[-1].append(int(y))
     inner_h = [int(np.mean(g)) for g in h_groups if h * 0.03 < np.mean(g) < h * 0.97]
 
-    # Large uniform mid-gray sticky-tape / dark stain patches (not dark text blocks or photos).
+    # Large uniform mid-gray sticky-tape patches (exclude smooth lighting shadows & 1-margin notebooks).
     mid_gray = ((gray >= 110) & (gray <= 205)).astype(np.uint8) * 255
     mid_open = cv2.morphologyEx(mid_gray, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
     num_labels, labels, comp_stats, _ = cv2.connectedComponentsWithStats(mid_open)
     tape_blobs = []
+    ring_out_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+    ring_in_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    edge_er_k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    edge_dl_k = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
     for idx in range(1, num_labels):
         area = int(comp_stats[idx, cv2.CC_STAT_AREA])
         if area < (w * h * 0.015) or area > (w * h * 0.25):
             continue
-        vals = gray[labels == idx]
-        if vals.size and float(np.std(vals)) <= 32.0:
-            tape_blobs.append({
-                "bbox": (
-                    int(comp_stats[idx, cv2.CC_STAT_LEFT]),
-                    int(comp_stats[idx, cv2.CC_STAT_TOP]),
-                    int(comp_stats[idx, cv2.CC_STAT_WIDTH]),
-                    int(comp_stats[idx, cv2.CC_STAT_HEIGHT]),
-                ),
-                "area": area,
-                "label_id": idx,
-            })
+        blob_mask = labels == idx
+        vals = gray[blob_mask]
+        if not vals.size or float(np.std(vals)) > 32.0:
+            continue
+        # Real sticky tape has a crisp brightness step against surrounding paper; smooth
+        # phone/scanner shadows transition gradually and must NEVER be wiped white as tape.
+        # Ignore dark printed border lines (<100) right next to the tape edge when sampling paper.
+        m_u8 = blob_mask.astype(np.uint8) * 255
+        ring = (cv2.dilate(m_u8, ring_out_k) > 0) & (~(cv2.dilate(m_u8, ring_in_k) > 0))
+        in_edge = gray[blob_mask & (~(cv2.erode(m_u8, edge_er_k) > 0))]
+        out_edge = gray[(cv2.dilate(m_u8, edge_dl_k) > 0) & (~blob_mask) & (gray >= 100)]
+        ring_vals = gray[ring & (gray >= 100)]
+        if not (ring_vals.size and in_edge.size and out_edge.size):
+            continue
+        contrast_jump = float(np.median(ring_vals)) - float(np.median(vals))
+        edge_step = float(np.median(out_edge)) - float(np.median(in_edge))
+        if contrast_jump < 25.0 or edge_step < 8.0:
+            continue
+        tape_blobs.append({
+            "bbox": (
+                int(comp_stats[idx, cv2.CC_STAT_LEFT]),
+                int(comp_stats[idx, cv2.CC_STAT_TOP]),
+                int(comp_stats[idx, cv2.CC_STAT_WIDTH]),
+                int(comp_stats[idx, cv2.CC_STAT_HEIGHT]),
+            ),
+            "area": area,
+            "label_id": idx,
+        })
 
     # Guard against double-enhancing an already flattened pure-white normalized output
     # (for example, re-uploading a preprocessed PNG after bicubic upscaling lifts ink_p02 slightly).
@@ -490,10 +556,11 @@ def detect_degraded_archival_form(gray, contrast_stats=None):
         and stats.get("bg_std", 99.0) <= 2.0
         and not tape_blobs
     )
-    # Never trigger on clean dark-ink digital tables, already-normalized pages, or normal handwritten notebooks.
+    # Require >= 2 inner column lines with crisp sticky tape, or >= 3 column lines for
+    # non-taped faint archival forms, so ruled notebooks beside a dark spine stay in enhanced_gray.
     is_archival = (not already_normalized) and (
-        (len(tape_blobs) >= 1 and len(inner_v) >= 1)
-        or (len(inner_v) >= 2 and len(inner_h) >= 3 and stats.get("ink_p02", 0.0) >= 70.0)
+        (len(tape_blobs) >= 1 and len(inner_v) >= 2)
+        or (len(inner_v) >= 3 and len(inner_h) >= 3 and stats.get("ink_p02", 0.0) >= 70.0)
     )
     return is_archival, {
         "inner_v": inner_v,
@@ -503,33 +570,17 @@ def detect_degraded_archival_form(gray, contrast_stats=None):
 
 
 def _enhance_degraded_archival_form(gray, form_info):
-    """Remove solid mid-gray tape blobs, flatten bleed-through, and lift faint pencil notes."""
+    """Flatten uniform tape/bleed-through via local background division and lift faint pencil notes.
+
+    Never punches binary white rectangular cutouts (`tape_mask = fill_val`), because even sharp-edged
+    shadows or mid-gray stains on ruled notebooks can overlap faint handwriting. Local Gaussian
+    division turns uniform gray tape straight to white (~252-255) while preserving every stroke.
+    """
+    del form_info
     out_gray = gray.copy()
-    h, w = out_gray.shape[:2]
+    _h, w = out_gray.shape[:2]
 
-    paper_vals = out_gray[out_gray >= 200]
-    fill_val = int(np.median(paper_vals)) if paper_vals.size >= 100 else 255
-
-    tape_blobs = form_info.get("tape_blobs") or []
-    tape_removed_px = 0
-    if tape_blobs:
-        mid_gray = ((out_gray >= 110) & (out_gray <= 205)).astype(np.uint8) * 255
-        mid_open = cv2.morphologyEx(mid_gray, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
-        _, labels, comp_stats, _ = cv2.connectedComponentsWithStats(mid_open)
-        tape_mask = np.zeros((h, w), dtype=bool)
-        dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        for blob in tape_blobs:
-            lbl_id = blob.get("label_id")
-            if lbl_id is None or lbl_id >= comp_stats.shape[0]:
-                continue
-            comp_u8 = (labels == lbl_id).astype(np.uint8) * 255
-            dil = cv2.dilate(comp_u8, dil_kernel, iterations=1)
-            # Protect dark ink strokes (<105) passing across tape.
-            tape_mask |= (dil > 0) & (out_gray >= 105)
-        tape_removed_px = int(tape_mask.sum())
-        out_gray[tape_mask] = fill_val
-
-    # Local illumination flattening removes back-side bleed-through while keeping faint pencil visible.
+    # Local illumination flattening removes tape casts and back-side bleed-through while keeping ink & faint pencil.
     kernel = max(41, (w // 12) | 1)
     bg = cv2.GaussianBlur(out_gray, (kernel, kernel), 0)
     bg = np.maximum(bg, 1)
@@ -542,23 +593,44 @@ def _enhance_degraded_archival_form(gray, form_info):
         scaled = np.clip((norm[stroke_mask] - 10.0) / (246.0 - 10.0), 0.0, 1.0)
         norm[stroke_mask] = np.power(scaled, 2.2) * 255.0
     enhanced = np.clip(norm, 0, 255).astype(np.uint8)
-    return enhanced, {"tape_removed_pixels": tape_removed_px}
+    return enhanced, {"tape_removed_pixels": 0, "tape_flattened_non_destructive": True}
+
+
+def _is_dark_background_document(gray):
+    """Detect inverted/dark-mode document screenshots (bright text on a predominantly dark canvas)."""
+    if gray is None or gray.ndim != 2 or gray.size == 0:
+        return False
+    p50, p99 = np.percentile(gray, (50.0, 99.0))
+    dark_frac = float((gray <= 100).mean())
+    return bool(p50 <= 90.0 and p99 >= 150.0 and dark_frac >= 0.65)
 
 
 def preprocess_adaptive(img, max_skew=10.0, preserve_color=True, remove_stamps=False, stamp_scope="seals_only"):
-    """Contrast-aware preprocessing that protects crisp Devanagari/English strokes.
+    """Contrast-aware preprocessing suitable for clean, shadowed, faint, dark-mode, and archival images.
 
+    - Handles 2D grayscale, 3-channel BGR, and 4-channel BGRA images cleanly.
+    - Detects inverted/dark-mode screenshots (bright text on dark canvas) and flips them to
+      dark-text-on-light-background before contrast analysis.
     - Optional `remove_stamps=True` (default ON across API/CLI) uses `stamp_scope="seals_only"`
       by default to strip dense circular/compact rubber seals while protecting blue-pen
       handwriting (e.g. ballpoint notes/tables) and neutral black text. `scope="full"` and
       `scope="all"` remain available programmatically for black-ink-only scans.
     - Clean, evenly lit pages keep original color/sharpness (deskew + white margin only),
       avoiding the thin-matra erosion caused by aggressive 92nd-percentile clipping.
-    - Degraded lined/taped archival forms receive targeted tape suppression, bleed-through
-      flattening, and faint-pencil enhancement without affecting normal English/Marathi pages.
+    - Degraded multi-column/taped archival forms receive targeted crisp-edge tape suppression,
+      bleed-through flattening, and faint-pencil enhancement without affecting normal English/
+      Marathi pages or shadowed ruled notebooks.
     - Faint, low-contrast, or unevenly shadowed pages receive gentle illumination
-      normalization, deskew, soft percentile stretch (1..97), and mild CLAHE.
+      normalization, deskew, soft percentile stretch (1..97), and conditional mild CLAHE
+      (only when post-stretch contrast is still low, avoiding paper-grain amplification).
     """
+    if getattr(img, "ndim", 0) == 3 and img.shape[2] == 4:
+        img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+
+    inverted_dark_bg = _is_dark_background_document(to_gray(img))
+    if inverted_dark_bg:
+        img = cv2.bitwise_not(img)
+
     stamp_info = {"stamp_removal_applied": False, "stamps_removed_pixels": 0, "stamp_scope": stamp_scope}
     if remove_stamps:
         img, stamp_info = remove_colored_stamps(img, scope=stamp_scope)
@@ -569,6 +641,12 @@ def preprocess_adaptive(img, max_skew=10.0, preserve_color=True, remove_stamps=F
     stats = analyze_page_contrast(cropped_gray)
     info = dict(stats)
     info.update(stamp_info)
+    info["inverted_dark_background"] = inverted_dark_bg
+
+    cropped_bgr = img[y0:y1, x0:x1] if (preserve_color and img.ndim == 3) else None
+    bg_cast = _estimate_bg_color_cast(cropped_bgr, cropped_gray) if cropped_bgr is not None else 0.0
+    info["bg_color_cast"] = round(bg_cast, 1)
+    info["illumination_normalized"] = False
 
     is_archival, form_info = detect_degraded_archival_form(cropped_gray, contrast_stats=stats)
     if is_archival:
@@ -592,10 +670,26 @@ def preprocess_adaptive(img, max_skew=10.0, preserve_color=True, remove_stamps=F
         )
         return norm, info
 
-    if stats["is_clean"]:
+    # Consistent color-preserving path for both clean pages and well-inked shadowed photos:
+    # avoids jarring color-vs-grayscale jumps across pages of the same document while flattening
+    # uneven shadows and greenish/yellow camera casts without eroding thin Devanagari matras.
+    well_inked_shadowed_color = bool(
+        cropped_bgr is not None
+        and stats["bg_p90"] >= 175.0
+        and stats["ink_p02"] <= 95.0
+        and stats["contrast_spread"] >= 100.0
+    )
+    if stats["is_clean"] or well_inked_shadowed_color:
         info["strategy"] = "clean_color" if (preserve_color and img.ndim == 3) else "clean_gray"
-        out = img[y0:y1, x0:x1].copy() if (preserve_color and img.ndim == 3) else cropped_gray.copy()
-        angle = estimate_skew(cropped_gray, max_angle=max_skew)
+        out = cropped_bgr.copy() if (preserve_color and img.ndim == 3) else cropped_gray.copy()
+        needs_norm = (stats["bg_tile_range"] > 18.0) or (bg_cast > 8.0) or (not stats["is_clean"])
+        if out.ndim == 3 and needs_norm:
+            out = _normalize_color_illumination(out, remove_cast=(bg_cast > 8.0))
+            info["illumination_normalized"] = True
+            skew_src = to_gray(out)
+        else:
+            skew_src = cropped_gray
+        angle = estimate_skew(skew_src, max_angle=max_skew)
         info["skew_deg"] = angle
         if abs(angle) >= 0.4:
             h, w = out.shape[:2]
@@ -630,10 +724,20 @@ def preprocess_adaptive(img, max_skew=10.0, preserve_color=True, remove_stamps=F
         norm = rotate_keep_size(norm, angle)
 
     low, high = np.percentile(norm, (1.0, 97.0))
+    if high <= low:
+        # Sparse faint pencil/notes can cover < 1% of the page; fall back to min..p97
+        # when real ink contrast exists (>= 12 gray levels) while keeping blank pages clean.
+        cand_low = float(norm.min())
+        if (high - cand_low) >= 12.0:
+            low = cand_low
     if high > low:
         norm = np.clip((norm.astype(np.float32) - low) * (255.0 / (high - low)), 0, 255).astype(np.uint8)
-    clahe = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
-    norm = clahe.apply(norm)
+    post_p02, post_p90 = np.percentile(norm, (2.0, 90.0))
+    apply_clahe = float(post_p90 - post_p02) < 150.0
+    info["clahe_applied"] = apply_clahe
+    if apply_clahe:
+        clahe = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
+        norm = clahe.apply(norm)
     norm = cv2.copyMakeBorder(
         norm,
         OUTPUT_WHITE_MARGIN,

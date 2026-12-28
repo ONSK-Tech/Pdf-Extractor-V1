@@ -99,6 +99,7 @@ from exporters import (
     format_extracted_text,
     build_structured_result,
     write_html_outputs,
+    render_table_to_png,
     save_browser_screenshots,
     export_documents_tables_to_excel,
     export_document_to_docx,
@@ -454,9 +455,9 @@ def _export_document_bundle(
     documents = [document]
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Write HTML gallery (index.html + one HTML file per table)
+    # 1. Write HTML gallery (defer PNG rendering to Playwright below; Pillow is fallback only).
     html_start = time.perf_counter()
-    _, table_dir, table_count = write_html_outputs(documents, target_dir)
+    _, table_dir, table_count = write_html_outputs(documents, target_dir, render_pngs=False)
     html_seconds = time.perf_counter() - html_start
     print(f"HTML gallery written. Tables found: {table_count}")
 
@@ -483,12 +484,12 @@ def _export_document_bundle(
 
             screenshot_name = f"table_render_{pdf_stem}_p{page['page_number']:02d}_r{region['region_id']}.png"
             screenshot_path = table_dir / screenshot_name
-            screenshot_targets.append((region, table_html_filename, table_html_path, screenshot_name, screenshot_path))
+            screenshot_targets.append((region, page["page_number"], table_html_filename, table_html_path, screenshot_name, screenshot_path))
 
     if screenshot_targets:
         try:
-            save_browser_screenshots([(t[2], t[4]) for t in screenshot_targets])
-            for region, _html_name, _html_path, screenshot_name, screenshot_path in screenshot_targets:
+            save_browser_screenshots([(t[3], t[5]) for t in screenshot_targets])
+            for region, _pg, _html_name, _html_path, screenshot_name, screenshot_path in screenshot_targets:
                 region["table_png"] = str(screenshot_path)
                 screenshots.append(str(screenshot_path))
                 print(f"Screenshot saved: {screenshot_name}")
@@ -496,10 +497,13 @@ def _export_document_bundle(
             msg = f"Playwright screenshot failed: {exc}"
             print(msg)
             screenshot_errors.append(msg)
-            for region, _html_name, _html_path, _screenshot_name, _screenshot_path in screenshot_targets:
-                fallback_png = region.get("table_png")
-                if fallback_png and Path(fallback_png).is_file():
-                    screenshots.append(fallback_png)
+            for region, pg_no, _html_name, _html_path, _screenshot_name, screenshot_path in screenshot_targets:
+                rows = region.get("table_data") or []
+                title = f"{filename} — page {pg_no} — table {region.get('region_id', 0)}"
+                rendered = render_table_to_png(rows, screenshot_path, title=title)
+                if rendered and screenshot_path.is_file():
+                    region["table_png"] = str(screenshot_path)
+                    screenshots.append(str(screenshot_path))
     screenshot_seconds = time.perf_counter() - screenshot_start
 
     # 4. Build Word (.docx), searchable PDF (.pdf), and HTML gallery ZIP before finalizing timings

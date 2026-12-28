@@ -407,9 +407,61 @@ def _apply_docx_table_layout(tbl, col_twips: list[int]) -> None:
             col_cursor += span
 
 
+def _find_fallback_chromium_exe() -> Optional[Path]:
+    """Locate an already-installed local Playwright Chromium build when revision differs."""
+    import os
+
+    roots: list[Path] = []
+    env_root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_root and env_root != "0":
+        roots.append(Path(env_root))
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        roots.append(Path(local_app_data) / "ms-playwright")
+
+    candidates: list[Path] = []
+    patterns = (
+        "chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe",
+        "chromium-*/chrome-win64/chrome.exe",
+    )
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pat in patterns:
+            candidates.extend(p for p in root.glob(pat) if p.is_file())
+    if not candidates:
+        return None
+    # Prefer headless shell and the newest revision number.
+    def _sort_key(p: Path) -> tuple[int, int]:
+        is_shell = 1 if "headless_shell" in p.as_posix() else 0
+        m = re.search(r"-(\d+)", p.parents[1].name)
+        rev = int(m.group(1)) if m else 0
+        return (is_shell, rev)
+
+    return max(candidates, key=_sort_key)
+
+
+def _launch_playwright_chromium(playwright_obj):
+    """Launch Playwright Chromium, falling back to any local ms-playwright build if revision drifted."""
+    try:
+        return playwright_obj.chromium.launch(headless=True)
+    except Exception:
+        fallback_exe = _find_fallback_chromium_exe()
+        if fallback_exe is None:
+            raise
+        return playwright_obj.chromium.launch(headless=True, executable_path=str(fallback_exe))
+
+
 def _extract_region_table_for_export(region: dict) -> tuple[list[list[str]], list, bool, str]:
     """Return `(grid, merges, has_header, table_html)` preserving HTML merges & `<br/>` newlines."""
-    raw_html = str(region.get("table_html") or "")
+    cand_html = str(region.get("table_html") or "")
+    if not cand_html or not re.search(r"<table\b", cand_html, flags=re.I):
+        content_str = str(region.get("content") or "")
+        if re.search(r"<table\b", content_str, flags=re.I):
+            cand_html = content_str
+        else:
+            cand_html = ""
+    raw_html = cand_html
     if raw_html and _TABLE_EXPORT_AVAILABLE and re.search(r"<table\b", raw_html, flags=re.I):
         try:
             parsed = parse_html_tables(raw_html)
@@ -420,7 +472,7 @@ def _extract_region_table_for_export(region: dict) -> tuple[list[list[str]], lis
             pass
 
     rows = region.get("table_data") or []
-    if not rows and region.get("content"):
+    if not rows and region.get("content") and not raw_html:
         rows = [
             [c.strip() for c in line.split("|")]
             for line in str(region["content"]).splitlines()
@@ -436,7 +488,7 @@ def _extract_region_table_for_export(region: dict) -> tuple[list[list[str]], lis
     return normalized_rows, [], bool(normalized_rows), raw_html
 
 
-def write_html_outputs(documents, out_dir):
+def write_html_outputs(documents, out_dir, *, render_pngs: bool = True):
     table_dir = out_dir / "table_html"
     table_dir.mkdir(parents=True, exist_ok=True)
     entries = []
@@ -464,13 +516,17 @@ def write_html_outputs(documents, out_dir):
                 )
                 (table_dir / filename).write_text(html_page(title, body), encoding="utf-8")
 
-                rows = region.get("table_data") or []
                 png_name = f"table_render_{stem}_p{pg:02d}_r{rid}.png"
                 png_path = table_dir / png_name
-                rendered = render_table_to_png(rows, png_path, title=title)
-                region["table_png"] = str(png_path) if rendered else None
-
-                entries.append((title, filename, table_html, png_name if rendered else None))
+                if render_pngs:
+                    rows = region.get("table_data") or []
+                    rendered = render_table_to_png(rows, png_path, title=title)
+                    region["table_png"] = str(png_path) if rendered else None
+                    entries.append((title, filename, table_html, png_name if rendered else None))
+                else:
+                    # Caller (api.py) generates Chromium screenshots right after, with Pillow fallback on error.
+                    region["table_png"] = None
+                    entries.append((title, filename, table_html, png_name))
 
     cards = []
     for title, filename, table_html, png_name in entries:
@@ -555,7 +611,7 @@ def save_browser_screenshots(html_png_pairs):
 
     saved = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = _launch_playwright_chromium(p)
         try:
             page = browser.new_page(viewport={"width": 1440, "height": 1100}, device_scale_factor=1)
             for html_path, screenshot_path in html_png_pairs:
@@ -815,7 +871,7 @@ def _render_html_to_pdf_via_chromium(html_content: str, pdf_path: Path) -> bool:
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            browser = _launch_playwright_chromium(p)
             try:
                 page = browser.new_page()
                 page.set_content(html_content, wait_until="load")
