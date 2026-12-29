@@ -44,7 +44,7 @@ def check_server():
     return False
 
 
-def test_extract(pdf_path: Path, save_response: bool = False):
+def run_extract(pdf_path: Path, save_response: bool = False):
     """Send a PDF to POST /extract and print the result."""
     if not pdf_path.is_file():
         print(f"ERROR: PDF not found: {pdf_path}")
@@ -118,7 +118,7 @@ def test_extract(pdf_path: Path, save_response: bool = False):
         return False
 
 
-def test_invalid_file():
+def run_invalid_file():
     """Test that the API correctly rejects a non-PDF file."""
     print("\n--- Testing invalid file rejection ---")
     response = requests.post(
@@ -152,7 +152,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     # 2. Test valid PDF upload
-    test_extract(pdf_file, save_response=save)
+    run_extract(pdf_file, save_response=save)
 
     # 3. Test invalid file rejection
-    test_invalid_file()
+    run_invalid_file()

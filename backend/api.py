@@ -8,6 +8,8 @@ Endpoints:
     GET  /languages              → available offline translation models & pairs
     GET  /extractions            → list saved extraction folders for quick reload/translation
     GET  /extractions/{id}       → load a cached extraction without re-running OCR
+    PUT  /extractions/{id}/pages/{n}/text → manually edit a page's text and refresh exports
+    DELETE /extractions/{id}     → permanently delete a saved extraction_NNN folder
     POST /inspect                → fast preflight PDF check (page count + encryption flag)
     POST /preprocess-preview     → preview preprocessed pages before starting OCR
     GET  /progress/{token}       → live per-page extraction progress for active uploads
@@ -271,7 +273,7 @@ def _request_stop(token: Optional[str], *, force: bool = False) -> list[str]:
         # and any blocked VLM HTTP request aborts right away instead of hanging.
         def _kill_vlm():
             try:
-                stop_managed_llama_server()
+                stop_managed_llama_server(standby=True)
             except Exception:
                 pass
 
@@ -915,9 +917,11 @@ def health_check(
         output_writable = False
         storage_error = str(exc)
 
+    standby = bool(model_loaded and output_writable and vlm_status.get("standby", False))
     healthy = bool(model_loaded and vlm_status.get("ready", False) and output_writable)
+    status_str = "healthy" if healthy else "standby" if standby else "degraded"
     payload = {
-        "status": "healthy" if healthy else "degraded",
+        "status": status_str,
         "model": "PaddleOCR-VL 1.5",
         "model_loaded": model_loaded,
         "active_server_profile": get_active_server_profile(),
@@ -927,7 +931,7 @@ def health_check(
         "storage_error": storage_error,
         "vlm": vlm_status,
     }
-    return JSONResponse(status_code=200 if healthy else 503, content=payload)
+    return JSONResponse(status_code=200 if (healthy or standby) else 503, content=payload)
 
 
 @app.get("/languages", summary="List available offline translation models and supported language pairs")
@@ -1039,6 +1043,194 @@ def load_saved_extraction(extraction_id: str, request: Request):
             "extraction_id": job_dir.name,
             "extraction_dir": str(job_dir),
             **quality,
+        },
+        "downloads": downloads,
+        "document": doc,
+    }))
+
+
+@app.delete("/extractions/{extraction_id}", summary="Delete a saved extraction folder")
+def delete_saved_extraction(extraction_id: str, request: Request):
+    request_id = getattr(request.state, "request_id", None) or new_request_id()
+    base_dir = OUT_DIR.resolve()
+    clean_id = extraction_id.strip().strip("/\\")
+    if (
+        not clean_id
+        or not clean_id.startswith("extraction_")
+        or clean_id in _BLOCKED_DOWNLOAD_ROOTS
+        or "/" in clean_id
+        or "\\" in clean_id
+        or ".." in clean_id
+    ):
+        raise HTTPException(status_code=400, detail="Invalid extraction_id.")
+
+    raw_target = base_dir / clean_id
+    if raw_target.is_symlink():
+        raise HTTPException(status_code=400, detail="Refusing to delete a symlinked extraction path.")
+
+    job_dir = _safe_resolve_under(base_dir, clean_id)
+    if job_dir.parent != base_dir or not job_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Saved extraction '{clean_id}' was not found.")
+
+    try:
+        shutil.rmtree(job_dir)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not delete '{clean_id}': {exc}") from exc
+
+    _log_status(clean_id, "INFO", f"[{request_id}] Deleted saved extraction '{clean_id}'")
+    return JSONResponse(content={
+        "status": "deleted",
+        "request_id": request_id,
+        "extraction_id": clean_id,
+    })
+
+
+class PageTextUpdateRequest(BaseModel):
+    text: str = Field(default="", description="Updated plain text for the page")
+    view_mode: str = Field(default="original", description="'original' or 'translated'")
+
+
+def _apply_page_text_edit(page_obj: dict, new_text: str, *, view_mode: str = "original") -> None:
+    """Replace editable prose regions on a page while keeping tables and figures intact."""
+    regions = list(page_obj.get("regions") or [])
+    is_translated_view = view_mode == "translated"
+    text_indices: list[int] = []
+    for idx, reg in enumerate(regions):
+        if not isinstance(reg, dict):
+            continue
+        rtype = str(reg.get("type") or "").strip().lower()
+        if rtype == "table":
+            continue
+        if rtype == "figure":
+            raw_val = str(
+                (reg.get("original_content") if (not is_translated_view and "original_content" in reg) else reg.get("content"))
+                or ""
+            ).strip()
+            if not raw_val or raw_val == "[IMAGE]":
+                continue
+        text_indices.append(idx)
+
+    cleaned_text = new_text.replace("\r\n", "\n").strip()
+    if text_indices:
+        first_idx = text_indices[0]
+        template = dict(regions[first_idx])
+        if is_translated_view:
+            template["content"] = cleaned_text
+        else:
+            template["content"] = cleaned_text
+            if "original_content" in template:
+                template["original_content"] = cleaned_text
+        template["manually_edited"] = True
+        template["type"] = template.get("type") if str(template.get("type") or "").lower() != "figure" else "text"
+
+        drop_set = set(text_indices)
+        rebuilt: list[dict] = []
+        for idx, reg in enumerate(regions):
+            if idx == first_idx:
+                if cleaned_text:
+                    rebuilt.append(template)
+            elif idx not in drop_set:
+                rebuilt.append(reg)
+        page_obj["regions"] = rebuilt
+    elif cleaned_text:
+        next_id = max((int(r.get("region_id", 0)) for r in regions if isinstance(r, dict)), default=-1) + 1
+        page_obj["regions"] = [
+            {
+                "region_id": next_id,
+                "type": "text",
+                "content": cleaned_text,
+                "manually_edited": True,
+            },
+            *regions,
+        ]
+    page_obj["status"] = "ok" if page_obj.get("regions") else "empty"
+
+
+@app.put(
+    "/extractions/{extraction_id}/pages/{page_number}/text",
+    summary="Save manually edited text for one page and rebuild TXT/JSON/DOCX/PDF exports",
+)
+def update_saved_page_text(
+    extraction_id: str,
+    page_number: int,
+    payload: PageTextUpdateRequest,
+    request: Request,
+):
+    request_id = getattr(request.state, "request_id", None) or new_request_id()
+    base_dir = OUT_DIR.resolve()
+    clean_id = extraction_id.strip().strip("/\\")
+    if (
+        not clean_id
+        or not clean_id.startswith("extraction_")
+        or clean_id in _BLOCKED_DOWNLOAD_ROOTS
+        or "/" in clean_id
+        or "\\" in clean_id
+        or ".." in clean_id
+    ):
+        raise HTTPException(status_code=400, detail="Invalid extraction_id.")
+
+    if page_number < 1:
+        raise HTTPException(status_code=400, detail="page_number must be >= 1.")
+
+    job_dir = _safe_resolve_under(base_dir, clean_id)
+    json_path = job_dir / "structured_output.json"
+    if job_dir.parent != base_dir or not job_dir.is_dir() or not json_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Saved extraction '{clean_id}' was not found.")
+
+    structured = json.loads(json_path.read_text(encoding="utf-8"))
+    docs = structured.get("documents") or []
+    if not docs:
+        raise HTTPException(status_code=400, detail=f"Extraction '{clean_id}' contains no documents.")
+
+    doc = docs[0]
+    pages = doc.get("pages") or []
+    target_page = next((p for p in pages if int(p.get("page_number") or 0) == page_number), None)
+    if target_page is None:
+        raise HTTPException(status_code=404, detail=f"Page {page_number} not found in '{clean_id}'.")
+
+    view_mode = "translated" if str(payload.view_mode or "").lower() == "translated" else "original"
+    _apply_page_text_edit(target_page, payload.text, view_mode=view_mode)
+
+    filename = str(doc.get("filename") or clean_id)
+    pdf_stem = Path(filename).stem
+
+    # Persist structured_output.json and extracted_text.txt
+    rebuilt_structured = build_structured_result(
+        documents=docs,
+        errors=structured.get("errors") or [],
+        performance=structured.get("performance") or {},
+    )
+    if "run" in structured:
+        rebuilt_structured["run"] = structured["run"]
+    json_path.write_text(json.dumps(to_builtin(rebuilt_structured), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    try:
+        (job_dir / "extracted_text.txt").write_text(format_extracted_text(docs), encoding="utf-8")
+    except Exception as exc:
+        _log_status(filename, "WARNING", f"[{request_id}] TXT update skipped: {exc}")
+
+    # Rebuild Word & PDF exports so downloaded files match the edited text
+    try:
+        export_document_to_docx(doc, job_dir / f"{pdf_stem}_extracted.docx")
+    except Exception as exc:
+        _log_status(filename, "WARNING", f"[{request_id}] DOCX rebuild skipped after edit: {exc}")
+    try:
+        export_document_to_pdf_report(doc, job_dir / f"{pdf_stem}_extracted.pdf")
+    except Exception as exc:
+        _log_status(filename, "WARNING", f"[{request_id}] PDF rebuild skipped after edit: {exc}")
+
+    downloads = _collect_existing_downloads(job_dir, quote(job_dir.name), filename)
+    _log_status(filename, "INFO", f"[{request_id}] Saved manual text edit on {clean_id} page {page_number}")
+    return JSONResponse(content=to_builtin({
+        "status": "saved",
+        "request_id": request_id,
+        "extraction_id": clean_id,
+        "page_number": page_number,
+        "summary": {
+            "page_count": int(doc.get("page_count") or len(pages)),
+            "region_count": sum(len(p.get("regions", [])) for p in pages),
+            "table_count": sum(1 for p in pages for r in p.get("regions", []) if r.get("type") == "table"),
+            "timings": doc.get("timings") or {},
         },
         "downloads": downloads,
         "document": doc,

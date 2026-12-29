@@ -49,6 +49,17 @@ def run_tests() -> None:
     assert post_processor.preprocess_ocr_text("well-\nknown") == "well-\nknown"
     assert post_processor.preprocess_ocr_text("state-\nof-the-art") == "state-\nof-the-art"
     assert post_processor.preprocess_ocr_text("real-\nworld") == "real-\nworld"
+    latex_bullets = post_processor.preprocess_ocr_text(
+        "$\\blacktriangleright$ DC had shortcomings\n"
+        "$\\triangleright$ 4000 V AC line\n"
+        "Input $\\rightarrow$ Output\n"
+        "Keep real math $^{2}$ and $x^2 + 1$"
+    )
+    assert "blacktriangleright" not in latex_bullets, latex_bullets
+    assert "▸ DC had shortcomings" in latex_bullets, latex_bullets
+    assert "▷ 4000 V AC line" in latex_bullets, latex_bullets
+    assert "Input → Output" in latex_bullets, latex_bullets
+    assert "$^{2}$" in latex_bullets and "$x^2 + 1$" in latex_bullets, latex_bullets
     print("[PASS] Deterministic regex OCR cleanup preserves formulas/URLs and strips noise")
 
     # 2. Fidelity validator tests (length ratio bounds + numeric/date/currency preservation)

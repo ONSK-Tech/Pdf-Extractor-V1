@@ -8,12 +8,6 @@ Core functionality now lives in focused modules:
 - cli: command-line entrypoint
 """
 
-import logging
-import warnings
-
-warnings.filterwarnings("ignore")
-logging.getLogger().setLevel(logging.ERROR)
-
 from translator import (
     TranslationUnavailableError,
     detect_language,

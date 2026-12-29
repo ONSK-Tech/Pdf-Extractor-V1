@@ -47,6 +47,7 @@ _ACTIVE_VL_BACKEND: str = "native"
 _ACTIVE_SERVER_PROFILE: str = "vl"
 _CONFIGURED_VL_SERVER_URL: str | None = None
 _ATEXIT_REGISTERED: bool = False
+_STOPPED_BY_USER: bool = False
 
 
 def get_active_vl_backend() -> str:
@@ -164,20 +165,22 @@ def _current_run_has_vulkan_device_lost() -> bool:
     )
 
 
-def stop_managed_llama_server() -> None:
+def stop_managed_llama_server(*, standby: bool = False) -> None:
     """Terminate the managed llama-server subprocess if this process started one."""
-    global _MANAGED_LLAMA_PROC, _MANAGED_LLAMA_URL
+    global _MANAGED_LLAMA_PROC, _MANAGED_LLAMA_URL, _STOPPED_BY_USER
+    if standby:
+        _STOPPED_BY_USER = True
     proc = _MANAGED_LLAMA_PROC
     _MANAGED_LLAMA_PROC = None
     _MANAGED_LLAMA_URL = None
     if proc is not None and proc.poll() is None:
         try:
             proc.terminate()
-            proc.wait(timeout=5)
+            proc.wait(timeout=1.5)
         except Exception:
             try:
                 proc.kill()
-                proc.wait(timeout=2)
+                proc.wait(timeout=1.5)
             except Exception:
                 pass
 
@@ -193,6 +196,7 @@ def get_managed_llama_status() -> dict:
     device_lost = _current_run_has_vulkan_device_lost() if managed else False
     http_ready = _is_llama_server_ready(target_url, timeout=1.0) if target_url else False
     ready = (http_ready and not device_lost) if _ACTIVE_VL_BACKEND == "llama-cpp-server" else True
+    standby = bool(_STOPPED_BY_USER and not ready and not process_alive and not device_lost)
     return {
         "backend": _ACTIVE_VL_BACKEND,
         "profile": _ACTIVE_SERVER_PROFILE,
@@ -202,6 +206,7 @@ def get_managed_llama_status() -> dict:
         "process_alive": process_alive,
         "returncode": returncode,
         "vulkan_device_lost": device_lost,
+        "standby": standby,
         "ready": ready,
         "log_path": str(_MANAGED_LLAMA_LOG_PATH or _LLAMA_LOG_FILE),
         "last_log_lines": get_llama_log_tail(15),
@@ -334,6 +339,8 @@ def start_managed_llama_server(
     _MANAGED_LLAMA_PROC = proc
     server_url = f"http://127.0.0.1:{port}/v1"
     _MANAGED_LLAMA_URL = server_url
+    global _STOPPED_BY_USER
+    _STOPPED_BY_USER = False
     if not _ATEXIT_REGISTERED:
         atexit.register(stop_managed_llama_server)
         _ATEXIT_REGISTERED = True

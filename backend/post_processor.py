@@ -58,6 +58,54 @@ _TABLE_LINE_RE = re.compile(r"^\s*\|.*\|\s*$")
 _HTML_TABLE_RE = re.compile(r"<table\b", re.IGNORECASE)
 _URL_SCHEME_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _LATEX_INLINE_RE = re.compile(r"\$[^$\n]{1,120}\$")
+_STANDALONE_LATEX_SYMBOLS: dict[str, str] = {
+    "blacktriangleright": "▸",
+    "triangleright": "▷",
+    "blacktriangleleft": "◂",
+    "triangleleft": "◁",
+    "blacktriangle": "▴",
+    "triangle": "△",
+    "triangledown": "▽",
+    "blacktriangledown": "▾",
+    "bullet": "•",
+    "cdot": "·",
+    "circ": "○",
+    "star": "★",
+    "ast": "*",
+    "diamond": "◇",
+    "blacklozenge": "◆",
+    "square": "□",
+    "blacksquare": "■",
+    "rightarrow": "→",
+    "to": "→",
+    "Rightarrow": "⇒",
+    "longrightarrow": "→",
+    "Longrightarrow": "⇒",
+    "leftarrow": "←",
+    "Leftarrow": "⇐",
+    "leftrightarrow": "↔",
+    "Leftrightarrow": "⇔",
+    "checkmark": "✓",
+    "times": "×",
+    "div": "÷",
+    "pm": "±",
+    "geq": "≥",
+    "ge": "≥",
+    "leq": "≤",
+    "le": "≤",
+    "neq": "≠",
+    "ne": "≠",
+    "approx": "≈",
+    "infty": "∞",
+    "degree": "°",
+}
+_LATEX_SYMBOL_NAMES = "|".join(sorted(_STANDALONE_LATEX_SYMBOLS, key=len, reverse=True))
+_LATEX_WRAPPED_SYMBOL_RE = re.compile(
+    rf"\$\s*\\({_LATEX_SYMBOL_NAMES})\s*\$"
+)
+_BARE_LATEX_BULLET_RE = re.compile(
+    rf"(?:(?<=\s)|^)\\({_LATEX_SYMBOL_NAMES})(?=\s|$)"
+)
 _BROKEN_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})-\s*\r?\n+\s*([a-z]{1,})")
 _COMMON_LINE_CONTINUATIONS = frozenset({
     "and", "for", "from", "into", "known", "of", "on", "or", "the", "time",
@@ -105,7 +153,15 @@ def _clean_single_prose_line(line: str) -> str:
     if not line.strip() or _TABLE_LINE_RE.match(line):
         return line
 
-    # Mask URLs and inline LaTeX math (`$^{2}$`, `$x^2$`) so stray symbol stripping never touches them.
+    # Replace standalone LaTeX symbol markers (e.g. `$\blacktriangleright$`, `$\rightarrow$`)
+    # with their exact Unicode equivalents BEFORE masking real math formulas (`$^{2}$`, `$x^2$`).
+    def _replace_symbol(m: re.Match[str]) -> str:
+        return _STANDALONE_LATEX_SYMBOLS.get(m.group(1), m.group(0))
+
+    work = _LATEX_WRAPPED_SYMBOL_RE.sub(_replace_symbol, line)
+    work = _BARE_LATEX_BULLET_RE.sub(_replace_symbol, work)
+
+    # Mask URLs and remaining inline LaTeX math (`$^{2}$`, `$x^2$`) so stray symbol stripping never touches them.
     protected: list[str] = []
 
     def _stash(m: re.Match[str]) -> str:
@@ -113,7 +169,7 @@ def _clean_single_prose_line(line: str) -> str:
         protected.append(m.group(0))
         return f"\x00P{idx}\x00"
 
-    work = _URL_SCHEME_RE.sub(_stash, line)
+    work = _URL_SCHEME_RE.sub(_stash, work)
     work = _LATEX_INLINE_RE.sub(_stash, work)
 
     work = _ECHO_SYLLABLE_RE.sub(_strip_echo, work)

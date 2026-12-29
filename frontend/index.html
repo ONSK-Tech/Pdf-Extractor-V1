@@ -3,17 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f5f7fc" />
+    <meta name="theme-color" content="#f8fafc" />
+    <link rel="icon" type="image/png" href="/src/assets/onsk-mark.png" />
     <script>
       try {
         if (localStorage.getItem('pdf_extractor_theme') === 'dark') {
           document.documentElement.dataset.theme = 'dark';
           var m = document.querySelector('meta[name="theme-color"]');
-          if (m) m.setAttribute('content', '#0c111d');
+          if (m) m.setAttribute('content', '#0b1120');
         }
       } catch (e) {}
     </script>
-    <title>PDF Extractor Workspace</title>
+    <title>ONSK · PDF Extractor Workspace</title>
   </head>
   <body>
     <div id="root"></div>

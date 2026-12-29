@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import math
 import os
 import re
@@ -12,6 +13,9 @@ from typing import Optional
 
 from layout_sort import package_version, regions_to_text, rows_to_html
 from vlm_server import get_active_vl_backend
+
+logger = logging.getLogger(__name__)
+_MAX_CHROMIUM_PDF_PAGES = 200
 
 try:
     from table_export import (
@@ -866,7 +870,8 @@ def _render_html_to_pdf_via_chromium(html_content: str, pdf_path: Path) -> bool:
     """Render HTML to PDF using Chromium for accurate Indic/Unicode shaping at fixed 10pt/12pt sizes."""
     try:
         from playwright.sync_api import sync_playwright
-    except ImportError:
+    except ImportError as exc:
+        logger.info("Playwright is unavailable; using the PyMuPDF PDF report fallback: %s", exc)
         return False
 
     try:
@@ -884,7 +889,8 @@ def _render_html_to_pdf_via_chromium(html_content: str, pdf_path: Path) -> bool:
             finally:
                 browser.close()
         return pdf_path.is_file() and pdf_path.stat().st_size > 0
-    except Exception:
+    except Exception as exc:
+        logger.warning("Chromium PDF rendering failed; using the PyMuPDF report fallback: %s", exc)
         return False
 
 
@@ -964,44 +970,6 @@ def _page_sections_html(page: dict, page_no: int) -> str:
     return "".join(parts)
 
 
-def _render_story_block_to_a4_pdf(
-    fitz,
-    page_block: str,
-    font_family: str,
-    font_face_css: str,
-    archive,
-) -> bytes:
-    """Render one input page block at uniform 10pt/12pt sizes, flowing cleanly across A4 pages if needed."""
-    mediabox = fitz.paper_rect("a4")
-    where = mediabox + (28, 28, -28, -28)
-    block_html = _build_report_html(
-        [page_block],
-        font_family,
-        font_face_css,
-        font_size_pt=EXPORT_BODY_FONT_PT,
-        line_height=1.32,
-        paginated=False,
-    )
-    story = fitz.Story(block_html, archive=archive) if archive is not None else fitz.Story(block_html)
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-    try:
-        writer = fitz.DocumentWriter(str(tmp_path))
-        try:
-            more = 1
-            while more:
-                dev = writer.begin_page(mediabox)
-                more, _ = story.place(where)
-                story.draw(dev, None)
-                writer.end_page()
-        finally:
-            writer.close()
-            del writer
-        return tmp_path.read_bytes()
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
 def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
     """Export extracted text and tables to a searchable PDF (.pdf) report with uniform 10pt/12pt sizes."""
     import pymupdf as fitz
@@ -1034,10 +1002,15 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
             page_blocks.append(block)
 
     needs_unicode_font = _document_needs_unicode_font(pages)
-    if needs_unicode_font:
+    if needs_unicode_font and len(page_blocks) <= _MAX_CHROMIUM_PDF_PAGES:
         chromium_html = _build_report_html(page_blocks, "'Nirmala UI','Segoe UI',Arial,sans-serif", paginated=True)
         if _render_html_to_pdf_via_chromium(chromium_html, pdf_path):
             return pdf_path
+    elif needs_unicode_font:
+        logger.info(
+            "Using the PyMuPDF PDF report fallback for %s pages to avoid high Chromium memory use.",
+            len(page_blocks),
+        )
 
     font_path = _find_unicode_font_path(prefer_non_latin=True) if needs_unicode_font else None
     font_face_css = ""
@@ -1052,15 +1025,37 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
         except Exception:
             archive = None
 
-    final_doc = fitz.open()
+    with tempfile.NamedTemporaryFile(
+        suffix=".pdf",
+        dir=pdf_path.parent,
+        delete=False,
+    ) as tmp:
+        tmp_path = Path(tmp.name)
     try:
-        for page_block in page_blocks:
-            block_bytes = _render_story_block_to_a4_pdf(
-                fitz, page_block, font_family, font_face_css, archive
-            )
-            with fitz.open(stream=block_bytes, filetype="pdf") as block_doc:
-                final_doc.insert_pdf(block_doc)
-        final_doc.save(str(pdf_path), deflate=True)
+        writer = fitz.DocumentWriter(str(tmp_path))
+        try:
+            mediabox = fitz.paper_rect("a4")
+            where = mediabox + (28, 28, -28, -28)
+            for page_block in page_blocks:
+                block_html = _build_report_html(
+                    [page_block],
+                    font_family,
+                    font_face_css,
+                    font_size_pt=EXPORT_BODY_FONT_PT,
+                    line_height=1.32,
+                    paginated=False,
+                )
+                story = fitz.Story(block_html, archive=archive) if archive is not None else fitz.Story(block_html)
+                more = 1
+                while more:
+                    dev = writer.begin_page(mediabox)
+                    more, _ = story.place(where)
+                    story.draw(dev, None)
+                    writer.end_page()
+        finally:
+            writer.close()
+            del writer
+        tmp_path.replace(pdf_path)
     finally:
-        final_doc.close()
+        tmp_path.unlink(missing_ok=True)
     return pdf_path

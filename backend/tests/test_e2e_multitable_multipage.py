@@ -12,11 +12,27 @@ if str(_BACKEND_DIR) not in sys.path:
 from pipeline import export_documents_tables_to_excel
 
 
-def test_e2e_multiple_tables_and_multipage():
-    # Read real HTML tables extracted from column122.pdf
-    p1_html = (_BACKEND_DIR / "outputs/table_html/table_column122_p01_r0.html").read_text(encoding="utf-8")
-    p2_html = (_BACKEND_DIR / "outputs/table_html/table_column122_p02_r9.html").read_text(encoding="utf-8")
-    p3_html = (_BACKEND_DIR / "outputs/table_html/table_column122_p03_r1.html").read_text(encoding="utf-8")
+def test_e2e_multiple_tables_and_multipage(tmp_path):
+    p1_html = """
+    <table>
+      <tr><th>Code</th><th>Description</th></tr>
+      <tr><td>A1</td><td>Alpha</td></tr>
+    </table>
+    """
+    p2_html = """
+    <table>
+      <tr><th>Metric</th><th>Previous Quarter</th><th>Current Quarter</th></tr>
+      <tr><td>First call resolution</td><td>74%</td><td>81%</td></tr>
+      <tr><td>Escalation rate</td><td>14%</td><td>9%</td></tr>
+      <tr><td>Customer satisfaction</td><td>88%</td><td>92%</td></tr>
+    </table>
+    """
+    p3_html = """
+    <table>
+      <tr><th>Field</th><th>Value</th></tr>
+      <tr><td>Contract status</td><td>Active</td></tr>
+    </table>
+    """
 
     # Document 1: 3 distinct tables on 3 pages
     doc_distinct = {
@@ -48,7 +64,7 @@ def test_e2e_multiple_tables_and_multipage():
         ]
     }
 
-    out_dir = _BACKEND_DIR / "outputs"
+    out_dir = tmp_path
     exported = export_documents_tables_to_excel([doc_distinct, doc_continuation], out_dir)
 
     print(f"\n[OK] Exported {len(exported)} Excel workbooks:")

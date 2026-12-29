@@ -1,40 +1,70 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, Box, Button, ButtonBase, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
-  FormControlLabel, IconButton, InputAdornment, LinearProgress, MenuItem, Paper,
-  Switch, Tab, Tabs, TextField, ToggleButton, ToggleButtonGroup, Tooltip, Typography,
+  Alert, Box, Button, ButtonBase, Chip, CircularProgress, Collapse, Dialog, DialogContent,
+  DialogTitle, Drawer, FormControlLabel, IconButton, InputAdornment, LinearProgress, MenuItem,
+  Paper, Snackbar, Switch, Tab, Tabs, TextField, ToggleButton, ToggleButtonGroup, Tooltip,
+  Typography,
 } from '@mui/material';
+import AddRounded from '@mui/icons-material/AddRounded';
+import ArchiveOutlined from '@mui/icons-material/ArchiveOutlined';
 import ArrowDownwardRounded from '@mui/icons-material/ArrowDownwardRounded';
 import ArrowForwardRounded from '@mui/icons-material/ArrowForwardRounded';
 import AutoAwesomeRounded from '@mui/icons-material/AutoAwesomeRounded';
 import CheckCircleOutlineRounded from '@mui/icons-material/CheckCircleOutlineRounded';
+import ChevronLeftRounded from '@mui/icons-material/ChevronLeftRounded';
+import ChevronRightRounded from '@mui/icons-material/ChevronRightRounded';
 import CloseRounded from '@mui/icons-material/CloseRounded';
 import CloudUploadOutlined from '@mui/icons-material/CloudUploadOutlined';
+import CompareRounded from '@mui/icons-material/CompareRounded';
 import ContentCopyRounded from '@mui/icons-material/ContentCopyRounded';
 import DarkModeRounded from '@mui/icons-material/DarkModeRounded';
+import DataObjectOutlined from '@mui/icons-material/DataObjectOutlined';
+import DeleteOutlineRounded from '@mui/icons-material/DeleteOutlineRounded';
 import DescriptionOutlined from '@mui/icons-material/DescriptionOutlined';
 import DownloadRounded from '@mui/icons-material/DownloadRounded';
+import EditOutlined from '@mui/icons-material/EditOutlined';
+import ExpandLessRounded from '@mui/icons-material/ExpandLessRounded';
+import ExpandMoreRounded from '@mui/icons-material/ExpandMoreRounded';
 import FitScreenRounded from '@mui/icons-material/FitScreenRounded';
+import HistoryRounded from '@mui/icons-material/HistoryRounded';
 import ImageOutlined from '@mui/icons-material/ImageOutlined';
 import InsertDriveFileOutlined from '@mui/icons-material/InsertDriveFileOutlined';
 import LightModeRounded from '@mui/icons-material/LightModeRounded';
 import LockOutlined from '@mui/icons-material/LockOutlined';
 import PictureAsPdfOutlined from '@mui/icons-material/PictureAsPdfOutlined';
 import RefreshRounded from '@mui/icons-material/RefreshRounded';
+import SearchRounded from '@mui/icons-material/SearchRounded';
 import StopRounded from '@mui/icons-material/StopRounded';
 import TableChartOutlined from '@mui/icons-material/TableChartOutlined';
 import TextSnippetOutlined from '@mui/icons-material/TextSnippetOutlined';
 import TranslateRounded from '@mui/icons-material/TranslateRounded';
+import TuneRounded from '@mui/icons-material/TuneRounded';
 import VisibilityOffOutlined from '@mui/icons-material/VisibilityOffOutlined';
 import VisibilityOutlined from '@mui/icons-material/VisibilityOutlined';
+import WarningAmberRounded from '@mui/icons-material/WarningAmberRounded';
 import ZoomInRounded from '@mui/icons-material/ZoomInRounded';
 import ZoomOutRounded from '@mui/icons-material/ZoomOutRounded';
-import { apiUrl, extractPdf, inspectPdf, listExtractions, loadExtraction, preprocessPreview, readActiveProgress, readHealth, readLanguages, readProgress, stopProgress, translateExtraction } from './api';
-
+import onskLogo from './assets/onsk-logo.png';
+import {
+  apiUrl, deleteExtraction, extractPdf, inspectPdf, listExtractions, loadExtraction, preprocessPreview,
+  readActiveProgress, readHealth, readLanguages, readProgress, savePageText, stopProgress, translateExtraction,
+} from './api';
 import { finishCompletionSound, prepareCompletionSound } from './completionSound';
 import { droppedFiles, pickedFiles } from './selection';
 
 const number = new Intl.NumberFormat();
+const SUPPORTED_INPUT_RE = /\.(pdf|png|jpe?g|webp|bmp|tiff?)$/i;
+const IMAGE_INPUT_RE = /\.(png|jpe?g|webp|bmp|tiff?)$/i;
+
+const exportIcons = {
+  Word: DescriptionOutlined,
+  PDF: PictureAsPdfOutlined,
+  Excel: TableChartOutlined,
+  Text: TextSnippetOutlined,
+  JSON: DataObjectOutlined,
+  'HTML gallery': ArchiveOutlined,
+};
+
 function formatDuration(seconds) {
   const wholeSeconds = Math.max(0, Math.floor(seconds));
   const hours = Math.floor(wholeSeconds / 3600);
@@ -45,36 +75,618 @@ function formatDuration(seconds) {
   }
   return `${minutes}:${String(secs).padStart(2, '0')}`;
 }
-const exportIcons = {
-  Word: DescriptionOutlined,
-  PDF: PictureAsPdfOutlined,
-  Excel: TableChartOutlined,
-};
-const SUPPORTED_INPUT_RE = /\.(pdf|png|jpe?g|webp|bmp|tiff?)$/i;
-const IMAGE_INPUT_RE = /\.(png|jpe?g|webp|bmp|tiff?)$/i;
+
+function formatBytes(size) {
+  if (!Number.isFinite(size) || size <= 0) return '';
+  return size >= 1048576
+    ? `${(size / 1048576).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(size / 1024))} KB`;
+}
+
+function formatTimestamp(iso) {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function humanizeReason(reason) {
+  const raw = String(reason || '').trim();
+  const map = {
+    collapsed_repetition_loop: 'Collapsed repetition loop',
+    latex_math_hallucination: 'LaTeX hallucination cleared',
+    latex_fraction_loop: 'LaTeX fraction loop cleared',
+    stripped_meta_placeholder: 'Meta placeholder removed',
+    stripped_nested_table_html: 'Nested table HTML unwrapped',
+    empty_after_cleanup: 'Cleared after cleanup',
+  };
+  return map[raw] || raw.replaceAll('_', ' ') || 'Flagged for review';
+}
+
+function stripInlineCount(text) {
+  return String(text || '').replace(/\s*\(\d+\s*\/\s*\d+(?:\s*pages?)?\)/gi, '').trim();
+}
 
 function FileSize({ size }) {
-  return size >= 1048576 ? `${(size / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
+  return formatBytes(size) || '—';
 }
 
-function ExportList({ downloads }) {
-  return downloads.length ? <div className="export-list">
-    {downloads.map(({ kind, filename, path }) => {
-      const Icon = exportIcons[kind] || InsertDriveFileOutlined;
-      return <div className="export-row" key={path}>
-        <span className="small-icon"><Icon fontSize="small" /></span>
-        <div className="row-label"><strong>{kind}</strong><span>{filename}</span></div>
-        <Button component="a" href={apiUrl(path)} aria-label={`Download ${filename}`}
-          size="small" startIcon={<DownloadRounded />}>Download</Button>
-      </div>;
-    })}
-  </div> : <div className="empty-pane">No downloadable files were returned.</div>;
+function ExportList({ downloads, onToast }) {
+  const [sizes, setSizes] = useState({});
+
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    downloads.forEach(({ path }) => {
+      if (sizes[path] !== undefined) return;
+      fetch(apiUrl(path), { method: 'HEAD', signal: controller.signal, cache: 'no-store' })
+        .then((res) => {
+          if (!res.ok) return;
+          const len = Number(res.headers.get('content-length'));
+          if (active && Number.isFinite(len) && len > 0) {
+            setSizes((prev) => ({ ...prev, [path]: len }));
+          }
+        })
+        .catch(() => {});
+    });
+    return () => { active = false; controller.abort(); };
+  }, [downloads]);
+
+  function handleDownloadAll() {
+    if (!downloads.length) return;
+    downloads.forEach((item, idx) => {
+      window.setTimeout(() => {
+        const link = document.createElement('a');
+        link.href = apiUrl(item.path);
+        link.download = item.filename || '';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      }, idx * 260);
+    });
+    onToast?.(`Downloading ${downloads.length} file${downloads.length === 1 ? '' : 's'}…`, 'info');
+  }
+
+  if (!downloads.length) {
+    return <div className="empty-pane">No downloadable files were returned.</div>;
+  }
+
+  return <>
+    <div className="exports-header">
+      <span>{downloads.length} export file{downloads.length === 1 ? '' : 's'} ready</span>
+      {downloads.length > 1 && <Button size="small" variant="contained" startIcon={<DownloadRounded />}
+        onClick={handleDownloadAll}>
+        Download all
+      </Button>}
+    </div>
+    <div className="export-grid">
+      {downloads.map(({ kind, filename, path }) => {
+        const Icon = exportIcons[kind] || InsertDriveFileOutlined;
+        const sizeText = sizes[path] ? formatBytes(sizes[path]) : '';
+        const ext = (filename.split('.').pop() || '').toUpperCase();
+        return <div className="export-card" key={path}>
+          <div className="export-card-top">
+            <span className="small-icon"><Icon fontSize="small" /></span>
+            <div className="row-label">
+              <strong>{kind}</strong>
+              <span title={filename}>{filename}</span>
+            </div>
+          </div>
+          <div className="export-card-foot">
+            <span className="export-size-badge">
+              {ext}{sizeText ? ` · ${sizeText}` : ''}
+            </span>
+            <Button component="a" href={apiUrl(path)} download={filename}
+              aria-label={`Download ${filename}`} size="small" variant="outlined"
+              startIcon={<DownloadRounded />}>
+              Download
+            </Button>
+          </div>
+        </div>;
+      })}
+    </div>
+  </>;
 }
 
-function Results({ result, languageCatalog, onTranslated }) {
+function TableCard({ table, index, onOpenCompare }) {
+  const {
+    page: pageNumber, rows, fallbackText, ocrOriginalRows, reviewCells,
+    gridReviewCells, alternativeRows, assistStatus,
+  } = table;
+  const hasOriginal = Boolean(ocrOriginalRows?.length > 0);
+  const hasCandidate = Boolean(alternativeRows?.length > 0);
+  const [view, setView] = useState('final');
+
+  const reviewByCell = useMemo(
+    () => new Map((reviewCells || []).map((cell) => [`${cell.row}:${cell.column}`, cell])),
+    [reviewCells],
+  );
+  const gridReviewByCell = useMemo(
+    () => new Map((gridReviewCells || []).map((cell) => [`${cell.row}:${cell.column}`, cell])),
+    [gridReviewCells],
+  );
+
+  const renderGrid = (gridRows, mode) => (
+    <div className="table-scroll">
+      <table aria-label={`Page ${pageNumber}, table ${index + 1} (${mode})`}>
+        <tbody>
+          {gridRows.map((row, rowIndex) => (
+            <tr key={rowIndex}>
+              {row.map((cell, cellIndex) => {
+                const key = `${rowIndex}:${cellIndex}`;
+                const review = reviewByCell.get(key);
+                const sanitized = gridReviewByCell.get(key);
+                const Tag = rowIndex === 0 ? 'th' : 'td';
+                const scopeProp = rowIndex === 0 ? { scope: 'col' } : {};
+
+                if (mode === 'diff' && review) {
+                  return (
+                    <Tag key={cellIndex} {...scopeProp} className="ocr-cell-review">
+                      <div className="cell-diff-stack">
+                        <span className="diff-old">{review.original || '∅'}</span>
+                        <span className="diff-new">{cell || '∅'}</span>
+                      </div>
+                    </Tag>
+                  );
+                }
+
+                const isFinal = mode === 'final';
+                const cls = isFinal
+                  ? review ? 'ocr-cell-review' : sanitized ? 'ocr-cell-sanitized' : undefined
+                  : undefined;
+                const titleParts = [];
+                if (isFinal && review) titleParts.push(`Original OCR: ${review.original}`);
+                if (isFinal && sanitized) titleParts.push(`Review: ${humanizeReason(sanitized.reason)}`);
+                return (
+                  <Tag key={cellIndex} {...scopeProp} className={cls}
+                    title={titleParts.length ? titleParts.join(' | ') : undefined}>
+                    {cell}
+                  </Tag>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  return <article className="text-page">
+    <div className="page-card-head">
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <ButtonBase className="page-link-btn" onClick={() => onOpenCompare?.(pageNumber)}
+          title={`Compare page ${pageNumber} side-by-side`}>
+          Page {pageNumber}
+        </ButtonBase>
+        <h3>Table {index + 1}</h3>
+        {reviewCells.length > 0 && <Chip size="small" variant="outlined" color="warning"
+          sx={{ height: 22, fontSize: 10.5 }}
+          label={`${reviewCells.length} updated cell${reviewCells.length === 1 ? '' : 's'}`} />}
+        {gridReviewCells.length > 0 && <Chip size="small" variant="outlined" color="primary"
+          sx={{ height: 22, fontSize: 10.5 }}
+          label={`${gridReviewCells.length} sanitized`} />}
+      </div>
+      {(hasOriginal || hasCandidate) && <ToggleButtonGroup className="table-mode-toggle" size="small" exclusive
+        value={view} onChange={(_, val) => { if (val) setView(val); }}
+        aria-label={`Table ${index + 1} comparison mode`}>
+        <ToggleButton value="final">Final</ToggleButton>
+        {hasOriginal && <ToggleButton value="original">Original</ToggleButton>}
+        {hasOriginal && <ToggleButton value="diff">Diff</ToggleButton>}
+        {hasCandidate && <ToggleButton value="candidate">Candidate</ToggleButton>}
+      </ToggleButtonGroup>}
+    </div>
+
+    {assistStatus === 'applied' && (reviewCells.length > 0 || gridReviewCells.length > 0) && (
+      <div className="table-legend">
+        {reviewCells.length > 0 && <span className="legend-swatch review"><i />OCR-I updated (hover or Diff to compare)</span>}
+        {gridReviewCells.length > 0 && <span className="legend-swatch sanitized"><i />Auto-sanitized cell (hover for reason)</span>}
+      </div>
+    )}
+    {assistStatus && assistStatus !== 'applied' && <Alert severity="warning" sx={{ mb: 1, py: 0.25 }}>
+      Handwriting assist did not replace this table ({assistStatus.replaceAll('_', ' ')}); the original grid was kept.
+    </Alert>}
+
+    {view === 'original' && hasOriginal
+      ? renderGrid(ocrOriginalRows, 'original')
+      : view === 'candidate' && hasCandidate
+        ? renderGrid(alternativeRows, 'candidate')
+        : rows?.length
+          ? renderGrid(rows, view === 'diff' ? 'diff' : 'final')
+          : <p>{fallbackText || 'No table cells were returned.'}</p>}
+  </article>;
+}
+
+function DiagnosticsStrip({ result, onSelectPage }) {
+  const [expanded, setExpanded] = useState(null);
+  const diag = result.diagnostics || {};
+  const emptyPages = diag.empty_pages || [];
+  const lowTextPages = diag.low_text_pages || [];
+  const pages = result.document?.pages || [];
+
+  const gridReviewItems = useMemo(() => {
+    const out = [];
+    pages.forEach((pg) => {
+      (pg.regions || []).forEach((reg, regIdx) => {
+        (reg.grid_review_cells || []).forEach((cell) => {
+          out.push({
+            page: pg.page_number,
+            table: regIdx + 1,
+            row: cell.row,
+            column: cell.column,
+            reason: cell.reason,
+            value: cell.cleaned ?? cell.value ?? '',
+          });
+        });
+      });
+    });
+    return out;
+  }, [pages]);
+
+  const warningList = useMemo(
+    () => (diag.warnings || []).filter(
+      (w) => !['empty_page', 'low_text_vlm_page', 'slow_vlm_page', 'grid_cells_need_review'].includes(w.code),
+    ),
+    [diag.warnings],
+  );
+  const chips = [];
+  if (emptyPages.length > 0) {
+    chips.push({ id: 'empty', label: `${emptyPages.length} empty page${emptyPages.length === 1 ? '' : 's'}`, color: 'warning' });
+  }
+  if (gridReviewItems.length > 0) {
+    chips.push({ id: 'cells', label: `${gridReviewItems.length} cell${gridReviewItems.length === 1 ? '' : 's'} need review`, color: 'primary' });
+  }
+  if (lowTextPages.length > 0) {
+    chips.push({ id: 'lowtext', label: `${lowTextPages.length} low-text page${lowTextPages.length === 1 ? '' : 's'}`, color: 'warning' });
+  }
+  if (warningList.length > 0) {
+    chips.push({ id: 'warnings', label: `${warningList.length} warning${warningList.length === 1 ? '' : 's'}`, color: 'warning' });
+  }
+
+  if (!chips.length) return null;
+
+  const toggle = (id) => setExpanded((prev) => (prev === id ? null : id));
+
+  return <div>
+    <div className="diag-strip" role="region" aria-label="Extraction diagnostics">
+      {chips.map((chip) => (
+        <Chip key={chip.id} className="diag-chip" size="small"
+          color={chip.color}
+          variant={expanded === chip.id ? 'filled' : 'outlined'}
+          icon={<WarningAmberRounded sx={{ fontSize: 14 }} />}
+          deleteIcon={expanded === chip.id ? <ExpandLessRounded /> : <ExpandMoreRounded />}
+          onClick={() => toggle(chip.id)}
+          onDelete={() => toggle(chip.id)}
+          label={chip.label} />
+      ))}
+    </div>
+    <Collapse in={Boolean(expanded)} unmountOnExit>
+      {expanded === 'empty' && <div className="diag-detail-box">
+        <strong>No content extracted from {emptyPages.length} {emptyPages.length === 1 ? 'page' : 'pages'} (click to filter):</strong>
+        <div className="diag-pill-list">
+          {emptyPages.map((pg) => (
+            <button type="button" key={pg} className="diag-page-pill" onClick={() => onSelectPage?.(pg)}>
+              p.{pg}
+            </button>
+          ))}
+        </div>
+      </div>}
+      {expanded === 'lowtext' && <div className="diag-detail-box">
+        <strong>Low text density detected on {lowTextPages.length} {lowTextPages.length === 1 ? 'page' : 'pages'}:</strong>
+        <div className="diag-pill-list">
+          {lowTextPages.map((pg) => (
+            <button type="button" key={pg} className="diag-page-pill" onClick={() => onSelectPage?.(pg)}>
+              p.{pg}
+            </button>
+          ))}
+        </div>
+      </div>}
+      {expanded === 'cells' && <div className="diag-detail-box">
+        <strong>Sanitized or flagged table cells ({gridReviewItems.length}):</strong>
+        <ul className="diag-review-list">
+          {gridReviewItems.map((item, idx) => (
+            <li key={idx}>
+              <strong>Page {item.page}</strong> · R{item.row + 1}C{item.column + 1}: {humanizeReason(item.reason)}
+              {item.value ? ` — “${String(item.value).slice(0, 48)}${String(item.value).length > 48 ? '…' : ''}”` : ''}
+            </li>
+          ))}
+        </ul>
+      </div>}
+      {expanded === 'warnings' && <div className="diag-detail-box">
+        <strong>Diagnostics warnings:</strong>
+        <ul className="diag-review-list">
+          {warningList.map((w, idx) => <li key={idx}>{w.message || w.code}</li>)}
+        </ul>
+      </div>}
+    </Collapse>
+  </div>;
+}
+
+function applyLocalPageTextEdit(doc, pageNumber, newText, showOriginal) {
+  if (!doc?.pages) return doc;
+  const cleaned = String(newText || '').replace(/\r\n/g, '\n').trim();
+  const nextPages = doc.pages.map((pg) => {
+    if (pg.page_number !== pageNumber) return pg;
+    const regions = [...(pg.regions || [])];
+    const textIndices = [];
+    regions.forEach((reg, idx) => {
+      if (!reg || reg.type === 'table') return;
+      if (reg.type === 'figure') {
+        const raw = String((showOriginal ? (reg.original_content ?? reg.content) : reg.content) || '').trim();
+        if (!raw || raw === '[IMAGE]') return;
+      }
+      textIndices.push(idx);
+    });
+    if (textIndices.length > 0) {
+      const firstIdx = textIndices[0];
+      const dropSet = new Set(textIndices);
+      const updated = { ...regions[firstIdx], manually_edited: true };
+      if (showOriginal && 'original_content' in updated) {
+        updated.original_content = cleaned;
+        updated.content = cleaned;
+      } else {
+        updated.content = cleaned;
+      }
+      if (updated.type === 'figure') updated.type = 'text';
+      const rebuilt = [];
+      regions.forEach((reg, idx) => {
+        if (idx === firstIdx) {
+          if (cleaned) rebuilt.push(updated);
+        } else if (!dropSet.has(idx)) {
+          rebuilt.push(reg);
+        }
+      });
+      return { ...pg, regions: rebuilt, status: rebuilt.length ? 'ok' : 'empty' };
+    }
+    if (!cleaned) return pg;
+    const nextId = regions.reduce((m, r) => Math.max(m, Number(r?.region_id || 0)), -1) + 1;
+    return {
+      ...pg,
+      status: 'ok',
+      regions: [{ region_id: nextId, type: 'text', content: cleaned, manually_edited: true }, ...regions],
+    };
+  });
+  return { ...doc, pages: nextPages };
+}
+
+function EditablePageText({ pageNumber, text, onSave, onEditingChange }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(text);
+  const [saving, setSaving] = useState(false);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    if (!editing) setDraft(text);
+  }, [text, editing]);
+
+  useEffect(() => {
+    onEditingChange?.(editing);
+    return () => { if (editing) onEditingChange?.(false); };
+  }, [editing, onEditingChange]);
+
+  useEffect(() => {
+    if (editing && inputRef.current) {
+      inputRef.current.focus();
+      const len = inputRef.current.value.length;
+      inputRef.current.setSelectionRange(len, len);
+    }
+  }, [editing]);
+
+  const startEdit = () => {
+    setDraft(text);
+    setEditing(true);
+  };
+
+  const cancelEdit = () => {
+    setDraft(text);
+    setEditing(false);
+  };
+
+  const commitSave = async () => {
+    if (saving) return;
+    if (draft === text) {
+      setEditing(false);
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSave?.(pageNumber, draft);
+      setEditing(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (editing) {
+    return <div className="editable-text-box" onKeyDown={(event) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        cancelEdit();
+      } else if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        commitSave();
+      }
+    }}>
+      <textarea
+        ref={inputRef}
+        className="editable-textarea"
+        value={draft}
+        disabled={saving}
+        rows={Math.max(4, Math.min(24, draft.split('\n').length + 2))}
+        onChange={(event) => setDraft(event.target.value)}
+        aria-label={`Edit extracted text for page ${pageNumber}`}
+      />
+      <div className="editable-actions">
+        <span className="editable-shortcut">Ctrl+Enter to save · Esc to cancel</span>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <Button size="small" variant="outlined" disabled={saving} onClick={cancelEdit}>
+            Cancel
+          </Button>
+          <Button size="small" variant="contained" disabled={saving}
+            startIcon={saving ? <CircularProgress size={13} color="inherit" /> : undefined}
+            onClick={commitSave}>
+            {saving ? 'Saving…' : 'Save'}
+          </Button>
+        </div>
+      </div>
+    </div>;
+  }
+
+  return <div className="editable-view-wrap" onDoubleClick={startEdit} title="Double-click to edit text">
+    <p>{text || 'No text regions on this page. Double-click to add text.'}</p>
+    <Tooltip title="Edit text (or double-click)">
+      <IconButton size="small" className="editable-pencil-btn"
+        aria-label={`Edit text for page ${pageNumber}`}
+        onClick={(e) => { e.stopPropagation(); startEdit(); }}>
+        <EditOutlined sx={{ fontSize: 15 }} />
+      </IconButton>
+    </Tooltip>
+  </div>;
+}
+
+function SplitCompareDialog({
+  open, pageNumber, pages, previewPages, result, showOriginal, onClose, onChangePage, onSaveText,
+}) {
+  const [zoom, setZoom] = useState(1);
+  const [isEditingText, setIsEditingText] = useState(false);
+
+  useEffect(() => {
+    setZoom(1);
+    setIsEditingText(false);
+  }, [pageNumber, open]);
+
+  const pageNumbers = useMemo(() => pages.map((p) => p.page_number), [pages]);
+  const currentIdx = pageNumbers.indexOf(pageNumber);
+  const pageData = pages.find((p) => p.page_number === pageNumber);
+
+  const previewMatch = useMemo(() => {
+    if (!pageNumber || !previewPages?.length) return null;
+    const baseName = String(result?.filename || '').toLowerCase();
+    return previewPages.find((p) => p.page_number === pageNumber && (!baseName || String(p.filename || '').toLowerCase().includes(baseName)))
+      || previewPages.find((p) => p.page_number === pageNumber)
+      || null;
+  }, [pageNumber, previewPages, result?.filename]);
+
+  const pageText = (pageData?.regions || [])
+    .filter((region) => {
+      if (region.type === 'table') return false;
+      const raw = String((showOriginal ? (region.original_content ?? region.content) : region.content) || '').trim();
+      if (!raw) return false;
+      if (region.type === 'figure' && (raw === '[IMAGE]' || !raw.replace(/<[^>]+>/g, '').trim())) return false;
+      return true;
+    })
+    .map((region) => (showOriginal ? (region.original_content ?? region.content) : region.content) || '')
+    .filter((txt) => txt.trim())
+    .join('\n\n');
+
+  const pageTables = (pageData?.regions || [])
+    .filter((region) => region.type === 'table')
+    .map((region) => ({
+      page: pageNumber,
+      rows: showOriginal ? (region.original_table_data ?? region.table_data) : region.table_data,
+      fallbackText: showOriginal ? (region.original_content ?? region.content) : region.content,
+      ocrOriginalRows: (!result?.translation?.target_language || showOriginal) ? region.ocr_original_table_data : null,
+      reviewCells: (!result?.translation?.target_language || showOriginal) ? (region.ocr_review_cells || []) : [],
+      gridReviewCells: (!result?.translation?.target_language || showOriginal) ? (region.grid_review_cells || []) : [],
+      alternativeRows: (!result?.translation?.target_language || showOriginal) ? region.ocr_assist_candidate_table_data : null,
+      assistStatus: (!result?.translation?.target_language || showOriginal) ? region.ocr_assist_status : null,
+    }));
+
+  return <Dialog open={open} onClose={isEditingText ? undefined : onClose} fullScreen>
+    <DialogTitle className="preview-title" sx={{ py: 1, borderBottom: '1px solid var(--border-subtle)' }}>
+      <span>Split compare · {result?.filename} · Page {pageNumber}</span>
+      <div className="preview-title-actions">
+        <Tooltip title="Previous page"><span>
+          <IconButton size="small" aria-label="Previous page"
+            disabled={currentIdx <= 0}
+            onClick={() => onChangePage(pageNumbers[currentIdx - 1])}>
+            <ChevronLeftRounded />
+          </IconButton>
+        </span></Tooltip>
+        <Typography variant="caption" className="tabular" sx={{ minWidth: 52, textAlign: 'center' }}>
+          {currentIdx >= 0 ? `${currentIdx + 1} / ${pageNumbers.length}` : '—'}
+        </Typography>
+        <Tooltip title="Next page"><span>
+          <IconButton size="small" aria-label="Next page"
+            disabled={currentIdx < 0 || currentIdx >= pageNumbers.length - 1}
+            onClick={() => onChangePage(pageNumbers[currentIdx + 1])}>
+            <ChevronRightRounded />
+          </IconButton>
+        </span></Tooltip>
+        {previewMatch && <>
+          <IconButton size="small" aria-label="Zoom out" disabled={zoom <= 0.5}
+            onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}>
+            <ZoomOutRounded />
+          </IconButton>
+          <span className="preview-zoom-level">{Math.round(zoom * 100)}%</span>
+          <IconButton size="small" aria-label="Zoom in" disabled={zoom >= 3}
+            onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}>
+            <ZoomInRounded />
+          </IconButton>
+          <IconButton size="small" aria-label="Reset zoom" disabled={zoom === 1}
+            onClick={() => setZoom(1)}>
+            <FitScreenRounded />
+          </IconButton>
+        </>}
+        <IconButton size="small" aria-label="Close split compare" onClick={onClose}>
+          <CloseRounded />
+        </IconButton>
+      </div>
+    </DialogTitle>
+    <DialogContent sx={{ p: 0 }}>
+      <div className="split-compare-grid">
+        <div className="split-pane split-pane-source">
+          {previewMatch ? (
+            <img src={previewMatch.image} alt={`Preprocessed page ${pageNumber}`}
+              style={{ width: `${Math.round(92 * zoom)}%` }} />
+          ) : (
+            <Alert severity="info" sx={{ maxWidth: 420, mt: 4 }}>
+              Preprocessed source images are kept only during the active upload session. Run “Preview preprocessing” on this file to inspect side-by-side.
+            </Alert>
+          )}
+        </div>
+        <div className="split-pane">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+            <Typography variant="subtitle2" sx={{ color: 'var(--accent-heading)', m: 0 }}>
+              Extracted text · Page {pageNumber}
+            </Typography>
+            <Typography variant="caption" color="text.secondary">
+              Double-click text to edit
+            </Typography>
+          </div>
+          <Paper variant="outlined" sx={{ p: 1.5, mb: 2, bgcolor: 'var(--surface-soft)' }}>
+            <EditablePageText
+              pageNumber={pageNumber}
+              text={pageText}
+              onSave={onSaveText}
+              onEditingChange={setIsEditingText}
+            />
+          </Paper>
+          {pageTables.length > 0 && <>
+            <Typography variant="subtitle2" sx={{ mb: 1, color: 'var(--accent-heading)' }}>
+              Extracted tables ({pageTables.length})
+            </Typography>
+            <div className="result-pages-list">
+              {pageTables.map((tbl, idx) => (
+                <TableCard key={idx} table={tbl} index={idx} onOpenCompare={() => {}} />
+              ))}
+            </div>
+          </>}
+        </div>
+      </div>
+    </DialogContent>
+  </Dialog>;
+}
+
+function Results({ result, languageCatalog, previewPages, onTranslated, onPageTextUpdated, onToast }) {
   const [tab, setTab] = useState('text');
   const [page, setPage] = useState('all');
-  const [copyStatus, setCopyStatus] = useState('');
+  const [comparePage, setComparePage] = useState(null);
   const sourceOptions = languageCatalog?.source_languages || [{ code: 'auto', name: 'Auto-detect' }];
   const targetOptions = languageCatalog?.target_languages || [];
   const hasTranslation = Boolean(result.translation?.target_language);
@@ -118,18 +730,27 @@ function Results({ result, languageCatalog, onTranslated }) {
       fallbackText: showOriginal ? (region.original_content ?? region.content) : region.content,
       ocrOriginalRows: (!hasTranslation || showOriginal) ? region.ocr_original_table_data : null,
       reviewCells: (!hasTranslation || showOriginal) ? (region.ocr_review_cells || []) : [],
+      gridReviewCells: (!hasTranslation || showOriginal) ? (region.grid_review_cells || []) : [],
       alternativeRows: (!hasTranslation || showOriginal) ? region.ocr_assist_candidate_table_data : null,
       assistStatus: (!hasTranslation || showOriginal) ? region.ocr_assist_status : null,
     })));
   const activeDownloads = showOriginal && result.original_downloads ? result.original_downloads : (result.downloads || []);
-  const emptyPages = result.diagnostics?.empty_pages || [];
+  const totalTableCount = result.summary?.table_count ?? pages.reduce(
+    (sum, item) => sum + (item.regions || []).filter((region) => region.type === 'table').length,
+    0,
+  );
+  const visibleDownloads = activeDownloads.filter((item) => (
+    /\.(docx|pdf)$/i.test(item.filename)
+    || (totalTableCount > 0 && /\.xlsx$/i.test(item.filename))
+  ));
+  const primaryDownload = visibleDownloads.find((item) => /\.docx$/i.test(item.filename)) || visibleDownloads[0];
   const llmStats = result.diagnostics?.llm_correction;
   const llmSummary = result.llm_correction_enabled
     ? (llmStats?.error_blocks > 0
-      ? ' · LLM offline (regex cleanup applied)'
+      ? 'LLM offline (regex cleanup applied)'
       : llmStats
-        ? ` · LLM OCR correction (${llmStats.modified_blocks || 0}/${llmStats.attempted_blocks || 0} refined)`
-        : ' · LLM OCR correction enabled')
+        ? `LLM refined ${llmStats.modified_blocks || 0}/${llmStats.attempted_blocks || 0} blocks`
+        : 'LLM correction enabled')
     : '';
   const extractionId = result.diagnostics?.extraction_id || result.extraction_id;
   const total = result.summary?.timings?.total_api_seconds;
@@ -144,7 +765,6 @@ function Results({ result, languageCatalog, onTranslated }) {
     if (!extractionId || !postTarget || translating) return;
     setTranslating(true);
     setTranslateError('');
-    setCopyStatus('');
     try {
       const translated = await translateExtraction({
         extractionId,
@@ -152,6 +772,7 @@ function Results({ result, languageCatalog, onTranslated }) {
         sourceLanguage: postSource || 'auto',
       });
       onTranslated?.(translated);
+      onToast?.('Translation complete.', 'success');
     } catch (exc) {
       setTranslateError(exc.message || 'Translation failed.');
     } finally {
@@ -163,35 +784,84 @@ function Results({ result, languageCatalog, onTranslated }) {
     try {
       await navigator.clipboard.writeText(textPages.filter((item) => item.text)
         .map((item) => page === 'all' && pages.length > 1 ? `Page ${item.page}\n${item.text}` : item.text).join('\n\n'));
-      setCopyStatus('Text copied.');
+      onToast?.('Copied text to clipboard.', 'success');
     } catch {
-      setCopyStatus('Could not copy text. You can select it manually or download the Word or PDF report.');
+      onToast?.('Could not copy text. Select it manually or download the Word/PDF report.', 'warning');
     }
+  }
+
+  async function handleSavePageText(targetPageNumber, nextText) {
+    const viewModeParam = showOriginal ? 'original' : (hasTranslation ? 'translated' : 'original');
+    if (extractionId) {
+      try {
+        const saved = await savePageText({
+          extractionId,
+          pageNumber: targetPageNumber,
+          text: nextText,
+          viewMode: viewModeParam,
+        });
+        onPageTextUpdated?.({
+          document: saved.document,
+          downloads: saved.downloads,
+          summary: saved.summary,
+        });
+        onToast?.(`Saved Page ${targetPageNumber} — Word & PDF updated.`, 'success');
+        return;
+      } catch (exc) {
+        if (exc?.status === 404 || exc?.status === 405) {
+          onPageTextUpdated?.({
+            document: applyLocalPageTextEdit(result.document, targetPageNumber, nextText, showOriginal),
+          });
+          onToast?.('Updated in view (restart backend to save into Word/PDF).', 'warning');
+          return;
+        }
+        onToast?.(exc.message || 'Could not save text edits.', 'error');
+        throw exc;
+      }
+    }
+    onPageTextUpdated?.({
+      document: applyLocalPageTextEdit(result.document, targetPageNumber, nextText, showOriginal),
+    });
+    onToast?.(`Updated Page ${targetPageNumber}.`, 'success');
+  }
+
+  function handleOpenSplitCompare(targetPage) {
+    const resolved = targetPage ?? (page === 'all' ? pages[0]?.page_number : page);
+    if (resolved) setComparePage(resolved);
   }
 
   return <>
     <div className="result-summary">
       <span className="success-icon"><CheckCircleOutlineRounded /></span>
-      <div className="row-label"><strong>Extraction complete</strong><span>{result.filename}</span></div>
+      <div className="row-label">
+        <strong>Extraction complete</strong>
+        <span>{result.filename}</span>
+      </div>
+      {extractionId && <Chip size="small" variant="outlined" label={extractionId}
+        sx={{ height: 22, fontSize: 10.5, fontVariantNumeric: 'tabular-nums' }} />}
     </div>
-    {(result.request_id || result.model || hasTranslation) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
-      {result.request_id ? `Request ${result.request_id}` : ''}
-      {result.model ? `${result.request_id ? ' · ' : ''}${result.model}` : ''}
-      {llmSummary}
-      {hasTranslation ? ` · Converted ${result.translation.source_language_name || result.translation.source_language} → ${result.translation.target_language_name || result.translation.target_language}` : ''}
-    </Typography>}
-    {emptyPages.length > 0 && <Alert severity="warning" sx={{ mt: 1.5 }}>
-      No content was extracted from {emptyPages.length === 1 ? 'page' : 'pages'} {emptyPages.join(', ')}.
-    </Alert>}
-    <div className="metrics">{metrics.map(([label, value]) => <div key={label}><strong>{value}</strong><span>{label}</span></div>)}</div>
+
+    {(result.request_id || result.ocr_engine || result.model || llmSummary || hasTranslation) && <div className="result-meta">
+      {result.request_id && <span className="tabular">Req {result.request_id}</span>}
+      {(result.ocr_engine || result.model) && <span>· {result.ocr_engine === 'indic' ? 'OCR-I' : 'OCR-P'}</span>}
+      {llmSummary && <span>· {llmSummary}</span>}
+      {hasTranslation && <span>· {result.translation.source_language_name || result.translation.source_language} → {result.translation.target_language_name || result.translation.target_language}</span>}
+    </div>}
+
+    <DiagnosticsStrip result={result} onSelectPage={(pg) => { setPage(pg); setTab('text'); }} />
+
+    <div className="metrics">
+      {metrics.map(([label, value]) => <div key={label}><strong>{value}</strong><span>{label}</span></div>)}
+    </div>
+
     {(hasTranslation || (extractionId && targetOptions.length > 0)) && <div className="translation-bar">
       {extractionId && targetOptions.length > 0 && <div className="translate-actions">
         <TextField select size="small" label="From" value={postSource}
-          onChange={(event) => setPostSource(event.target.value)} disabled={translating} sx={{ minWidth: 125 }}>
+          onChange={(event) => setPostSource(event.target.value)} disabled={translating} sx={{ minWidth: 120 }}>
           {sourceOptions.map((lang) => <MenuItem key={lang.code} value={lang.code}>{lang.name}</MenuItem>)}
         </TextField>
         <TextField select size="small" label="Convert to" value={postTarget}
-          onChange={(event) => setPostTarget(event.target.value)} disabled={translating} sx={{ minWidth: 145 }}>
+          onChange={(event) => setPostTarget(event.target.value)} disabled={translating} sx={{ minWidth: 140 }}>
           {targetOptions.map((lang) => <MenuItem key={lang.code} value={lang.code}>{lang.name} ({lang.code})</MenuItem>)}
         </TextField>
         <Button size="small" variant="contained" disabled={translating || !postTarget}
@@ -201,7 +871,7 @@ function Results({ result, languageCatalog, onTranslated }) {
         </Button>
       </div>}
       {hasTranslation && <ToggleButtonGroup size="small" exclusive value={viewMode}
-        onChange={(_, val) => { if (val) { setViewMode(val); setCopyStatus(''); } }}
+        onChange={(_, val) => { if (val) setViewMode(val); }}
         aria-label="Language view toggle">
         <ToggleButton value="translated">
           Translated ({result.translation.target_language_name || result.translation.target_language})
@@ -211,83 +881,73 @@ function Results({ result, languageCatalog, onTranslated }) {
         </ToggleButton>
       </ToggleButtonGroup>}
     </div>}
-    {translateError && <Alert severity="error" sx={{ mt: 1 }}>{translateError}</Alert>}
-    <Tabs value={tab} onChange={(_, value) => { setTab(value); setCopyStatus(''); }} aria-label="Extraction results"
-      variant="scrollable" scrollButtons="auto">
-      <Tab label="Text" value="text" id="tab-text" aria-controls="result-panel" />
-      <Tab label="Tables" value="tables" id="tab-tables" aria-controls="result-panel" />
-      <Tab label="Exports" value="exports" id="tab-exports" aria-controls="result-panel" />
-    </Tabs>
-    <div id="result-panel" role="tabpanel" aria-labelledby={`tab-${tab}`}>
-      {tab !== 'exports' && <div className="result-toolbar">
+    {translateError && <Alert severity="error" sx={{ mb: 1 }}>{translateError}</Alert>}
+
+    <div className="sticky-results-bar">
+      <div className="sticky-bar-top">
+        <Tabs value={tab} onChange={(_, value) => setTab(value)} aria-label="Extraction results"
+          variant="scrollable" scrollButtons="auto" sx={{ minHeight: 40 }}>
+          <Tab label="Text" value="text" id="tab-text" aria-controls="result-panel" />
+          <Tab label={`Tables (${result.summary?.table_count ?? tables.length})`} value="tables" id="tab-tables" aria-controls="result-panel" />
+          <Tab label={`Exports (${visibleDownloads.length})`} value="exports" id="tab-exports" aria-controls="result-panel" />
+        </Tabs>
+        {primaryDownload && <Button component="a" href={apiUrl(primaryDownload.path)} download={primaryDownload.filename}
+          size="small" variant="outlined" startIcon={<DownloadRounded />}>
+          {primaryDownload.kind}
+        </Button>}
+      </div>
+      {tab !== 'exports' && <div className="sticky-controls">
         <TextField select size="small" label="Pages" value={page}
-          onChange={(event) => { setPage(event.target.value); setCopyStatus(''); }} sx={{ minWidth: 126 }}>
-          <MenuItem value="all">All pages</MenuItem>
+          onChange={(event) => setPage(event.target.value)} sx={{ minWidth: 126 }}>
+          <MenuItem value="all">All pages ({pages.length})</MenuItem>
           {pages.map((item) => <MenuItem key={item.page_number} value={item.page_number}>Page {item.page_number}</MenuItem>)}
         </TextField>
-        {tab === 'text' && <Button size="small" startIcon={<ContentCopyRounded />}
-          disabled={!textPages.some((item) => item.text)} onClick={copyText}>Copy text</Button>}
+        <div className="sticky-controls-right">
+          {pages.length > 0 && <Button size="small" variant="outlined" startIcon={<CompareRounded />}
+            onClick={() => handleOpenSplitCompare()}>
+            Split compare
+          </Button>}
+          {tab === 'text' && <Button size="small" startIcon={<ContentCopyRounded />}
+            disabled={!textPages.some((item) => item.text)} onClick={copyText}>
+            Copy text
+          </Button>}
+        </div>
       </div>}
-      {copyStatus && <Typography className="copy-message" variant="caption" role="status">{copyStatus}</Typography>}
-      {tab === 'text' && <div className="result-scroll">
+    </div>
+
+    <div id="result-panel" role="tabpanel" aria-labelledby={`tab-${tab}`}>
+      {tab === 'text' && <div className="result-pages-list">
         {textPages.length ? textPages.map((item) => <article className="text-page" key={item.page}>
-          <h3>Page {item.page}</h3>
-          <p>{item.text || 'No text regions on this page.'}</p>
+          <div className="page-card-head">
+            <ButtonBase className="page-link-btn" onClick={() => handleOpenSplitCompare(item.page)}
+              title={`Open side-by-side compare for page ${item.page}`}>
+              Page {item.page}
+            </ButtonBase>
+            <Typography variant="caption" color="text.secondary">Double-click text to edit</Typography>
+          </div>
+          <EditablePageText pageNumber={item.page} text={item.text} onSave={handleSavePageText} />
         </article>) : <div className="empty-pane">No pages were returned.</div>}
       </div>}
-      {tab === 'tables' && <div className="result-scroll">
-        {tables.length ? tables.map(({
-          page: pageNumber, rows, fallbackText, ocrOriginalRows, reviewCells, alternativeRows, assistStatus,
-        }, index) => {
-          const reviewByCell = new Map(reviewCells.map((cell) => [`${cell.row}:${cell.column}`, cell]));
-          return <article className="text-page" key={`${pageNumber}-${index}`}>
-          <h3>Page {pageNumber} · Table {index + 1}</h3>
-          {assistStatus === 'applied' && <Typography variant="caption" color="text.secondary">
-            IndicOCR table-crop pass applied. Highlighted cells differ from the original OCR; hover to compare.
-          </Typography>}
-          {assistStatus && assistStatus !== 'applied' && <Alert severity="warning" sx={{ mb: 1 }}>
-            Handwriting assist did not replace this table ({assistStatus.replaceAll('_', ' ')}); the original grid was kept.
-          </Alert>}
-          <div className="table-scroll">{rows?.length
-            ? <table aria-label={`Page ${pageNumber}, table ${index + 1}`}><tbody>
-              {rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => {
-                const review = reviewByCell.get(`${rowIndex}:${cellIndex}`);
-                const props = {
-                  key: cellIndex,
-                  className: review ? 'ocr-cell-review' : undefined,
-                  title: review ? `Original OCR: ${review.original}` : undefined,
-                };
-                return rowIndex === 0
-                  ? <th {...props} scope="col">{cell}</th>
-                  : <td {...props}>{cell}</td>;
-              })}</tr>)}
-            </tbody></table> : <p>{fallbackText || 'No table cells were returned.'}</p>}</div>
-          {ocrOriginalRows?.length > 0 && <details className="ocr-table-review">
-            <summary>Compare original OCR ({reviewCells.length} differing cells)</summary>
-            <div className="table-scroll"><table aria-label={`Original OCR for page ${pageNumber}, table ${index + 1}`}><tbody>
-              {ocrOriginalRows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => (
-                rowIndex === 0
-                  ? <th key={cellIndex} scope="col">{cell}</th>
-                  : <td key={cellIndex}>{cell}</td>
-              ))}</tr>)}
-            </tbody></table></div>
-          </details>}
-          {alternativeRows?.length > 0 && <details className="ocr-table-review">
-            <summary>Review candidate table (structure did not match)</summary>
-            <div className="table-scroll"><table aria-label={`Unaligned IndicOCR candidate for page ${pageNumber}, table ${index + 1}`}><tbody>
-              {alternativeRows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => (
-                rowIndex === 0
-                  ? <th key={cellIndex} scope="col">{cell}</th>
-                  : <td key={cellIndex}>{cell}</td>
-              ))}</tr>)}
-            </tbody></table></div>
-          </details>}
-        </article>;
-        }) : <div className="empty-pane">No tables detected on the selected pages.</div>}
+      {tab === 'tables' && <div className="result-pages-list">
+        {tables.length ? tables.map((table, index) => (
+          <TableCard key={`${table.page}-${index}`} table={table} index={index}
+            onOpenCompare={handleOpenSplitCompare} />
+        )) : <div className="empty-pane">No tables detected on the selected pages.</div>}
       </div>}
-      {tab === 'exports' && <ExportList downloads={activeDownloads
-        .filter((item) => /\.(docx|pdf|xlsx)$/i.test(item.filename))} />}
+      {tab === 'exports' && <ExportList downloads={visibleDownloads} onToast={onToast} />}
     </div>
+
+    <SplitCompareDialog
+      open={comparePage !== null}
+      pageNumber={comparePage}
+      pages={pages}
+      previewPages={previewPages}
+      result={result}
+      showOriginal={showOriginal}
+      onClose={() => setComparePage(null)}
+      onChangePage={setComparePage}
+      onSaveText={handleSavePageText}
+    />
   </>;
 }
 
@@ -303,13 +963,17 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   const [elapsed, setElapsed] = useState(0);
   const [password, setPassword] = useState('');
   const [reveal, setReveal] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [ocrEngine, setOcrEngine] = useState('vl');
   const [llmCorrection, setLlmCorrection] = useState(false);
   const [languageCatalog, setLanguageCatalog] = useState({ ready: false, target_languages: [], source_languages: [] });
   const [targetLanguage, setTargetLanguage] = useState('');
   const [savedExtractions, setSavedExtractions] = useState([]);
-  const [selectedSavedId, setSelectedSavedId] = useState('');
-  const [loadingSaved, setLoadingSaved] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyQuery, setHistoryQuery] = useState('');
+  const [loadingSavedId, setLoadingSavedId] = useState('');
+  const [confirmDeleteItem, setConfirmDeleteItem] = useState(null);
+  const [deletingSavedId, setDeletingSavedId] = useState('');
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [previewing, setPreviewing] = useState(false);
@@ -321,19 +985,46 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   const [notice, setNotice] = useState('');
   const [previewUrl, setPreviewUrl] = useState(null);
   const [previewZoom, setPreviewZoom] = useState(1);
+  const [toast, setToast] = useState({ open: false, message: '', severity: 'info' });
+
   const input = useRef(null);
   const inspection = useRef(null);
-  const result = results[resultIndex];
-  const indicAvailable = Array.isArray(languageCatalog.ocr_engines)
-    && languageCatalog.ocr_engines.some((engine) => engine.id === 'indic' && engine.available !== false);
-  const pageTotal = selection.reduce((sum, item) => sum + (item.pages || 0), 0);
-  const hasUnknownCounts = selection.some((item) => !item.pages);
   const passwordField = useRef(null);
   const dragDepth = useRef(0);
   const submitLock = useRef(false);
   const previewLock = useRef(false);
   const stopController = useRef(null);
   const reconnectedToken = useRef(null);
+
+  const result = results[resultIndex];
+  const indicAvailable = Array.isArray(languageCatalog.ocr_engines)
+    && languageCatalog.ocr_engines.some((engine) => engine.id === 'indic' && engine.available !== false);
+  const pageTotal = selection.reduce((sum, item) => sum + (item.pages || 0), 0);
+  const hasUnknownCounts = selection.some((item) => !item.pages);
+  const hasProtectedFile = selection.some((item) => item.protected);
+  const isRunComplete = Boolean(
+    result && !busy && !previewing && progress && progress.value === 100
+    && !progress.stopped && !progress.attention && selection.length > 0,
+  );
+
+  const showToast = (message, severity = 'info') => {
+    setToast({ open: true, message, severity });
+  };
+
+  useEffect(() => {
+    if (hasProtectedFile) setAdvancedOpen(true);
+  }, [hasProtectedFile]);
+
+  const filteredHistory = useMemo(() => {
+    const q = historyQuery.trim().toLowerCase();
+    if (!q) return savedExtractions;
+    return savedExtractions.filter((item) => (
+      String(item.filename || '').toLowerCase().includes(q)
+      || String(item.extraction_id || '').toLowerCase().includes(q)
+      || String(item.ocr_engine || '').toLowerCase().includes(q)
+      || String(item.model || '').toLowerCase().includes(q)
+    ));
+  }, [savedExtractions, historyQuery]);
 
   useEffect(() => {
     let active = true;
@@ -342,7 +1033,9 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     readHealth(controller.signal)
       .then((data) => {
         if (active) setHealth({
-          status: data.status === 'healthy' ? 'connected' : 'degraded',
+          status: data.status === 'healthy' ? 'connected'
+            : data.status === 'standby' ? 'standby'
+              : 'degraded',
         });
       })
       .catch(() => { if (active) setHealth({ status: 'offline' }); })
@@ -352,28 +1045,50 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
       .catch(() => {});
     listExtractions(controller.signal)
       .then((data) => {
-        if (!active || !data?.extractions) return;
-        setSavedExtractions(data.extractions);
-        setSelectedSavedId((prev) => (
-          prev && data.extractions.some((item) => item.extraction_id === prev) ? prev : ''
-        ));
+        if (active && data?.extractions) setSavedExtractions(data.extractions);
       })
       .catch(() => {});
     return () => { active = false; window.clearTimeout(timeout); controller.abort(); };
   }, [refresh]);
 
-  async function handleLoadSavedExtraction() {
-    if (!selectedSavedId || loadingSaved || busy) return;
-    setLoadingSaved(true);
+  async function handleLoadSavedExtraction(extractionId) {
+    if (!extractionId || loadingSavedId || deletingSavedId || busy) return;
+    setLoadingSavedId(extractionId);
     setError('');
     try {
-      const loaded = await loadExtraction(selectedSavedId);
+      const loaded = await loadExtraction(extractionId);
       setResults([{ ...loaded, selectionPath: loaded.filename }]);
       setResultIndex(0);
+      setHistoryOpen(false);
+      showToast(`Opened ${extractionId} · ${loaded.filename}`, 'success');
     } catch (exc) {
       setError(exc.message || 'Could not load saved extraction.');
     } finally {
-      setLoadingSaved(false);
+      setLoadingSavedId('');
+    }
+  }
+
+  async function handleConfirmDeleteExtraction() {
+    const target = confirmDeleteItem;
+    if (!target || deletingSavedId) return;
+    const targetId = target.extraction_id;
+    setDeletingSavedId(targetId);
+    try {
+      await deleteExtraction(targetId);
+      setSavedExtractions((prev) => prev.filter((item) => item.extraction_id !== targetId));
+      setResults((prev) => {
+        const next = prev.filter((entry) => (entry.diagnostics?.extraction_id || entry.extraction_id) !== targetId);
+        if (next.length !== prev.length) {
+          setResultIndex((idx) => Math.max(0, Math.min(idx, next.length - 1)));
+        }
+        return next;
+      });
+      setConfirmDeleteItem(null);
+      showToast(`Deleted ${targetId} · ${target.filename}`, 'success');
+    } catch (exc) {
+      showToast(exc.message || 'Could not delete extraction.', 'error');
+    } finally {
+      setDeletingSavedId('');
     }
   }
 
@@ -390,21 +1105,19 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     const controller = new AbortController();
 
     const formatPhaseDetail = (ev) => {
-      const total = ev.total_pages || 0;
-      const current = Math.max(0, Math.min(ev.completed_pages || 0, total));
       const base = {
         opening: 'Opening PDF',
         waiting: 'Queued for OCR',
         reading: 'Reading PDF pages',
         starting: 'Starting OCR engine',
-        extracting: `${current}/${total} pages processed`,
-        grid_ocr: ev.detail || `Reading bordered tables (${current}/${total})`,
-        table_assist: ev.detail || `Refining handwritten tables (${current}/${total})`,
+        extracting: 'Extracting pages',
+        grid_ocr: stripInlineCount(ev.detail) || 'Reading bordered tables',
+        table_assist: stripInlineCount(ev.detail) || 'Refining handwritten tables',
         layout: 'Organizing extracted content',
-        translating: `Translating (${current}/${total} pages)`,
+        translating: 'Translating',
         exporting: 'Building Word and PDF',
         finalizing: 'Final checks',
-      }[ev.phase] || ev.detail || 'Processing PDF';
+      }[ev.phase] || stripInlineCount(ev.detail) || 'Processing PDF';
       return ev.filename ? `${ev.filename} · ${base}` : base;
     };
 
@@ -414,6 +1127,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
       const current = ev.completed_pages || 0;
       setProgress({
         value: pct,
+        phase: ev.phase,
         detail: formatPhaseDetail(ev),
         extracted: current,
         total,
@@ -438,11 +1152,12 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
         setBusy(false);
         setProgress({
           value: stopped || failed ? Math.min(99, Math.floor(100 * (data?.fraction ?? 0))) : 100,
+          phase: stopped ? 'stopped' : failed ? 'failed' : 'completed',
           stopped,
           attention: failed,
           detail: stopped ? 'Extraction stopped from backend'
             : failed ? (data?.detail || 'Extraction failed')
-            : `${data?.filename || 'Document'} · Extraction complete (open from previous extractions)`,
+            : `${data?.filename || 'Document'} · Complete (open from History)`,
           extracted: data?.completed_pages || 0,
           total: data?.total_pages || null,
         });
@@ -450,7 +1165,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
         return;
       }
       applyActiveEvent(data);
-      pollTimer = window.setTimeout(() => pollReconnected(token), 400);
+      pollTimer = window.setTimeout(() => pollReconnected(token), data.stop_requested ? 200 : 400);
     };
 
     readActiveProgress(controller.signal)
@@ -460,8 +1175,11 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
         setBusy(true);
         if (data.ocr_engine === 'indic' || data.ocr_engine === 'vl') setOcrEngine(data.ocr_engine);
         applyActiveEvent(data);
+        if (data.stop_requested) {
+          stopProgress(data.token, { force: true }).catch(() => {});
+        }
         elapsedTimer = window.setInterval(() => setElapsed((prev) => prev + 1), 1000);
-        pollTimer = window.setTimeout(() => pollReconnected(data.token), 400);
+        pollTimer = window.setTimeout(() => pollReconnected(data.token), data.stop_requested ? 200 : 400);
       })
       .catch(() => {});
 
@@ -487,7 +1205,6 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     setReveal(false);
     setResults([]);
     setResultIndex(0);
-    setSelectedSavedId('');
     setProgress(null);
     setPreviewReady(false);
     setPreviewPages([]);
@@ -504,7 +1221,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
           const data = await inspectPdf(item.file, controller.signal);
           metadata = { pages: data.page_count, protected: data.password_protected };
         } catch {
-          // Counts are optional. The extraction endpoint validates the PDF itself.
+          // Counts are optional; /extract validates the file itself.
         }
         if (!controller.signal.aborted) {
           setSelection((current) => current.map((entry) => entry.id === item.id
@@ -534,14 +1251,13 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     setError('');
     setNotice('');
     const completedPreviews = [];
+    let healthCheckedThisRun = false;
     try {
       for (const [index, item] of selection.entries()) {
         setPreviewProgress(`Preparing ${item.path} (${index + 1}/${selection.length})`);
-        const data = await preprocessPreview(item.file, password, undefined, {
-          enableStampRemoval: true,
-        });
-        completedPreviews.push(...data.pages.map((page) => ({
-          ...page,
+        const data = await preprocessPreview(item.file, password, undefined, { enableStampRemoval: true });
+        completedPreviews.push(...data.pages.map((pg) => ({
+          ...pg,
           filename: data.filename || item.path,
           fileId: item.id,
         })));
@@ -552,6 +1268,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
       }
       setPreviewReady(true);
       setPreviewProgress(`Preview ready · ${completedPreviews.length} page${completedPreviews.length === 1 ? '' : 's'}`);
+      showToast('Preprocessing preview ready. Click “Run OCR” to extract.', 'info');
     } catch (exception) {
       setError(exception.message || 'Could not create preprocessing preview.');
       setPreviewProgress('');
@@ -562,7 +1279,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   }
 
   async function handleSubmit(event) {
-    event.preventDefault();
+    if (event?.preventDefault) event.preventDefault();
     if (!selection.length || !previewReady || submitLock.current || previewLock.current) return;
     submitLock.current = true;
     const stop = new AbortController();
@@ -573,7 +1290,6 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     setNotice('');
     setResults([]);
     setResultIndex(0);
-    setSelectedSavedId('');
     setElapsed(0);
     const started = performance.now();
     const timer = window.setInterval(() => setElapsed((performance.now() - started) / 1000), 250);
@@ -591,6 +1307,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     let focusPassword = false;
     let serverStopped = false;
 
+    let healthCheckedThisRun = false;
     try {
       for (const [index, item] of selection.entries()) {
         if (stop.signal.aborted) break;
@@ -598,39 +1315,60 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
         const fileWork = runPageTotal === null ? 1 : item.pages;
         setProgress({
           value: shownPercent,
-          detail: `${prefix} · Uploading`, extracted: extractedPages, total: runPageTotal,
+          phase: 'uploading',
+          detail: `${prefix} · Uploading`,
+          extracted: extractedPages,
+          total: runPageTotal,
         });
         try {
-          const response = await extractPdf(item.file, password, (event) => {
-            const total = event.total_pages || item.pages || 0;
-            const current = Math.max(0, Math.min(event.completed_pages || 0, total));
-            const fraction = Math.min(0.99, Math.max(0, event.fraction ?? 0));
+          const response = await extractPdf(item.file, password, (ev) => {
+            const total = ev.total_pages || item.pages || 0;
+            const current = Math.max(0, Math.min(ev.completed_pages || 0, total));
+            const fraction = Math.min(0.99, Math.max(0, ev.fraction ?? 0));
             const baseDetail = {
-              opening: 'Opening PDF', waiting: 'Queued for OCR', reading: 'Reading PDF pages',
+              opening: 'Opening PDF',
+              waiting: 'Queued for OCR',
+              reading: 'Reading PDF pages',
               starting: 'Starting OCR engine',
-              extracting: `${current}/${total} pages processed`,
-              grid_ocr: event.detail || `Reading bordered tables (${current}/${total})`,
-              table_assist: event.detail || `Refining handwritten tables (${current}/${total})`,
+              extracting: 'Extracting pages',
+              grid_ocr: stripInlineCount(ev.detail) || 'Reading bordered tables',
+              table_assist: stripInlineCount(ev.detail) || 'Refining handwritten tables',
               layout: 'Organizing extracted content',
-              translating: `Translating to ${selectedTargetLang.toUpperCase()} (${current}/${total} pages)`,
-              exporting: 'Building Word and PDF', finalizing: 'Final checks',
-            }[event.phase] || event.detail || 'Processing PDF';
-            const indeterminate = Boolean(event.indeterminate);
-            const phaseLabel = event.phase === 'waiting' ? 'Queued' : 'Starting';
+              translating: `Translating to ${selectedTargetLang.toUpperCase()}`,
+              exporting: 'Building Word and PDF',
+              finalizing: 'Final checks',
+            }[ev.phase] || stripInlineCount(ev.detail) || 'Processing PDF';
+            const indeterminate = Boolean(ev.indeterminate);
+            const phaseLabel = ev.phase === 'waiting' ? 'Queued' : 'Starting';
             const engineNote = selectedOcrEngine === 'indic'
-              ? ' · IndicOCR Q8_0'
-              : useHandwritingTableAssist ? ' · handwriting table assist' : '';
-            const llmNote = useLlmCorrection ? ' · LLM correction' : '';
-            const detail = event.phase === 'extracting'
-              ? `${baseDetail}${engineNote}${llmNote}` : baseDetail;
-            const extractedDisplay = (event.phase === 'grid_ocr' || event.phase === 'table_assist')
+              ? ' · OCR-I'
+              : useHandwritingTableAssist ? ' · handwriting assist' : '';
+            const llmNote = useLlmCorrection ? ' · LLM' : '';
+            const detail = ev.phase === 'extracting' ? `${baseDetail}${engineNote}${llmNote}` : baseDetail;
+            if (!healthCheckedThisRun && ['extracting', 'grid_ocr', 'table_assist'].includes(ev.phase)) {
+              healthCheckedThisRun = true;
+              readHealth()
+                .then((h) => {
+                  setHealth({
+                    status: h.status === 'healthy' ? 'connected'
+                      : h.status === 'standby' ? 'standby'
+                        : 'degraded',
+                  });
+                })
+                .catch(() => {});
+            }
+            const extractedDisplay = (ev.phase === 'grid_ocr' || ev.phase === 'table_assist')
               ? (item.pages || 0) : current;
             shownPercent = Math.max(shownPercent,
               Math.min(99, Math.floor(100 * (completedWork + fraction * fileWork) / totalWork)));
             setProgress({
-              value: shownPercent, detail: `${prefix} · ${detail}`,
-              extracted: extractedPages + extractedDisplay, total: runPageTotal,
-              indeterminate, phaseLabel,
+              value: shownPercent,
+              phase: ev.phase,
+              detail: `${prefix} · ${detail}`,
+              extracted: extractedPages + extractedDisplay,
+              total: runPageTotal,
+              indeterminate,
+              phaseLabel,
             });
           }, stop.signal, {
             enableLlmCorrection: useLlmCorrection,
@@ -663,18 +1401,25 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
       const stopped = serverStopped || (stop.signal.aborted && completed.length < selection.length);
       setProgress({
         value: stopped || issues.length ? shownPercent : 100,
+        phase: stopped ? 'stopped' : issues.length ? 'attention' : 'completed',
         stopped,
         attention: issues.length > 0,
         detail: stopped ? `Extraction stopped · ${completed.length}/${selection.length} files saved`
           : focusPassword && !completed.length && selection.length === 1
-          ? 'Password required or incorrect'
-          : `${completed.length}/${selection.length} files extracted${issues.length ? ` · ${issues.length} need attention` : ''}`,
-        extracted: extractedPages, total: runPageTotal,
+            ? 'Password required or incorrect'
+            : `${completed.length}/${selection.length} files extracted${issues.length ? ` · ${issues.length} need attention` : ''}`,
+        extracted: extractedPages,
+        total: runPageTotal,
       });
       if (issues.length) setNotice(issues.join('\n'));
       if (!focusPassword) {
         setPassword('');
         setReveal(false);
+      } else {
+        setAdvancedOpen(true);
+      }
+      if (!stopped && !issues.length && completed.length > 0) {
+        showToast('Extraction complete.', 'success');
       }
     } finally {
       finishCompletionSound(sound, completed.length === selection.length && issues.length === 0);
@@ -689,6 +1434,25 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     }
   }
 
+  // Keyboard shortcut: Ctrl+Enter / Cmd+Enter runs current primary CTA
+  const primaryActionRef = useRef(null);
+  primaryActionRef.current = () => {
+    if (busy || previewing || !selection.length || historyOpen || previewUrl) return;
+    if (previewReady) handleSubmit();
+    else handleCreatePreprocessingPreview();
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        primaryActionRef.current?.();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   async function stopExtraction() {
     if (stopController.current && !stopController.current.signal.aborted) {
       setStopping(true);
@@ -701,58 +1465,84 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
       try {
         await stopProgress(token, { force: true });
       } catch {
-        // Keep polling until backend confirms stop.
+        // Polling continues until backend confirms stop.
       }
     }
   }
 
-  const healthLabel = { checking: 'Checking server', offline: 'Server offline', connected: 'Server connected', degraded: 'Server needs attention' }[health.status];
+  const healthLabel = {
+    checking: 'Checking',
+    offline: 'Offline',
+    standby: 'Standby',
+    connected: 'Connected',
+    degraded: 'Attention',
+  }[health.status];
+
+  const advancedBadges = [];
+  if (password) advancedBadges.push('Password');
+  if (llmCorrection) advancedBadges.push('LLM ON');
+  if (targetLanguage) advancedBadges.push(`→ ${targetLanguage.toUpperCase()}`);
 
   return <div className="shell">
-    <main className="workspace">
-      <section className="hero" aria-labelledby="workspace-title">
-        <div className="hero-content">
-          <div className="hero-meta">
-            <span className="hero-kicker"><AutoAwesomeRounded sx={{ fontSize: 16 }} /> PaddleOCR-VL 1.5</span>
-            <div className="server-status">
-              <span className={`status-dot ${health.status}`} />
-              <span aria-live="polite">{healthLabel}</span>
-              <Tooltip title="Check backend connection"><IconButton size="small" aria-label="Check backend connection"
-                onClick={() => { setHealth({ status: 'checking' }); setRefresh((value) => value + 1); }}>
-                <RefreshRounded fontSize="small" />
-              </IconButton></Tooltip>
-            </div>
-            {onToggleTheme && <Tooltip title={themeMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
-              <IconButton
-                size="small"
-                className="theme-toggle"
-                aria-label={themeMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-                aria-pressed={themeMode === 'dark'}
-                onClick={onToggleTheme}
-              >
-                {themeMode === 'dark' ? <LightModeRounded fontSize="small" /> : <DarkModeRounded fontSize="small" />}
-              </IconButton>
-            </Tooltip>}
+    <header className="topbar">
+      <div className="topbar-inner">
+        <div className="brand-group">
+          <div className="brand-logo-wrap">
+            <img src={onskLogo} alt="ONSK — Overseas Network System & Knowledge" className="brand-logo" />
           </div>
-          <h1 id="workspace-title">Extract text and tables from PDFs &amp; images</h1>
-          <p>Upload a digital PDF, scanned PDF or document image, review the results by page and download the files you need.</p>
-        </div>
-        <div className="hero-illustration" aria-hidden="true">
-          <div className="illustration-sheet sheet-back" />
-          <div className="illustration-sheet sheet-front">
-            <span className="illustration-icon"><PictureAsPdfOutlined /></span>
-            <i /><i /><i /><div className="illustration-grid"><span/><span/><span/><span/><span/><span/></div>
+          <span className="brand-divider" aria-hidden="true" />
+          <div className="brand-titles">
+            <h1 id="workspace-title">PDF Extractor</h1>
+            <span>Document OCR Workspace</span>
           </div>
-          <span className="scan-line" /><span className="illustration-check"><CheckCircleOutlineRounded /></span>
         </div>
-      </section>
 
+        <div className="topbar-actions">
+          <Tooltip title={health.status === 'standby'
+            ? 'OCR engine paused after stop — restarts automatically on next extraction'
+            : ''}>
+            <div className="server-status" aria-live="polite">
+              <span className={`status-dot ${health.status}`} />
+              <span className="server-status-label">{healthLabel}</span>
+              <Tooltip title="Refresh server status">
+                <IconButton size="small" aria-label="Refresh server status"
+                  onClick={() => { setHealth({ status: 'checking' }); setRefresh((value) => value + 1); }}>
+                  <RefreshRounded fontSize="small" />
+                </IconButton>
+              </Tooltip>
+            </div>
+          </Tooltip>
+          <Tooltip title="Open extraction history">
+            <Button variant="outlined" className="topbar-btn"
+              startIcon={<HistoryRounded sx={{ fontSize: 16 }} />}
+              onClick={() => setHistoryOpen(true)}>
+              <span className="history-label">History</span>
+              {savedExtractions.length > 0 && <span className="history-count">{savedExtractions.length}</span>}
+            </Button>
+          </Tooltip>
+          {onToggleTheme && <Tooltip title={themeMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
+            <IconButton size="small" className="theme-toggle"
+              aria-label={themeMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              aria-pressed={themeMode === 'dark'}
+              onClick={onToggleTheme}>
+              {themeMode === 'dark' ? <LightModeRounded fontSize="small" /> : <DarkModeRounded fontSize="small" />}
+            </IconButton>
+          </Tooltip>}
+        </div>
+      </div>
+    </header>
+
+    <main className="workspace" aria-labelledby="workspace-title">
       <div className="workspace-grid">
         <Paper component="section" className="panel upload-panel" aria-labelledby="upload-title">
           <div className="panel-heading">
-            <span className="section-icon"><CloudUploadOutlined /></span>
-            <div><h2 id="upload-title">Upload document</h2><p>Select one or more PDF or image files.</p></div>
+            <span className="section-icon"><CloudUploadOutlined fontSize="small" /></span>
+            <div>
+              <h2 id="upload-title">Upload document</h2>
+              <p>PDFs, scans, or images — 100% offline processing.</p>
+            </div>
           </div>
+
           <form className="upload-form" onSubmit={handleSubmit}>
             <div className="upload-fields">
               <input hidden ref={input} type="file" disabled={busy || previewing}
@@ -762,229 +1552,285 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
                 onDragEnter={(event) => { event.preventDefault(); dragDepth.current += 1; if (!busy && !previewing) setDragging(true); }}
                 onDragLeave={(event) => { event.preventDefault(); dragDepth.current -= 1; if (dragDepth.current <= 0) setDragging(false); }}
                 onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
-                <div className="file-symbol"><PictureAsPdfOutlined /></div>
+                <div className="file-symbol"><PictureAsPdfOutlined fontSize="small" /></div>
                 <strong>Drop PDF or image files here</strong>
-                <div className="picker-buttons">
-                  <Button type="button" variant="outlined" disabled={busy || previewing} onClick={() => input.current?.click()}>Browse files</Button>
-                </div>
+                <span className="dropzone-hint">Supports PDF, PNG, JPG, WEBP, BMP &amp; TIFF</span>
+                <Button type="button" variant="outlined" size="small"
+                  disabled={busy || previewing} onClick={() => input.current?.click()}>
+                  Browse files
+                </Button>
               </div>
+
               {hasSelection && <div className="selection-summary">
-                {selection.length > 0 && <div className="selection-list" aria-label="Selected files" tabIndex={0}>
+                {selection.length > 0 && <div className="selection-list" aria-label="Selected files">
                   {selection.map((item) => <div className="selected-file" key={item.id}>
-                    <span className="small-icon">{item.isImage ? <ImageOutlined fontSize="small" /> : <PictureAsPdfOutlined fontSize="small" />}</span>
-                    <div className="row-label"><strong title={item.path}>{item.path}</strong>
-                      <span>{item.pending ? 'Inspecting file…' : <>
-                        <FileSize size={item.file.size} />{item.protected ? ' · Password protected' : ''}
-                      </>}</span>
+                    <span className="small-icon">
+                      {item.isImage ? <ImageOutlined fontSize="small" /> : <PictureAsPdfOutlined fontSize="small" />}
+                    </span>
+                    <div className="row-label">
+                      <strong title={item.path}>{item.path}</strong>
+                      <span>
+                        {item.pending ? 'Inspecting file…' : <>
+                          <FileSize size={item.file.size} />
+                          {item.protected ? ' · Password protected' : ''}
+                        </>}
+                      </span>
                     </div>
-                    {item.pages > 0 && <span className="page-count">{number.format(item.pages)} {item.pages === 1 ? 'page' : 'pages'}</span>}
-                    <Tooltip title={item.isImage ? 'Preview image' : 'Preview PDF'}><IconButton size="small" aria-label={`Preview ${item.path}`}
-                      onClick={() => setPreviewUrl({
-                        url: URL.createObjectURL(item.isImage ? item.file : item.file.slice(0, item.file.size, 'application/pdf')),
-                        name: item.path,
-                        isImage: item.isImage,
-                      })}>
-                      <VisibilityOutlined fontSize="small" />
-                    </IconButton></Tooltip>
+                    {item.pages > 0 && <span className="page-count">
+                      {number.format(item.pages)} {item.pages === 1 ? 'page' : 'pages'}
+                    </span>}
+                    <Tooltip title={item.isImage ? 'Preview image' : 'Preview PDF'}>
+                      <IconButton size="small" aria-label={`Preview ${item.path}`}
+                        onClick={() => setPreviewUrl({
+                          url: URL.createObjectURL(item.isImage ? item.file : item.file.slice(0, item.file.size, 'application/pdf')),
+                          name: item.path,
+                          isImage: item.isImage,
+                        })}>
+                        <VisibilityOutlined fontSize="small" />
+                      </IconButton>
+                    </Tooltip>
                   </div>)}
                 </div>}
                 <div className="selection-actions">
-                  <Typography variant="caption" color="text.secondary">{ignored ? `${ignored} unsupported or empty items ignored` : ''}</Typography>
-                  <Button type="button" size="small" disabled={busy || previewing} onClick={() => selectFiles([])}>Clear selection</Button>
+                  <Typography variant="caption" color="text.secondary">
+                    {ignored ? `${ignored} unsupported or empty items ignored` : ''}
+                  </Typography>
+                  <Button type="button" size="small" disabled={busy || previewing} onClick={() => selectFiles([])}>
+                    Clear selection
+                  </Button>
                 </div>
-                {!selection.length && <Alert severity="info" className="selection-note">
+                {!selection.length && <Alert severity="info" sx={{ py: 0.25, fontSize: 12 }}>
                   Choose a non-empty PDF or image file to continue.
                 </Alert>}
               </div>}
-              {previewPages.length > 0 && <section className="preprocess-preview" aria-label="Preprocessing preview">
-                <div className="preview-heading">
-                  <div><strong>Preprocessing preview</strong><span>{previewProgress || 'Review these processed page images before OCR.'}</span></div>
-                  <Chip size="small" color={previewReady ? 'success' : 'default'}
-                    label={previewReady ? 'Ready for review' : 'Previewing'} />
-                </div>
-                {!previewReady && <Alert severity="info" sx={{ mb: 1 }}>
-                  OCR has not started. Preview images are still being prepared.
-                </Alert>}
-                <div className="preprocess-preview-grid">
-                  {previewPages.map((page) => <figure className="preprocess-page" key={`${page.fileId}-${page.page_number}`}>
-                    <ButtonBase className="preprocess-page-open"
-                      aria-label={`Enlarge preprocessed page ${page.page_number} of ${page.filename}`}
-                      onClick={() => {
-                        setPreviewZoom(1);
-                        setPreviewUrl({
-                          url: page.image,
-                          name: `${page.filename} · Preprocessed page ${page.page_number}`,
-                          downloadName: `${page.filename.replace(/\.[^.]+$/, '')}_preprocessed_page_${page.page_number}.jpg`,
-                          isImage: true,
-                          isPreprocessed: true,
-                        });
-                      }}>
-                      <img src={page.image} alt="" />
-                    </ButtonBase>
-                    <figcaption>{page.filename} · Page {page.page_number} · {number.format(page.width)} × {number.format(page.height)} px</figcaption>
-                    <span className="preview-zoom-hint">Click image to enlarge</span>
-                  </figure>)}
-                </div>
-                {previewReady && <Alert severity="success" sx={{ mt: 1 }}>
-                  Review the pages above. OCR will begin only after you select “Continue to OCR”.
-                </Alert>}
-              </section>}
-              <TextField className="password-field" fullWidth size="small" label="PDF password (optional)" type={reveal ? 'text' : 'password'}
-                value={password} onChange={(event) => {
-                  setPassword(event.target.value);
-                  setPreviewReady(false);
-                  setPreviewPages([]);
-                  setPreviewProgress('');
-                }} autoComplete="off"
-                inputRef={passwordField} disabled={busy || previewing}
-                slotProps={{ input: {
-                  startAdornment: <InputAdornment position="start"><LockOutlined fontSize="small" /></InputAdornment>,
-                  endAdornment: <InputAdornment position="end"><IconButton size="small" edge="end" disabled={busy || previewing}
-                    aria-label={reveal ? 'Hide password' : 'Show password'} onClick={() => setReveal((value) => !value)}>
-                    {reveal ? <VisibilityOffOutlined fontSize="small" /> : <VisibilityOutlined fontSize="small" />}
-                  </IconButton></InputAdornment>,
-                } }} />
+
               <div className="ocr-engine-option">
-                <TextField
-                  select
-                  fullWidth
-                  size="small"
-                  label="OCR Engine"
-                  value={ocrEngine}
+                <TextField select fullWidth size="small" label="OCR Engine" value={ocrEngine}
                   onChange={(event) => setOcrEngine(event.target.value)}
                   disabled={busy || previewing}
                   slotProps={{
                     input: {
                       startAdornment: <InputAdornment position="start"><AutoAwesomeRounded fontSize="small" /></InputAdornment>,
                     },
-                  }}
-                >
-                  <MenuItem value="vl">PaddleOCR-VL 1.5 (Default — Portuguese &amp; all scripts)</MenuItem>
-                  <MenuItem
-                    value="indic"
+                  }}>
+                  <MenuItem value="vl">OCR-P</MenuItem>
+                  <MenuItem value="indic"
                     disabled={Array.isArray(languageCatalog.ocr_engines)
-                      && languageCatalog.ocr_engines.some((eng) => eng.id === 'indic' && eng.available === false)}
-                  >
-                    IndicOCR Q8_0 (Best — Marathi, Hindi &amp; English, offline)
+                      && languageCatalog.ocr_engines.some((eng) => eng.id === 'indic' && eng.available === false)}>
+                    OCR-I
                   </MenuItem>
                 </TextField>
                 <Typography variant="caption" color="text.secondary" className="llm-option-note">
                   {ocrEngine === 'indic'
-                    ? 'Offline AI4Bharat VLM via llama.cpp — highest accuracy for handwritten/typed Marathi & English + HTML tables'
-                    : 'Default: layout-aware VLM for Portuguese, multi-column docs, tables & mixed scripts (adaptive preprocessing)'}
+                    ? 'Best for handwritten/typed Marathi, Hindi & English + tables (offline)'
+                    : 'Default for Portuguese, multi-column documents, tables & mixed scripts'}
                 </Typography>
               </div>
-              <div className="llm-option">
-                <div className="llm-option-header">
-                  <Tooltip title="Fixes Latin OCR typos using local LLM (slower on CPU; auto-skips non-Latin scripts)" arrow placement="top-start">
-                    <FormControlLabel
-                      className="llm-option-toggle"
-                      control={<Switch size="small" checked={llmCorrection} disabled={busy || previewing}
-                        onChange={(event) => setLlmCorrection(event.target.checked)}
-                        inputProps={{ 'aria-label': 'LLM OCR Correction' }} />}
-                      label="LLM OCR Correction"
-                    />
-                  </Tooltip>
-                  <span className={`llm-state-pill ${llmCorrection ? 'on' : 'off'}`} aria-hidden="true">
-                    {llmCorrection ? 'ON' : 'OFF'}
+
+              <div className="advanced-box">
+                <ButtonBase className="advanced-toggle" onClick={() => setAdvancedOpen((prev) => !prev)}
+                  aria-expanded={advancedOpen}>
+                  <span className="advanced-toggle-left">
+                    <TuneRounded sx={{ fontSize: 16, color: 'var(--accent-text)' }} />
+                    Advanced options
+                    {!advancedOpen && advancedBadges.length > 0 && <span className="advanced-badges">
+                      {advancedBadges.map((b) => <span className="advanced-badge" key={b}>{b}</span>)}
+                    </span>}
                   </span>
+                  {advancedOpen ? <ExpandLessRounded fontSize="small" /> : <ExpandMoreRounded fontSize="small" />}
+                </ButtonBase>
+                <Collapse in={advancedOpen}>
+                  <div className="advanced-content">
+                    <TextField className="password-field" fullWidth size="small"
+                      label="PDF password (optional)"
+                      type={reveal ? 'text' : 'password'}
+                      value={password}
+                      onChange={(event) => {
+                        setPassword(event.target.value);
+                        setPreviewReady(false);
+                        setPreviewPages([]);
+                        setPreviewProgress('');
+                      }}
+                      autoComplete="off"
+                      inputRef={passwordField}
+                      disabled={busy || previewing}
+                      slotProps={{
+                        input: {
+                          startAdornment: <InputAdornment position="start"><LockOutlined fontSize="small" /></InputAdornment>,
+                          endAdornment: <InputAdornment position="end">
+                            <IconButton size="small" edge="end" disabled={busy || previewing}
+                              aria-label={reveal ? 'Hide password' : 'Show password'}
+                              onClick={() => setReveal((value) => !value)}>
+                              {reveal ? <VisibilityOffOutlined fontSize="small" /> : <VisibilityOutlined fontSize="small" />}
+                            </IconButton>
+                          </InputAdornment>,
+                        },
+                      }} />
+
+                    <div className="llm-option">
+                      <div className="llm-option-header">
+                        <Tooltip title="Fixes Latin OCR typos using local LLM (slower on CPU; auto-skips non-Latin scripts)" arrow placement="top-start">
+                          <FormControlLabel className="llm-option-toggle"
+                            control={<Switch size="small" checked={llmCorrection} disabled={busy || previewing}
+                              onChange={(event) => setLlmCorrection(event.target.checked)}
+                              inputProps={{ 'aria-label': 'LLM OCR Correction' }} />}
+                            label="LLM OCR Correction" />
+                        </Tooltip>
+                        <span className={`llm-state-pill ${llmCorrection ? 'on' : 'off'}`} aria-hidden="true">
+                          {llmCorrection ? 'ON' : 'OFF'}
+                        </span>
+                      </div>
+                      <Typography variant="caption" color="text.secondary" className="llm-option-note">
+                        {llmCorrection
+                          ? 'Active: refines Latin OCR text per page (slower; auto-skips non-Latin scripts)'
+                          : 'Off (faster): deterministic OCR cleanup only'}
+                      </Typography>
+                    </div>
+
+                    <div className="translate-option">
+                      <TextField select fullWidth size="small"
+                        label="Auto-convert on extract (optional)"
+                        value={targetLanguage}
+                        onChange={(event) => setTargetLanguage(event.target.value)}
+                        disabled={busy || previewing}
+                        slotProps={{
+                          input: {
+                            startAdornment: <InputAdornment position="start"><TranslateRounded fontSize="small" /></InputAdornment>,
+                          },
+                        }}>
+                        <MenuItem value="">Original (No conversion)</MenuItem>
+                        {(languageCatalog.target_languages || []).map((lang) => (
+                          <MenuItem key={lang.code} value={lang.code}>{lang.name} ({lang.code})</MenuItem>
+                        ))}
+                      </TextField>
+                      <Typography variant="caption" color="text.secondary" className="llm-option-note">
+                        {(languageCatalog.target_languages || []).length > 0
+                          ? 'Convert automatically during extraction, or translate results on the right'
+                          : 'Run backend setup_translation_models.py to install offline language packs'}
+                      </Typography>
+                    </div>
+                  </div>
+                </Collapse>
+              </div>
+
+              {previewPages.length > 0 && <section className="preprocess-preview" aria-label="Preprocessing preview">
+                <div className="preview-heading">
+                  <div>
+                    <strong>Preprocessing preview</strong>
+                    <span>{previewProgress || 'Review processed pages before running OCR.'}</span>
+                  </div>
+                  <Chip size="small" color={previewReady ? 'success' : 'default'}
+                    label={previewReady ? 'Ready' : 'Preparing'} />
                 </div>
-                <Typography variant="caption" color="text.secondary" className="llm-option-note">
-                  {llmCorrection
-                    ? 'Active: refines Latin OCR text per page (slower; auto-skips non-Latin scripts)'
-                    : 'Off (faster): deterministic OCR cleanup only'}
-                </Typography>
-              </div>
-              <div className="translate-option">
-                <TextField
-                  select
-                  fullWidth
-                  size="small"
-                  label="Auto-convert on extract (optional)"
-                  value={targetLanguage}
-                  onChange={(event) => setTargetLanguage(event.target.value)}
-                  disabled={busy || previewing}
-                  slotProps={{
-                    input: {
-                      startAdornment: <InputAdornment position="start"><TranslateRounded fontSize="small" /></InputAdornment>,
-                    },
-                  }}
-                >
-                  <MenuItem value="">Original (No conversion)</MenuItem>
-                  {(languageCatalog.target_languages || []).map((lang) => (
-                    <MenuItem key={lang.code} value={lang.code}>{lang.name} ({lang.code})</MenuItem>
-                  ))}
-                </TextField>
-                <Typography variant="caption" color="text.secondary" className="llm-option-note">
-                  {(languageCatalog.target_languages || []).length > 0
-                    ? 'Select a language to convert during Extract File, or convert any result on the right'
-                    : 'Run backend setup_translation_models.py to install offline language packs'}
-                </Typography>
-              </div>
-              {notice && <Alert severity="warning" className="upload-notice" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{notice}</Alert>}
-              {error && <Alert severity="error" className="upload-notice">{error}</Alert>}
+                <div className="preprocess-preview-grid">
+                  {previewPages.map((pg) => <figure className="preprocess-page" key={`${pg.fileId}-${pg.page_number}`}>
+                    <ButtonBase className="preprocess-page-open"
+                      aria-label={`Enlarge preprocessed page ${pg.page_number} of ${pg.filename}`}
+                      onClick={() => {
+                        setPreviewZoom(1);
+                        setPreviewUrl({
+                          url: pg.image,
+                          name: `${pg.filename} · Preprocessed page ${pg.page_number}`,
+                          downloadName: `${pg.filename.replace(/\.[^.]+$/, '')}_preprocessed_page_${pg.page_number}.jpg`,
+                          isImage: true,
+                          isPreprocessed: true,
+                        });
+                      }}>
+                      <img src={pg.image} alt="" />
+                    </ButtonBase>
+                    <figcaption>Page {pg.page_number} · {number.format(pg.width)}×{number.format(pg.height)}</figcaption>
+                  </figure>)}
+                </div>
+              </section>}
+
+              {notice && <Alert severity="warning" className="upload-notice" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 12 }}>{notice}</Alert>}
+              {error && <Alert severity="error" className="upload-notice" sx={{ fontSize: 12 }}>{error}</Alert>}
             </div>
+
             <div className="upload-controls">
               {progress && <div className={`progress-card ${progress.stopped ? 'progress-stopped' : ''}`} aria-live="polite">
-                <div><strong>{progress.indeterminate ? progress.phaseLabel : `${progress.value}%`}</strong><span>{formatDuration(elapsed)} elapsed</span></div>
+                <div className="progress-top">
+                  <strong>{progress.indeterminate ? progress.phaseLabel : `${progress.value}%`}</strong>
+                  <span>{formatDuration(elapsed)} elapsed</span>
+                </div>
                 <LinearProgress
                   variant={progress.indeterminate ? 'indeterminate' : 'determinate'}
-                  color={progress.attention || progress.stopped || stopping ? 'warning' : 'primary'}
+                  color={progress.attention || progress.stopped || stopping ? 'warning' : progress.value === 100 ? 'success' : 'primary'}
                   value={progress.value}
                   aria-label={progress.indeterminate ? progress.phaseLabel : 'Extraction progress'}
-                  aria-valuetext={progress.attention ? `Needs attention at ${progress.value}%` : undefined}
                 />
-                <div className="progress-detail"><span>{stopping ? 'Stopping after the current step…' : progress.detail}</span><span>{progress.extracted}{progress.total === null ? '' : ` / ${progress.total}`} pages</span></div>
+                <div className="progress-detail">
+                  <span>{stopping ? 'Stopping backend process…' : progress.detail}</span>
+                  <span>{progress.extracted}{progress.total === null ? '' : ` / ${progress.total}`} pages</span>
+                </div>
               </div>}
+
               <div className="upload-action">
                 <Button type={previewReady ? 'submit' : 'button'} variant="contained" fullWidth
                   disabled={busy || previewing || !selection.length}
                   onClick={previewReady ? undefined : handleCreatePreprocessingPreview}
-                  startIcon={busy || previewing ? <CircularProgress size={16} color="inherit" /> : previewReady ? <AutoAwesomeRounded /> : <ImageOutlined />}
-                  endIcon={busy ? undefined : <ArrowForwardRounded />} className="extract-button">
-                  {busy ? stopping ? 'Stopping…' : 'Extracting…'
+                  startIcon={busy || previewing
+                    ? <CircularProgress size={16} color="inherit" />
+                    : isRunComplete ? <RefreshRounded />
+                      : previewReady ? <AutoAwesomeRounded />
+                        : <ImageOutlined />}
+                  endIcon={busy || isRunComplete ? undefined : <ArrowForwardRounded />}
+                  className="extract-button">
+                  {busy ? (stopping ? 'Stopping…' : 'Extracting…')
                     : previewing ? 'Preparing preview…'
-                    : previewReady ? 'Continue to OCR'
-                    : 'Preview preprocessing'}
+                      : isRunComplete ? 'Extract again'
+                        : previewReady ? 'Run OCR'
+                          : 'Preview preprocessing'}
                 </Button>
                 {busy && <Button type="button" variant="outlined" color="error" startIcon={<StopRounded />}
                   disabled={stopping} onClick={stopExtraction} className="stop-button">
-                  {stopping ? 'Stop requested' : 'Stop extraction'}
+                  {stopping ? 'Stopping…' : 'Stop'}
+                </Button>}
+                {isRunComplete && <Button type="button" variant="outlined" startIcon={<AddRounded />}
+                  onClick={() => selectFiles([])} className="stop-button">
+                  New upload
                 </Button>}
               </div>
+              {selection.length > 0 && !busy && !previewing && <span className="cta-shortcut-hint">
+                Tip: press <strong>Ctrl+Enter</strong> to {previewReady ? 'run OCR' : 'preview preprocessing'}
+              </span>}
             </div>
           </form>
         </Paper>
 
         <Paper component="section" className="panel results-panel" aria-labelledby="results-title" aria-busy={busy}>
           <div className="panel-heading">
-            <span className="section-icon"><TextSnippetOutlined /></span>
-            <div><h2 id="results-title">Extraction results</h2><p>Review content, convert languages, and download exports.</p></div>
+            <span className="section-icon"><TextSnippetOutlined fontSize="small" /></span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <h2 id="results-title">Extraction results</h2>
+              <p>Inspect text, compare table diffs, translate, and download exports.</p>
+            </div>
           </div>
-          {!busy && savedExtractions.length > 0 && <div className="saved-loader">
-            <TextField select size="small" label="Open previous extraction" value={selectedSavedId}
-              onChange={(event) => setSelectedSavedId(event.target.value)} disabled={loadingSaved} sx={{ flex: 1, minWidth: 180 }}>
-              {selectedSavedId && <MenuItem value=""><em>Clear selection</em></MenuItem>}
-              {savedExtractions.map((item) => (
-                <MenuItem key={item.extraction_id} value={item.extraction_id}>
-                  {item.extraction_id} · {item.filename} ({item.page_count}p){item.ocr_engine === 'indic' ? ' · IndicOCR' : ''}
-                </MenuItem>
-              ))}
-            </TextField>
-            <Button size="small" variant="outlined" disabled={loadingSaved || !selectedSavedId}
-              onClick={handleLoadSavedExtraction}>
-              {loadingSaved ? 'Loading…' : 'Open'}
-            </Button>
-          </div>}
+
           {results.length > 1 && <TextField select fullWidth size="small" label="Processed file" value={resultIndex}
             onChange={(event) => setResultIndex(Number(event.target.value))} sx={{ mb: 1.5 }}>
             {results.map((item, index) => <MenuItem key={index} value={index}>{item.selectionPath}</MenuItem>)}
           </TextField>}
-          {result && <div className="result-content" tabIndex={0} aria-label="Document results">
+
+          {result ? <div className="result-content" tabIndex={0} aria-label="Document results">
             <Results
               key={`${resultIndex}-${result.diagnostics?.extraction_id || ''}`}
               result={result}
               languageCatalog={languageCatalog}
+              previewPages={previewPages}
+              onToast={showToast}
+              onPageTextUpdated={(patch) => {
+                setResults((current) => current.map((entry, idx) => (
+                  idx === resultIndex
+                    ? {
+                        ...entry,
+                        ...(patch.document ? { document: patch.document } : {}),
+                        ...(patch.downloads ? { downloads: patch.downloads } : {}),
+                        ...(patch.summary ? { summary: patch.summary } : {}),
+                      }
+                    : entry
+                )));
+              }}
               onTranslated={(translatedResponse) => {
                 setResults((current) => current.map((entry, idx) => (
                   idx === resultIndex
@@ -998,17 +1844,26 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
                 )));
               }}
             />
-          </div>}
-          {!result && <div className="result-empty">
+          </div> : <div className="result-empty">
             <div className="empty-symbol"><DescriptionOutlined /></div>
-            <strong>{busy ? 'Processing your document' : progress?.stopped ? 'Extraction stopped' : progress?.attention ? 'Extraction needs attention' : 'Your results will appear here'}</strong>
-            <p>{busy ? (ocrEngine === 'indic'
-              ? (llmCorrection ? 'Running offline IndicOCR Q8_0 with LLM correction.' : 'Running offline IndicOCR Q8_0 (AI4Bharat / Bodhan AI) via llama.cpp.')
-              : (llmCorrection ? 'Extraction can take longer for scanned pages or images (LLM OCR correction enabled).' : 'Extraction can take longer for scanned pages or images.'))
-              : progress?.stopped ? 'Select Preview preprocessing or Continue to OCR to try again.' : progress?.attention ? 'Check the message in the upload panel, then try again.' : 'Extract a PDF or image to see its text, tables, and available downloads.'}</p>
+            <strong>
+              {busy ? 'Processing your document'
+                : progress?.stopped ? 'Extraction stopped'
+                  : progress?.attention ? 'Extraction needs attention'
+                    : 'Your results will appear here'}
+            </strong>
+            <p>
+              {busy
+                ? (ocrEngine === 'indic'
+                  ? `Running OCR-I${llmCorrection ? ' with LLM correction' : ''}.`
+                  : `Running OCR-P${llmCorrection ? ' with LLM correction' : ''}.`)
+                : progress?.stopped ? 'Select Preview preprocessing or Run OCR to try again.'
+                  : progress?.attention ? 'Check the message in the upload panel, then try again.'
+                    : 'Upload a PDF or image on the left, or open a previous run from History.'}
+            </p>
             {!busy && <div className="format-list">
               <Chip size="small" icon={<TextSnippetOutlined />} label="Text" />
-              <Chip size="small" icon={<TableChartOutlined />} label="Tables" />
+              <Chip size="small" icon={<TableChartOutlined />} label="Tables & Diff" />
               <Chip size="small" icon={<ArrowDownwardRounded />} label="Exports" />
             </div>}
           </div>}
@@ -1016,6 +1871,119 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
       </div>
     </main>
 
+    {/* Searchable History Drawer */}
+    <Drawer anchor="right" open={historyOpen} onClose={() => setHistoryOpen(false)}>
+      <div className="history-drawer-body">
+        <div className="history-drawer-head">
+          <h2>Extraction history</h2>
+          <IconButton size="small" aria-label="Close history" onClick={() => setHistoryOpen(false)}>
+            <CloseRounded fontSize="small" />
+          </IconButton>
+        </div>
+        <div className="history-drawer-search">
+          <TextField fullWidth size="small" placeholder="Search filename, ID, or engine…"
+            value={historyQuery} onChange={(e) => setHistoryQuery(e.target.value)}
+            slotProps={{
+              input: {
+                startAdornment: <InputAdornment position="start"><SearchRounded fontSize="small" /></InputAdornment>,
+                endAdornment: historyQuery ? (
+                  <InputAdornment position="end">
+                    <IconButton size="small" aria-label="Clear search" onClick={() => setHistoryQuery('')}>
+                      <CloseRounded sx={{ fontSize: 15 }} />
+                    </IconButton>
+                  </InputAdornment>
+                ) : null,
+              },
+            }} />
+        </div>
+        <div className="history-list">
+          {filteredHistory.length ? filteredHistory.map((item) => {
+            const isIndic = item.ocr_engine === 'indic';
+            const isCurrent = result?.diagnostics?.extraction_id === item.extraction_id;
+            const isLoading = loadingSavedId === item.extraction_id;
+            const isDeleting = deletingSavedId === item.extraction_id;
+            return <div key={item.extraction_id} className={`history-item-row ${isCurrent ? 'active' : ''}`}>
+              <ButtonBase
+                className="history-item-main"
+                disabled={Boolean(loadingSavedId) || Boolean(deletingSavedId) || busy}
+                onClick={() => handleLoadSavedExtraction(item.extraction_id)}>
+                <div className="history-item-title">
+                  <strong title={item.filename}>{item.filename}</strong>
+                  <span className={`engine-pill ${isIndic ? 'indic' : ''}`} style={{ height: 20, fontSize: 10, padding: '0 7px' }}>
+                    {isIndic ? 'OCR-I' : 'OCR-P'}
+                  </span>
+                </div>
+                <div className="history-item-meta">
+                  <span>{item.extraction_id}</span>
+                  <span>{item.page_count}p</span>
+                  {item.table_count > 0 && <span>{item.table_count} tbl</span>}
+                  {item.started_at && <span>{formatTimestamp(item.started_at)}</span>}
+                  {isLoading && <CircularProgress size={12} />}
+                </div>
+                {item.translations?.length > 0 && <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                  {item.translations.map((lang) => (
+                    <Chip key={lang} size="small" label={lang.toUpperCase()} sx={{ height: 18, fontSize: 9.5 }} />
+                  ))}
+                </div>}
+              </ButtonBase>
+              <Tooltip title="Delete extraction">
+                <span>
+                  <IconButton
+                    size="small"
+                    className="history-delete-btn"
+                    aria-label={`Delete ${item.extraction_id} ${item.filename}`}
+                    disabled={Boolean(loadingSavedId) || Boolean(deletingSavedId) || busy}
+                    onClick={() => setConfirmDeleteItem(item)}>
+                    {isDeleting
+                      ? <CircularProgress size={15} color="inherit" />
+                      : <DeleteOutlineRounded fontSize="small" />}
+                  </IconButton>
+                </span>
+              </Tooltip>
+            </div>;
+          }) : <div className="empty-pane">
+            {savedExtractions.length ? 'No matching extractions.' : 'No saved extractions yet.'}
+          </div>}
+        </div>
+      </div>
+    </Drawer>
+
+    {/* Confirm Delete Extraction Dialog */}
+    <Dialog open={Boolean(confirmDeleteItem)}
+      onClose={() => { if (!deletingSavedId) setConfirmDeleteItem(null); }}
+      maxWidth="xs" fullWidth>
+      <DialogTitle sx={{ fontSize: 16, fontWeight: 700, pb: 1 }}>
+        Delete saved extraction?
+      </DialogTitle>
+      <DialogContent sx={{ pb: 2 }}>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+          This will permanently remove the folder and its exported files from disk:
+        </Typography>
+        <Paper variant="outlined" sx={{ p: 1.25, bgcolor: 'var(--surface-soft)', mb: 2 }}>
+          <Typography variant="body2" fontWeight={650} noWrap title={confirmDeleteItem?.filename}>
+            {confirmDeleteItem?.filename}
+          </Typography>
+          <Typography variant="caption" color="text.secondary" className="tabular">
+            {confirmDeleteItem?.extraction_id} · {confirmDeleteItem?.page_count}p
+            {confirmDeleteItem?.table_count > 0 ? ` · ${confirmDeleteItem.table_count} tbl` : ''}
+          </Typography>
+        </Paper>
+        <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 1 }}>
+          <Button variant="outlined" disabled={Boolean(deletingSavedId)}
+            onClick={() => setConfirmDeleteItem(null)}>
+            Cancel
+          </Button>
+          <Button variant="contained" color="error"
+            disabled={Boolean(deletingSavedId)}
+            startIcon={deletingSavedId ? <CircularProgress size={14} color="inherit" /> : <DeleteOutlineRounded />}
+            onClick={handleConfirmDeleteExtraction}>
+            {deletingSavedId ? 'Deleting…' : 'Delete'}
+          </Button>
+        </Box>
+      </DialogContent>
+    </Dialog>
+
+    {/* Preprocessed / Source File Preview Dialog */}
     <Dialog open={Boolean(previewUrl)} onClose={() => { setPreviewUrl(null); setPreviewZoom(1); }}
       fullScreen={Boolean(previewUrl?.isPreprocessed)} fullWidth maxWidth="md">
       <DialogTitle className="preview-title">
@@ -1046,9 +2014,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
           </IconButton>
         </div>
       </DialogTitle>
-      <DialogContent dividers sx={previewUrl?.isPreprocessed
-        ? { p: 0, overflow: 'auto' }
-        : { p: 0 }}>
+      <DialogContent dividers sx={{ p: 0, overflow: previewUrl?.isPreprocessed ? 'auto' : undefined }}>
         {previewUrl && (previewUrl.isImage
           ? previewUrl.isPreprocessed
             ? <Box sx={{
@@ -1077,5 +2043,16 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
             sx={{ width: '100%', height: '70vh', border: 0, display: 'block' }} />)}
       </DialogContent>
     </Dialog>
+
+    {/* Subtle Toast Feedback */}
+    <Snackbar open={toast.open} autoHideDuration={2600}
+      anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+      onClose={() => setToast((prev) => ({ ...prev, open: false }))}>
+      <Alert severity={toast.severity} variant="filled"
+        onClose={() => setToast((prev) => ({ ...prev, open: false }))}
+        sx={{ fontSize: 12.5, fontWeight: 600 }}>
+        {toast.message}
+      </Alert>
+    </Snackbar>
   </div>;
 }

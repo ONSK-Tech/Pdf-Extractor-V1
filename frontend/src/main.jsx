@@ -25,7 +25,7 @@ function syncDocumentTheme(mode) {
   }
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute('content', isDark ? '#0c111d' : '#f5f7fc');
+    meta.setAttribute('content', isDark ? '#0b1120' : '#f8fafc');
   }
   try {
     localStorage.setItem(THEME_STORAGE_KEY, mode);
@@ -39,20 +39,54 @@ function buildAppTheme(mode) {
   return createTheme({
     palette: {
       mode,
-      primary: isDark ? { main: '#8b82ff', dark: '#6c62e8' } : { main: '#5145cd', dark: '#3c33a5' },
-      background: isDark ? { default: '#0c111d', paper: '#131b2b' } : { default: '#f5f7fc', paper: '#fff' },
-      text: isDark ? { primary: '#eef2fb', secondary: '#9aa8c4' } : { primary: '#17213b', secondary: '#53617a' },
-      divider: isDark ? '#253149' : '#e4e9f3',
+      primary: isDark
+        ? { main: '#4f9cf9', dark: '#2f7ee0', light: '#7db7fb', contrastText: '#081224' }
+        : { main: '#025ba8', dark: '#022354', light: '#1d74c2', contrastText: '#ffffff' },
+      secondary: isDark
+        ? { main: '#7aa2d4' }
+        : { main: '#022354' },
+      background: isDark
+        ? { default: '#0b1120', paper: '#111a2e' }
+        : { default: '#f8fafc', paper: '#ffffff' },
+      text: isDark
+        ? { primary: '#eef2f7', secondary: '#94a3b8' }
+        : { primary: '#0f172a', secondary: '#475569' },
+      divider: isDark ? '#1e2d48' : '#e2e8f0',
+      success: isDark ? { main: '#34d399' } : { main: '#0f766e' },
+      warning: isDark ? { main: '#f5b74a' } : { main: '#b45309' },
     },
-    typography: { fontFamily: '"Inter Variable", system-ui, sans-serif' },
-    shape: { borderRadius: 12 },
+    typography: {
+      fontFamily: '"Inter Variable", system-ui, -apple-system, sans-serif',
+      h6: { fontWeight: 700, letterSpacing: '-0.02em' },
+    },
+    shape: { borderRadius: 10 },
     components: {
       MuiButton: {
         defaultProps: { disableElevation: true },
-        styleOverrides: { root: { textTransform: 'none', fontWeight: 650, borderRadius: 10 } },
+        styleOverrides: {
+          root: {
+            textTransform: 'none',
+            fontWeight: 600,
+            borderRadius: 8,
+          },
+        },
       },
-      MuiChip: { styleOverrides: { root: { fontWeight: 600 } } },
+      MuiChip: {
+        styleOverrides: {
+          root: { fontWeight: 600 },
+        },
+      },
       MuiPaper: { defaultProps: { elevation: 0 } },
+      MuiTab: {
+        styleOverrides: {
+          root: {
+            textTransform: 'none',
+            fontWeight: 600,
+            minHeight: 42,
+            paddingBlock: 8,
+          },
+        },
+      },
     },
   });
 }

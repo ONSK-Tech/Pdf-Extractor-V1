@@ -6,7 +6,7 @@ export const apiUrl = (path) => `${apiPrefix}${path.startsWith('/') ? path : `/$
 export async function readHealth(signal) {
   const response = await fetch(apiUrl('/health'), { signal, cache: 'no-store' });
   const data = await response.json();
-  if (data.status !== 'healthy' && data.status !== 'degraded') {
+  if (data.status !== 'healthy' && data.status !== 'standby' && data.status !== 'degraded') {
     throw new Error('Extraction server unavailable');
   }
   return data;
@@ -33,6 +33,23 @@ export async function loadExtraction(extractionId, signal) {
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
     throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not open saved extraction.');
+  }
+  return data;
+}
+
+export async function deleteExtraction(extractionId, signal) {
+  const response = await fetch(apiUrl(`/extractions/${encodeURIComponent(extractionId)}`), {
+    method: 'DELETE',
+    signal,
+    cache: 'no-store',
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(
+      response.status === 405
+        ? 'Restart the backend server to enable deleting saved extractions.'
+        : (typeof data?.detail === 'string' ? data.detail : 'Could not delete saved extraction.'),
+    );
   }
   return data;
 }
@@ -103,7 +120,6 @@ export async function extractPdf(file, password, onProgress, stopSignal, options
 
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
   body.set('progress_token', token);
-  const stopUrl = apiUrl(`/progress/${token}/stop`);
   const forceStopUrl = apiUrl(`/progress/${token}/stop?force=true`);
   const controller = new AbortController();
   let pollTimer;
@@ -124,13 +140,13 @@ export async function extractPdf(file, password, onProgress, stopSignal, options
     stopAccepted = true;
     try {
       if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-        if (navigator.sendBeacon(stopUrl, '')) return;
+        if (navigator.sendBeacon(forceStopUrl, '')) return;
       }
     } catch {
       // Fall back to keepalive POST below.
     }
     try {
-      fetch(stopUrl, { method: 'POST', keepalive: true }).catch(() => {});
+      fetch(forceStopUrl, { method: 'POST', keepalive: true }).catch(() => {});
     } catch {
       // Ignore best-effort teardown errors.
     }
@@ -207,6 +223,35 @@ export async function translateExtraction({ extractionId, targetLanguage, source
       : 'Translation failed. Check installed offline translation models.';
     const reference = data?.request_id || response.headers.get('X-Request-ID');
     throw new Error(reference ? `${message} (Request ${reference})` : message);
+  }
+  return data;
+}
+
+export async function savePageText({ extractionId, pageNumber, text, viewMode = 'original' }, signal) {
+  let response;
+  try {
+    response = await fetch(
+      apiUrl(`/extractions/${encodeURIComponent(extractionId)}/pages/${encodeURIComponent(pageNumber)}/text`),
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, view_mode: viewMode }),
+        signal,
+      },
+    );
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    throw new Error('Could not reach the backend to save your edits.');
+  }
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    const err = new Error(
+      response.status === 404 || response.status === 405
+        ? 'Restart the backend server to save edits into Word/PDF exports.'
+        : (typeof data?.detail === 'string' ? data.detail : 'Could not save text edits.'),
+    );
+    err.status = response.status;
+    throw err;
   }
   return data;
 }
