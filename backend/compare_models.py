@@ -24,9 +24,10 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+from app_paths import DATA_DIR
 from pdf_to_images import preprocess, render_page, save_png
 
-DEFAULT_OUT = Path("outputs") / "model_comparison"
+DEFAULT_OUT = DATA_DIR / "outputs" / "model_comparison"
 
 
 def result_json(result: Any) -> dict:

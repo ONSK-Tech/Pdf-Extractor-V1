@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
+from app_paths import DATA_DIR
+
 from layout_sort import (
     bbox_to_xyxy,
     build_regions,
@@ -158,7 +160,7 @@ def sanitize_upload_filename(filename: str | None, default: str = "uploaded.pdf"
 def get_dedicated_temp_dir(subdir: str | None = None) -> Path:
     """Resolve and create a dedicated temporary working directory safely via pathlib.Path."""
     override = os.environ.get("PADDLEOCR_TEMP_DIR", "").strip()
-    base = Path(override) if override else (Path(__file__).resolve().parent / "temp_uploads")
+    base = Path(override) if override else (DATA_DIR / "temp_uploads")
     base_resolved = base.resolve()
     if subdir:
         safe_sub = _SAFE_TEMP_PREFIX_RE.sub("_", str(subdir)).strip("_") or "session"
@@ -754,6 +756,60 @@ def _make_grid_cell_ocr_fn(engine: str, pipeline, vlm_extra_args: dict | None = 
     return _vl_cell, "PaddleOCR-VL 1.5 (grid)"
 
 
+_CJK_HALLUCINATION_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_ALPHABET_LOOP_RE = re.compile(r'(?:"[a-z]",\s*){5,}|(?:\b[a-z],\s*){6,}', re.IGNORECASE)
+_TOKEN_LOOP_RE = re.compile(r"(\b\S{2,}\b)(?:\s+\1){7,}", re.IGNORECASE)
+_PHRASE_LOOP_RE = re.compile(r"(.{10,60}?)\1{4,}", re.DOTALL)
+
+
+def _detect_table_hallucination(region: dict) -> Optional[str]:
+    """Detect CJK hallucinations or runaway repetition loops in an OCR-P table."""
+    parts: list[str] = []
+    t_data = region.get("table_data")
+    if isinstance(t_data, list):
+        for row in t_data:
+            if isinstance(row, list):
+                parts.extend(str(cell or "") for cell in row)
+            elif row is not None:
+                parts.append(str(row))
+    if not parts:
+        raw = str(region.get("table_html") or region.get("content") or "")
+        if raw:
+            parts.append(re.sub(r"<[^>]+>", " ", raw))
+    text = " ".join(parts).strip()
+    if not text:
+        return None
+    if len(_CJK_HALLUCINATION_RE.findall(text)) >= 2:
+        return "cjk_hallucination"
+    if _ALPHABET_LOOP_RE.search(text):
+        return "alphabet_loop"
+    if _TOKEN_LOOP_RE.search(text) or _PHRASE_LOOP_RE.search(text):
+        return "repetition_loop"
+    return None
+
+
+def _replace_hallucinated_table(region: dict, candidate: dict, reason: str, scale: float) -> bool:
+    """Replace a hallucinated OCR-P table directly with a clean IndicOCR table."""
+    cand_rows = candidate.get("table_data")
+    cand_html = str(candidate.get("table_html") or candidate.get("content") or "").strip()
+    if not isinstance(cand_rows, list) or not cand_rows or not cand_html:
+        return False
+    if _detect_table_hallucination(candidate) is not None:
+        return False
+    region["ocr_original_table_data"] = region.get("table_data")
+    region["ocr_original_table_html"] = str(region.get("table_html") or "")
+    region["table_data"] = cand_rows
+    region["table_html"] = cand_html
+    region["content"] = cand_html
+    region.pop("ocr_assist_candidate_table_data", None)
+    region["ocr_review_cells"] = []
+    region["ocr_assist_engine"] = "IndicOCR Q8_0"
+    region["ocr_assist_scale"] = scale
+    region["ocr_assist_status"] = "replaced_hallucinated_table"
+    region["ocr_assist_reason"] = reason
+    return True
+
+
 def _assist_handwritten_tables(
     regions: list[dict],
     image_path: Path,
@@ -800,9 +856,14 @@ def _assist_handwritten_tables(
             stats["tables_skipped"] += 1
             continue
 
+        hallucination_reason = _detect_table_hallucination(region)
+
         # Skip rowspan/colspan tables before invoking IndicOCR: apply_table_ocr_candidate()
-        # never alters merged-cell grids, so running IndicOCR on them wastes minutes.
-        if re.search(r"\b(?:rowspan|colspan)\s*=", str(region.get("table_html") or ""), re.IGNORECASE):
+        # never alters merged-cell grids, so running IndicOCR on them wastes minutes —
+        # UNLESS the OCR-P table clearly hallucinated (CJK garbage / repetition loop).
+        if not hallucination_reason and re.search(
+            r"\b(?:rowspan|colspan)\s*=", str(region.get("table_html") or ""), re.IGNORECASE
+        ):
             region["ocr_assist_status"] = "merged_cells_not_assisted"
             stats["tables_skipped"] += 1
             continue
@@ -858,6 +919,16 @@ def _assist_handwritten_tables(
         ]
         applied = False
         for candidate in candidate_tables:
+            if hallucination_reason:
+                if _replace_hallucinated_table(region, candidate, hallucination_reason, scale):
+                    print(
+                        f"  [TableGuard] Replaced hallucinated OCR-P table "
+                        f"({hallucination_reason}) with IndicOCR on page {page_number}"
+                    )
+                    stats["tables_updated"] += 1
+                    applied = True
+                    break
+                continue
             status = apply_table_ocr_candidate(
                 region,
                 candidate.get("table_data"),

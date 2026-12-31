@@ -1,5 +1,6 @@
 # Python virtual environments & bytecode caches
 backend/venv/
+backend/venv311/
 venv/
 .venv/
 env/
@@ -13,6 +14,8 @@ __pycache__/
 *.egg-info/
 backend/build/
 backend/dist/
+backend/installer_output/
+backend/installer_output.zip
 
 # Backend generated outputs, test results & logs
 backend/outputs/

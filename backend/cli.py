@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+from app_paths import DATA_DIR
+
 from diagnostics import create_extraction_output_dir
 from exporters import (
     build_structured_result,
@@ -112,7 +114,7 @@ def main():
         out_dir.mkdir(parents=True, exist_ok=True)
         error_log_path = out_dir / "ocr_errors.log"
     else:
-        base_out_dir = Path("outputs")
+        base_out_dir = DATA_DIR / "outputs"
         out_dir = create_extraction_output_dir(base_out_dir)
         out_path = out_dir / "structured_output.json"
         error_log_path = base_out_dir / "ocr_errors.log"

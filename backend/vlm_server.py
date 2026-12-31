@@ -10,6 +10,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from app_paths import APP_DIR, DATA_DIR
+
 
 def _optimal_cpu_threads() -> int:
     """Pick a physical-core-friendly CPU thread count to avoid HT contention.
@@ -29,13 +31,13 @@ def _optimal_cpu_threads() -> int:
     return min(6, logical // 2)
 
 
-_BASE_DIR = Path(__file__).resolve().parent
-_DEFAULT_LLAMA_SERVER_EXE = _BASE_DIR / "tools" / "llama_cpp" / "llama-server.exe"
-_DEFAULT_LLAMA_MODEL = _BASE_DIR / "models" / "PaddleOCR-VL-1.5-GGUF" / "PaddleOCR-VL-1.5.gguf"
-_DEFAULT_LLAMA_MMPROJ = _BASE_DIR / "models" / "PaddleOCR-VL-1.5-GGUF" / "PaddleOCR-VL-1.5-mmproj.gguf"
-_DEFAULT_INDIC_MODEL = _BASE_DIR / "models" / "indic-ocr-GGUF" / "IndicBlockOCR-Q8_0.gguf"
-_DEFAULT_INDIC_MMPROJ = _BASE_DIR / "models" / "indic-ocr-GGUF" / "mmproj-IndicBlockOCR-Q8_0.gguf"
-_LLAMA_LOG_FILE = _BASE_DIR / "outputs" / "logs" / "llama_server.log"
+_BASE_DIR = APP_DIR
+_DEFAULT_LLAMA_SERVER_EXE = APP_DIR / "tools" / "llama_cpp" / "llama-server.exe"
+_DEFAULT_LLAMA_MODEL = APP_DIR / "models" / "PaddleOCR-VL-1.5-GGUF" / "PaddleOCR-VL-1.5.gguf"
+_DEFAULT_LLAMA_MMPROJ = APP_DIR / "models" / "PaddleOCR-VL-1.5-GGUF" / "PaddleOCR-VL-1.5-mmproj.gguf"
+_DEFAULT_INDIC_MODEL = APP_DIR / "models" / "indic-ocr-GGUF" / "IndicBlockOCR-Q8_0.gguf"
+_DEFAULT_INDIC_MMPROJ = APP_DIR / "models" / "indic-ocr-GGUF" / "mmproj-IndicBlockOCR-Q8_0.gguf"
+_LLAMA_LOG_FILE = DATA_DIR / "outputs" / "logs" / "llama_server.log"
 _MAX_LLAMA_LOG_BYTES = 5 * 1024 * 1024
 _MANAGED_LLAMA_PROC: subprocess.Popen | None = None
 _MANAGED_LLAMA_URL: str | None = None
