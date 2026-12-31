@@ -113,6 +113,7 @@ export async function extractPdf(file, password, onProgress, stopSignal, options
   body.set('enable_handwriting_table_assist', String(Boolean(options?.enableHandwritingTableAssist)));
   body.set('enable_stamp_removal', String(options?.enableStampRemoval !== false));
   body.set('ocr_engine', String(options?.ocrEngine || 'vl'));
+  body.set('justify_text', String(Boolean(options?.justifyText)));
   if (options?.targetLanguage) {
     body.set('target_language', String(options.targetLanguage));
     body.set('source_language', String(options?.sourceLanguage || 'auto'));
@@ -249,6 +250,38 @@ export async function savePageText({ extractionId, pageNumber, text, viewMode = 
       response.status === 404 || response.status === 405
         ? 'Restart the backend server to save edits into Word/PDF exports.'
         : (typeof data?.detail === 'string' ? data.detail : 'Could not save text edits.'),
+    );
+    err.status = response.status;
+    throw err;
+  }
+  return data;
+}
+
+export async function updateExtractionFormat({ extractionId, justifyText, targetLanguage = null }, signal) {
+  let response;
+  try {
+    response = await fetch(
+      apiUrl(`/extractions/${encodeURIComponent(extractionId)}/format`),
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          justify_text: Boolean(justifyText),
+          ...(targetLanguage ? { target_language: targetLanguage } : {}),
+        }),
+        signal,
+      },
+    );
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    throw new Error('Could not reach the backend to update export alignment.');
+  }
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    const err = new Error(
+      response.status === 404 || response.status === 405
+        ? 'Restart the backend server to apply Justify to Word/PDF exports.'
+        : (typeof data?.detail === 'string' ? data.detail : 'Could not update export alignment.'),
     );
     err.status = response.status;
     throw err;

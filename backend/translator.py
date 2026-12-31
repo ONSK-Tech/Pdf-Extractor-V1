@@ -53,7 +53,9 @@ except ImportError:
     _TABLE_EXPORT_AVAILABLE = False
 
 
-_BASE_DIR = Path(__file__).resolve().parent
+from app_paths import APP_DIR
+
+_BASE_DIR = APP_DIR
 
 LANGUAGE_NAMES: dict[str, str] = {
     "auto": "Auto-detect",

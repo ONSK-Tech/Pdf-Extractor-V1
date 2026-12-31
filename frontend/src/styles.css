@@ -421,10 +421,51 @@ body {
   display: flex;
   flex-wrap: wrap;
   align-items: stretch;
-  gap: 14px;
+  gap: 0;
 }
-.workspace-grid > .upload-panel { flex: 0.78 1 340px; }
-.workspace-grid > .results-panel { flex: 1.22 1 480px; }
+.workspace-grid.resizing,
+.workspace-grid.resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+.workspace-grid > .upload-panel {
+  flex: 0 0 calc((100% - 14px) * var(--split-ratio, 0.39));
+  min-width: 260px;
+  max-width: calc(100% - 14px - 260px);
+}
+.workspace-grid > .results-panel {
+  flex: 1 1 0;
+  min-width: 260px;
+}
+.pane-resizer {
+  flex: 0 0 14px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+  border-radius: 6px;
+}
+.pane-resizer::before {
+  content: '';
+  width: 4px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  transition: background-color 140ms ease, height 140ms ease, width 140ms ease;
+}
+.pane-resizer:hover::before,
+.pane-resizer:focus-visible::before,
+.pane-resizer.dragging::before {
+  width: 4px;
+  height: 68px;
+  background: var(--accent-text);
+}
+.pane-resizer:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-text) 28%, transparent);
+}
 
 .panel.MuiPaper-root {
   background: var(--surface-card);
@@ -807,7 +848,7 @@ body {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-top: 8px;
+  margin: 0 0 10px;
   font-size: 11.5px;
   color: var(--text-secondary);
 }
@@ -818,7 +859,7 @@ body {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-top: 10px;
+  margin: 0 0 10px;
 }
 .diag-chip.MuiChip-root {
   height: 26px;
@@ -1012,6 +1053,13 @@ body {
   overflow-wrap: anywhere;
   font-size: 13px;
   line-height: 1.65;
+}
+.editable-view-wrap.justified p,
+.editable-textarea.justified {
+  text-align: justify;
+  text-justify: inter-word;
+  text-align-last: left;
+  hyphens: auto;
 }
 .editable-pencil-btn.MuiIconButton-root {
   position: absolute;
@@ -1387,9 +1435,17 @@ body {
     border-right: 0;
     border-bottom: 1px solid var(--border-subtle);
   }
+  .pane-resizer {
+    display: none;
+  }
+  .workspace-grid {
+    gap: 14px;
+  }
   .workspace-grid > .upload-panel,
   .workspace-grid > .results-panel {
-    flex-basis: 100%;
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: none;
   }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

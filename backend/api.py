@@ -57,6 +57,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 # Pre-load translator (CTranslate2) before VLM/Paddle imports for Windows DLL compatibility
+from app_paths import DATA_DIR, FRONTEND_DIR
 from translator import (
     TranslationUnavailableError,
     get_translation_capabilities,
@@ -71,6 +72,7 @@ from ocr_engines import (
     get_supported_ocr_engines,
     normalize_ocr_engine,
 )
+from engine_router import inspect_digital_pdf, recommend_ocr_engine
 from vlm_server import (
     create_ocr_pipeline,
     ensure_vlm_healthy,
@@ -118,26 +120,20 @@ from diagnostics import (
 )
 
 # Permanent output directory (same as CLI mode)
-OUT_DIR = Path("outputs")
+OUT_DIR = DATA_DIR / "outputs"
 LOG_PATH = OUT_DIR / "ocr_errors.log"
-_FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+_FRONTEND_DIST_DIR = FRONTEND_DIR
 _BLOCKED_DOWNLOAD_ROOTS = {"logs", "failed_jobs"}
 _PROGRESS_LOCK = Lock()
 _PROGRESS_STATE: dict[str, dict] = {}
 
 
 def _compute_progress_fraction(phase: str, completed_pages: int, total_pages: int) -> float:
-    if phase == "opening":
-        return 0.02
-    if phase == "waiting":
+    if phase in {"opening", "waiting", "starting", "reading"}:
         return 0.0
-    if phase == "starting":
-        return 0.05
-    if phase == "reading":
-        return 0.08
     if phase == "extracting":
         ratio = (completed_pages / total_pages) if total_pages > 0 else 0.0
-        return round(min(0.86, max(0.08, 0.08 + 0.78 * ratio)), 3)
+        return round(min(0.86, max(0.0, 0.86 * ratio)), 3)
     if phase == "grid_ocr":
         ratio = (completed_pages / total_pages) if total_pages > 0 else 0.0
         return round(min(0.885, max(0.86, 0.86 + 0.025 * ratio)), 3)
@@ -732,6 +728,8 @@ def _process_and_build_response(
             source_language=source_language or "auto",
             progress_callback=progress_callback,
         )
+        if isinstance(active_doc, dict):
+            active_doc["justify_text"] = bool(document.get("justify_text", False))
         translation_meta = active_doc.get("translation")
         _set_progress(progress_token, "exporting", total_doc_pages, total_doc_pages)
         trans_slug = f"{job_slug}/translations/{quote(target_language)}"
@@ -1090,6 +1088,11 @@ class PageTextUpdateRequest(BaseModel):
     view_mode: str = Field(default="original", description="'original' or 'translated'")
 
 
+class FormatUpdateRequest(BaseModel):
+    justify_text: bool = Field(default=False, description="Whether exported body text should be justified")
+    target_language: Optional[str] = Field(default=None, description="Optional translation folder language code")
+
+
 def _apply_page_text_edit(page_obj: dict, new_text: str, *, view_mode: str = "original") -> None:
     """Replace editable prose regions on a page while keeping tables and figures intact."""
     regions = list(page_obj.get("regions") or [])
@@ -1234,6 +1237,105 @@ def update_saved_page_text(
         },
         "downloads": downloads,
         "document": doc,
+    }))
+
+
+@app.put(
+    "/extractions/{extraction_id}/format",
+    summary="Update text justification preference and rebuild DOCX/PDF exports",
+)
+def update_saved_format(
+    extraction_id: str,
+    payload: FormatUpdateRequest,
+    request: Request,
+):
+    request_id = getattr(request.state, "request_id", None) or new_request_id()
+    base_dir = OUT_DIR.resolve()
+    clean_id = extraction_id.strip().strip("/\\")
+    if (
+        not clean_id
+        or not clean_id.startswith("extraction_")
+        or clean_id in _BLOCKED_DOWNLOAD_ROOTS
+        or "/" in clean_id
+        or "\\" in clean_id
+        or ".." in clean_id
+    ):
+        raise HTTPException(status_code=400, detail="Invalid extraction_id.")
+
+    job_dir = _safe_resolve_under(base_dir, clean_id)
+    json_path = job_dir / "structured_output.json"
+    if job_dir.parent != base_dir or not job_dir.is_dir() or not json_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Saved extraction '{clean_id}' was not found.")
+
+    structured = json.loads(json_path.read_text(encoding="utf-8"))
+    docs = structured.get("documents") or []
+    if not docs:
+        raise HTTPException(status_code=400, detail=f"Extraction '{clean_id}' contains no documents.")
+
+    doc = docs[0]
+    justify_enabled = bool(payload.justify_text)
+    doc["justify_text"] = justify_enabled
+    filename = str(doc.get("filename") or clean_id)
+    pdf_stem = Path(filename).stem
+
+    rebuilt_structured = build_structured_result(
+        documents=docs,
+        errors=structured.get("errors") or [],
+        performance=structured.get("performance") or {},
+    )
+    if "run" in structured:
+        rebuilt_structured["run"] = structured["run"]
+    json_path.write_text(json.dumps(to_builtin(rebuilt_structured), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    try:
+        export_document_to_docx(doc, job_dir / f"{pdf_stem}_extracted.docx", justify_text=justify_enabled)
+    except Exception as exc:
+        _log_status(filename, "WARNING", f"[{request_id}] DOCX rebuild skipped after format change: {exc}")
+    try:
+        export_document_to_pdf_report(doc, job_dir / f"{pdf_stem}_extracted.pdf", justify_text=justify_enabled)
+    except Exception as exc:
+        _log_status(filename, "WARNING", f"[{request_id}] PDF rebuild skipped after format change: {exc}")
+
+    # Also rebuild the active translated folder (if present) so translated exports match too.
+    clean_tgt = _clean_lang_param(payload.target_language) if payload.target_language else None
+    translated_downloads = None
+    if clean_tgt:
+        trans_dir = _safe_resolve_under(job_dir, f"translations/{clean_tgt}")
+        trans_json = trans_dir / "structured_output.json"
+        if trans_dir.is_dir() and trans_json.is_file():
+            try:
+                t_struct = json.loads(trans_json.read_text(encoding="utf-8"))
+                t_docs = t_struct.get("documents") or []
+                if t_docs:
+                    t_doc = t_docs[0]
+                    t_doc["justify_text"] = justify_enabled
+                    t_rebuilt = build_structured_result(
+                        documents=t_docs,
+                        errors=t_struct.get("errors") or [],
+                        performance=t_struct.get("performance") or {},
+                    )
+                    if "run" in t_struct:
+                        t_rebuilt["run"] = t_struct["run"]
+                    trans_json.write_text(
+                        json.dumps(to_builtin(t_rebuilt), ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                    export_document_to_docx(t_doc, trans_dir / f"{pdf_stem}_extracted.docx", justify_text=justify_enabled)
+                    export_document_to_pdf_report(t_doc, trans_dir / f"{pdf_stem}_extracted.pdf", justify_text=justify_enabled)
+                    translated_downloads = _collect_existing_downloads(
+                        trans_dir, f"{quote(job_dir.name)}/translations/{quote(clean_tgt)}", filename
+                    )
+            except Exception as exc:
+                _log_status(filename, "WARNING", f"[{request_id}] Translated export rebuild skipped: {exc}")
+
+    downloads = _collect_existing_downloads(job_dir, quote(job_dir.name), filename)
+    _log_status(filename, "INFO", f"[{request_id}] Updated justify_text={justify_enabled} on {clean_id}")
+    return JSONResponse(content=to_builtin({
+        "status": "saved",
+        "request_id": request_id,
+        "extraction_id": clean_id,
+        "justify_text": justify_enabled,
+        "downloads": translated_downloads if translated_downloads is not None else downloads,
+        "original_downloads": downloads if translated_downloads is not None else None,
     }))
 
 
@@ -1510,6 +1612,7 @@ def preview_preprocessing(
                 raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
             preview_pages = []
+            digital_info = None
             if is_supported_image_path(source_path):
                 try:
                     validate_image_file(source_path)
@@ -1534,6 +1637,7 @@ def preview_preprocessing(
                             raise HTTPException(status_code=400, detail="PDF password is missing or incorrect.")
                     if len(doc) <= 0:
                         raise HTTPException(status_code=400, detail="PDF contains zero pages.")
+                    digital_info = inspect_digital_pdf(doc, max_pages=3)
                     for index, page in enumerate(doc):
                         image_path = resolve_safe_temp_path(
                             temp_dir, ".png", prefix=f"processed_{index + 1}_"
@@ -1566,7 +1670,22 @@ def preview_preprocessing(
                     "height": height,
                     "image": f"data:image/jpeg;base64,{encoded}",
                 })
-            return {"filename": filename, "page_count": len(pages), "pages": pages}
+            paddlex_pipe = getattr(getattr(app.state, "ocr_pipeline", None), "paddlex_pipeline", None)
+            layout_model = getattr(paddlex_pipe, "layout_det_model", None) if paddlex_pipe is not None else None
+            recommended_engine = recommend_ocr_engine(
+                [item[1] for item in preview_pages[:2]],
+                digital_info=digital_info,
+                layout_model=layout_model,
+                ocr_lock=getattr(app.state, "ocr_lock", None),
+                indic_available=indic_llama_assets_available(),
+            )
+
+            return {
+                "filename": filename,
+                "page_count": len(pages),
+                "pages": pages,
+                "recommended_engine": recommended_engine,
+            }
     finally:
         try:
             file.file.close()
@@ -1646,6 +1765,10 @@ def extract_pdf(
     source_language: str = Form(
         default="auto",
         description="Source language code or 'auto' for automatic detection",
+    ),
+    justify_text: bool = Form(
+        default=False,
+        description="Justify body text in exported Word (.docx) and PDF (.pdf) files (default: false)",
     ),
 ):
     """Single, simple endpoint to extract a PDF or image with request-level tracing and diagnostics."""
@@ -2007,6 +2130,7 @@ def extract_pdf(
                 # 5. Build and return structured response (with optional offline translation)
                 stage = "export_formatting"
                 _set_progress(progress_token, "exporting", total_doc_pages, total_doc_pages)
+                document["justify_text"] = _parse_bool_form(justify_text, default=False)
 
                 try:
                     response_data = _process_and_build_response(
@@ -2128,7 +2252,7 @@ def extract_pdf(
             pass
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8000):
+def run_server(host: str = "127.0.0.1", port: int = 8000, on_server_created=None):
     """Run Uvicorn with fast Ctrl+C shutdown (no reloader lag, 1s graceful timeout)."""
     import uvicorn
 
@@ -2140,6 +2264,8 @@ def run_server(host: str = "127.0.0.1", port: int = 8000):
         timeout_keep_alive=2,
     )
     server = uvicorn.Server(config)
+    if on_server_created is not None:
+        on_server_created(server)
     shutting_down = False
 
     def _fast_shutdown(signum, frame):

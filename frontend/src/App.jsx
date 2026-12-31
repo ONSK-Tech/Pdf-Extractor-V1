@@ -10,7 +10,6 @@ import ArchiveOutlined from '@mui/icons-material/ArchiveOutlined';
 import ArrowDownwardRounded from '@mui/icons-material/ArrowDownwardRounded';
 import ArrowForwardRounded from '@mui/icons-material/ArrowForwardRounded';
 import AutoAwesomeRounded from '@mui/icons-material/AutoAwesomeRounded';
-import CheckCircleOutlineRounded from '@mui/icons-material/CheckCircleOutlineRounded';
 import ChevronLeftRounded from '@mui/icons-material/ChevronLeftRounded';
 import ChevronRightRounded from '@mui/icons-material/ChevronRightRounded';
 import CloseRounded from '@mui/icons-material/CloseRounded';
@@ -26,6 +25,7 @@ import EditOutlined from '@mui/icons-material/EditOutlined';
 import ExpandLessRounded from '@mui/icons-material/ExpandLessRounded';
 import ExpandMoreRounded from '@mui/icons-material/ExpandMoreRounded';
 import FitScreenRounded from '@mui/icons-material/FitScreenRounded';
+import FormatAlignJustifyRounded from '@mui/icons-material/FormatAlignJustifyRounded';
 import HistoryRounded from '@mui/icons-material/HistoryRounded';
 import ImageOutlined from '@mui/icons-material/ImageOutlined';
 import InsertDriveFileOutlined from '@mui/icons-material/InsertDriveFileOutlined';
@@ -48,6 +48,7 @@ import onskLogo from './assets/onsk-logo.png';
 import {
   apiUrl, deleteExtraction, extractPdf, inspectPdf, listExtractions, loadExtraction, preprocessPreview,
   readActiveProgress, readHealth, readLanguages, readProgress, savePageText, stopProgress, translateExtraction,
+  updateExtractionFormat,
 } from './api';
 import { finishCompletionSound, prepareCompletionSound } from './completionSound';
 import { droppedFiles, pickedFiles } from './selection';
@@ -453,7 +454,7 @@ function applyLocalPageTextEdit(doc, pageNumber, newText, showOriginal) {
   return { ...doc, pages: nextPages };
 }
 
-function EditablePageText({ pageNumber, text, onSave, onEditingChange }) {
+function EditablePageText({ pageNumber, text, onSave, onEditingChange, justified = false }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(text);
   const [saving, setSaving] = useState(false);
@@ -514,7 +515,7 @@ function EditablePageText({ pageNumber, text, onSave, onEditingChange }) {
     }}>
       <textarea
         ref={inputRef}
-        className="editable-textarea"
+        className={`editable-textarea${justified ? ' justified' : ''}`}
         value={draft}
         disabled={saving}
         rows={Math.max(4, Math.min(24, draft.split('\n').length + 2))}
@@ -537,7 +538,7 @@ function EditablePageText({ pageNumber, text, onSave, onEditingChange }) {
     </div>;
   }
 
-  return <div className="editable-view-wrap" onDoubleClick={startEdit} title="Double-click to edit text">
+  return <div className={`editable-view-wrap${justified ? ' justified' : ''}`} onDoubleClick={startEdit} title="Double-click to edit text">
     <p>{text || 'No text regions on this page. Double-click to add text.'}</p>
     <Tooltip title="Edit text (or double-click)">
       <IconButton size="small" className="editable-pencil-btn"
@@ -550,7 +551,7 @@ function EditablePageText({ pageNumber, text, onSave, onEditingChange }) {
 }
 
 function SplitCompareDialog({
-  open, pageNumber, pages, previewPages, result, showOriginal, onClose, onChangePage, onSaveText,
+  open, pageNumber, pages, previewPages, result, showOriginal, onClose, onChangePage, onSaveText, justified = false,
 }) {
   const [zoom, setZoom] = useState(1);
   const [isEditingText, setIsEditingText] = useState(false);
@@ -665,6 +666,7 @@ function SplitCompareDialog({
               text={pageText}
               onSave={onSaveText}
               onEditingChange={setIsEditingText}
+              justified={justified}
             />
           </Paper>
           {pageTables.length > 0 && <>
@@ -683,10 +685,26 @@ function SplitCompareDialog({
   </Dialog>;
 }
 
+const JUSTIFY_STORAGE_KEY = 'onsk.textJustify';
+
+function readInitialJustify() {
+  try {
+    return window.localStorage.getItem(JUSTIFY_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 function Results({ result, languageCatalog, previewPages, onTranslated, onPageTextUpdated, onToast }) {
   const [tab, setTab] = useState('text');
   const [page, setPage] = useState('all');
   const [comparePage, setComparePage] = useState(null);
+  const [justified, setJustified] = useState(() => (
+    typeof result.document?.justify_text === 'boolean'
+      ? result.document.justify_text
+      : readInitialJustify()
+  ));
+  const [savingFormat, setSavingFormat] = useState(false);
   const sourceOptions = languageCatalog?.source_languages || [{ code: 'auto', name: 'Auto-detect' }];
   const targetOptions = languageCatalog?.target_languages || [];
   const hasTranslation = Boolean(result.translation?.target_language);
@@ -753,13 +771,6 @@ function Results({ result, languageCatalog, previewPages, onTranslated, onPageTe
         : 'LLM correction enabled')
     : '';
   const extractionId = result.diagnostics?.extraction_id || result.extraction_id;
-  const total = result.summary?.timings?.total_api_seconds;
-  const metrics = [
-    ['Pages', number.format(result.summary?.page_count ?? pages.length)],
-    ['Regions', number.format(result.summary?.region_count ?? 0)],
-    ['Tables', number.format(result.summary?.table_count ?? 0)],
-    ['Runtime', typeof total === 'number' ? formatDuration(total) : '—'],
-  ];
 
   async function handlePostTranslate() {
     if (!extractionId || !postTarget || translating) return;
@@ -777,6 +788,43 @@ function Results({ result, languageCatalog, previewPages, onTranslated, onPageTe
       setTranslateError(exc.message || 'Translation failed.');
     } finally {
       setTranslating(false);
+    }
+  }
+
+  async function toggleJustify() {
+    if (savingFormat) return;
+    const next = !justified;
+    setJustified(next);
+    try {
+      window.localStorage.setItem(JUSTIFY_STORAGE_KEY, next ? '1' : '0');
+    } catch {
+      // Ignore storage access errors in restricted webviews.
+    }
+    if (!extractionId) return;
+    setSavingFormat(true);
+    try {
+      const updated = await updateExtractionFormat({
+        extractionId,
+        justifyText: next,
+        targetLanguage: hasTranslation ? result.translation.target_language : null,
+      });
+      onPageTextUpdated?.({
+        downloads: updated.downloads,
+        original_downloads: updated.original_downloads,
+        document: result.document ? { ...result.document, justify_text: next } : result.document,
+      });
+      onToast?.(
+        next ? 'Justified — Word & PDF updated.' : 'Left-aligned — Word & PDF updated.',
+        'success',
+      );
+    } catch (exc) {
+      if (exc?.status === 404 || exc?.status === 405) {
+        onToast?.('Updated in view (restart backend to apply Justify to Word/PDF).', 'warning');
+      } else {
+        onToast?.(exc.message || 'Could not update export alignment.', 'error');
+      }
+    } finally {
+      setSavingFormat(false);
     }
   }
 
@@ -831,28 +879,12 @@ function Results({ result, languageCatalog, previewPages, onTranslated, onPageTe
   }
 
   return <>
-    <div className="result-summary">
-      <span className="success-icon"><CheckCircleOutlineRounded /></span>
-      <div className="row-label">
-        <strong>Extraction complete</strong>
-        <span>{result.filename}</span>
-      </div>
-      {extractionId && <Chip size="small" variant="outlined" label={extractionId}
-        sx={{ height: 22, fontSize: 10.5, fontVariantNumeric: 'tabular-nums' }} />}
-    </div>
-
-    {(result.request_id || result.ocr_engine || result.model || llmSummary || hasTranslation) && <div className="result-meta">
-      {result.request_id && <span className="tabular">Req {result.request_id}</span>}
-      {(result.ocr_engine || result.model) && <span>· {result.ocr_engine === 'indic' ? 'OCR-I' : 'OCR-P'}</span>}
-      {llmSummary && <span>· {llmSummary}</span>}
-      {hasTranslation && <span>· {result.translation.source_language_name || result.translation.source_language} → {result.translation.target_language_name || result.translation.target_language}</span>}
+    {(llmSummary || hasTranslation) && <div className="result-meta">
+      {llmSummary && <span>{llmSummary}</span>}
+      {hasTranslation && <span>{llmSummary ? '· ' : ''}{result.translation.source_language_name || result.translation.source_language} → {result.translation.target_language_name || result.translation.target_language}</span>}
     </div>}
 
     <DiagnosticsStrip result={result} onSelectPage={(pg) => { setPage(pg); setTab('text'); }} />
-
-    <div className="metrics">
-      {metrics.map(([label, value]) => <div key={label}><strong>{value}</strong><span>{label}</span></div>)}
-    </div>
 
     {(hasTranslation || (extractionId && targetOptions.length > 0)) && <div className="translation-bar">
       {extractionId && targetOptions.length > 0 && <div className="translate-actions">
@@ -907,6 +939,17 @@ function Results({ result, languageCatalog, previewPages, onTranslated, onPageTe
             onClick={() => handleOpenSplitCompare()}>
             Split compare
           </Button>}
+          {tab === 'text' && <Tooltip title={justified ? 'Switch back to left-aligned text' : 'Justify extracted text to page width'}>
+            <span>
+              <Button size="small" variant={justified ? 'contained' : 'outlined'}
+                aria-pressed={justified}
+                startIcon={savingFormat ? <CircularProgress size={13} color="inherit" /> : <FormatAlignJustifyRounded />}
+                disabled={savingFormat || !textPages.some((item) => item.text)}
+                onClick={toggleJustify}>
+                Justify
+              </Button>
+            </span>
+          </Tooltip>}
           {tab === 'text' && <Button size="small" startIcon={<ContentCopyRounded />}
             disabled={!textPages.some((item) => item.text)} onClick={copyText}>
             Copy text
@@ -925,7 +968,7 @@ function Results({ result, languageCatalog, previewPages, onTranslated, onPageTe
             </ButtonBase>
             <Typography variant="caption" color="text.secondary">Double-click text to edit</Typography>
           </div>
-          <EditablePageText pageNumber={item.page} text={item.text} onSave={handleSavePageText} />
+          <EditablePageText pageNumber={item.page} text={item.text} onSave={handleSavePageText} justified={justified} />
         </article>) : <div className="empty-pane">No pages were returned.</div>}
       </div>}
       {tab === 'tables' && <div className="result-pages-list">
@@ -947,8 +990,37 @@ function Results({ result, languageCatalog, previewPages, onTranslated, onPageTe
       onClose={() => setComparePage(null)}
       onChangePage={setComparePage}
       onSaveText={handleSavePageText}
+      justified={justified}
     />
   </>;
+}
+
+const DEFAULT_SPLIT_RATIO = 0.39;
+const MIN_SPLIT_RATIO = 0.22;
+const MAX_SPLIT_RATIO = 0.72;
+const SPLIT_STORAGE_KEY = 'onsk.workspaceSplitRatio';
+const SPLIT_DIVIDER_PX = 14;
+const SPLIT_MIN_PANEL_PX = 260;
+
+function readInitialSplitRatio() {
+  try {
+    const raw = window.localStorage.getItem(SPLIT_STORAGE_KEY);
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= MIN_SPLIT_RATIO && parsed <= MAX_SPLIT_RATIO) {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage access errors in restricted webviews.
+  }
+  return DEFAULT_SPLIT_RATIO;
+}
+
+function saveSplitRatio(value) {
+  try {
+    window.localStorage.setItem(SPLIT_STORAGE_KEY, String(value));
+  } catch {
+    // Ignore storage access errors in restricted webviews.
+  }
 }
 
 export default function App({ themeMode = 'light', onToggleTheme } = {}) {
@@ -965,6 +1037,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   const [reveal, setReveal] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [ocrEngine, setOcrEngine] = useState('vl');
+  const [autoEngineNote, setAutoEngineNote] = useState('');
   const [llmCorrection, setLlmCorrection] = useState(false);
   const [languageCatalog, setLanguageCatalog] = useState({ ready: false, target_languages: [], source_languages: [] });
   const [targetLanguage, setTargetLanguage] = useState('');
@@ -986,10 +1059,16 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   const [previewUrl, setPreviewUrl] = useState(null);
   const [previewZoom, setPreviewZoom] = useState(1);
   const [toast, setToast] = useState({ open: false, message: '', severity: 'info' });
+  const [splitRatio, setSplitRatio] = useState(readInitialSplitRatio);
+  const [resizingPanels, setResizingPanels] = useState(false);
 
   const input = useRef(null);
   const inspection = useRef(null);
   const passwordField = useRef(null);
+  const manualEngineOverride = useRef(false);
+  const workspaceGridRef = useRef(null);
+  const splitRatioRef = useRef(splitRatio);
+  splitRatioRef.current = splitRatio;
   const dragDepth = useRef(0);
   const submitLock = useRef(false);
   const previewLock = useRef(false);
@@ -1010,6 +1089,64 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
   const showToast = (message, severity = 'info') => {
     setToast({ open: true, message, severity });
   };
+
+  function updateSplitFromClientX(clientX) {
+    const rect = workspaceGridRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const usable = rect.width - SPLIT_DIVIDER_PX;
+    if (usable <= 0) return;
+    const rawPx = clientX - rect.left - SPLIT_DIVIDER_PX / 2;
+    const minPx = Math.max(SPLIT_MIN_PANEL_PX, usable * MIN_SPLIT_RATIO);
+    const maxPx = Math.min(usable - SPLIT_MIN_PANEL_PX, usable * MAX_SPLIT_RATIO);
+    const clampedPx = maxPx >= minPx
+      ? Math.min(maxPx, Math.max(minPx, rawPx))
+      : usable * DEFAULT_SPLIT_RATIO;
+    const next = Number((clampedPx / usable).toFixed(4));
+    splitRatioRef.current = next;
+    setSplitRatio(next);
+  }
+
+  function handleResizerPointerDown(event) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    setResizingPanels(true);
+    updateSplitFromClientX(event.clientX);
+  }
+
+  function handleResizerPointerMove(event) {
+    if (!resizingPanels) return;
+    updateSplitFromClientX(event.clientX);
+  }
+
+  function handleResizerPointerUp(event) {
+    if (!resizingPanels) return;
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    setResizingPanels(false);
+    saveSplitRatio(splitRatioRef.current);
+  }
+
+  function handleResizerReset() {
+    splitRatioRef.current = DEFAULT_SPLIT_RATIO;
+    setSplitRatio(DEFAULT_SPLIT_RATIO);
+    saveSplitRatio(DEFAULT_SPLIT_RATIO);
+  }
+
+  function handleResizerKeyDown(event) {
+    const step = event.shiftKey ? 0.08 : 0.03;
+    let next = null;
+    if (event.key === 'ArrowLeft') next = Math.max(MIN_SPLIT_RATIO, splitRatioRef.current - step);
+    else if (event.key === 'ArrowRight') next = Math.min(MAX_SPLIT_RATIO, splitRatioRef.current + step);
+    else if (event.key === 'Home') next = MIN_SPLIT_RATIO;
+    else if (event.key === 'End') next = MAX_SPLIT_RATIO;
+    else if (event.key === 'Enter' || event.key === ' ') next = DEFAULT_SPLIT_RATIO;
+    if (next === null) return;
+    event.preventDefault();
+    const rounded = Number(next.toFixed(4));
+    splitRatioRef.current = rounded;
+    setSplitRatio(rounded);
+    saveSplitRatio(rounded);
+  }
 
   useEffect(() => {
     if (hasProtectedFile) setAdvancedOpen(true);
@@ -1209,6 +1346,9 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     setPreviewReady(false);
     setPreviewPages([]);
     setPreviewProgress('');
+    manualEngineOverride.current = false;
+    setAutoEngineNote('');
+    setOcrEngine('vl');
     setError('');
     setNotice('');
 
@@ -1251,11 +1391,15 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     setError('');
     setNotice('');
     const completedPreviews = [];
+    const recommendations = [];
     let healthCheckedThisRun = false;
     try {
       for (const [index, item] of selection.entries()) {
         setPreviewProgress(`Preparing ${item.path} (${index + 1}/${selection.length})`);
         const data = await preprocessPreview(item.file, password, undefined, { enableStampRemoval: true });
+        if (data?.recommended_engine) {
+          recommendations.push(data.recommended_engine);
+        }
         completedPreviews.push(...data.pages.map((pg) => ({
           ...pg,
           filename: data.filename || item.path,
@@ -1265,6 +1409,32 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
       }
       if (!completedPreviews.length) {
         throw new Error('The preprocessing step did not return any page previews.');
+      }
+      if (!manualEngineOverride.current && recommendations.length > 0) {
+        const indicRec = recommendations.find((rec) => rec.engine === 'indic');
+        const hasTable = recommendations.some((rec) => rec.has_table);
+        const unavailRec = recommendations.find((rec) => rec.reason === 'indic_unavailable');
+        if (indicRec && indicAvailable) {
+          setOcrEngine('indic');
+          const hasDevTable = recommendations.some((rec) => rec.reason === 'devanagari_table' || (rec.engine === 'indic' && rec.has_table));
+          const mixed = recommendations.some((rec) => rec.reason === 'mixed_devanagari' || rec.has_latin);
+          setAutoEngineNote(
+            hasDevTable
+              ? 'Auto-selected OCR-I — Marathi/Hindi table detected (you can change this)'
+              : mixed
+                ? 'Auto-selected OCR-I — Marathi/Hindi + English detected (you can change this)'
+                : 'Auto-selected OCR-I — Marathi/Hindi text detected (you can change this)',
+          );
+        } else if (hasTable) {
+          setOcrEngine('vl');
+          setAutoEngineNote('Auto-selected OCR-P — table detected (you can change this)');
+        } else if (unavailRec) {
+          setOcrEngine('vl');
+          setAutoEngineNote('Marathi/Hindi detected, but OCR-I is unavailable — using OCR-P');
+        } else {
+          setOcrEngine('vl');
+          setAutoEngineNote('Auto-selected OCR-P — default (you can change this)');
+        }
       }
       setPreviewReady(true);
       setPreviewProgress(`Preview ready · ${completedPreviews.length} page${completedPreviews.length === 1 ? '' : 's'}`);
@@ -1376,6 +1546,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
             enableStampRemoval: true,
             ocrEngine: selectedOcrEngine,
             targetLanguage: selectedTargetLang,
+            justifyText: readInitialJustify(),
           });
           if (response.status === 'stopped') {
             serverStopped = true;
@@ -1533,7 +1704,11 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
     </header>
 
     <main className="workspace" aria-labelledby="workspace-title">
-      <div className="workspace-grid">
+      <div
+        ref={workspaceGridRef}
+        className={`workspace-grid${resizingPanels ? ' resizing' : ''}`}
+        style={{ '--split-ratio': splitRatio }}
+      >
         <Paper component="section" className="panel upload-panel" aria-labelledby="upload-title">
           <div className="panel-heading">
             <span className="section-icon"><CloudUploadOutlined fontSize="small" /></span>
@@ -1606,7 +1781,11 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
 
               <div className="ocr-engine-option">
                 <TextField select fullWidth size="small" label="OCR Engine" value={ocrEngine}
-                  onChange={(event) => setOcrEngine(event.target.value)}
+                  onChange={(event) => {
+                    manualEngineOverride.current = true;
+                    setAutoEngineNote('');
+                    setOcrEngine(event.target.value);
+                  }}
                   disabled={busy || previewing}
                   slotProps={{
                     input: {
@@ -1621,9 +1800,9 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
                   </MenuItem>
                 </TextField>
                 <Typography variant="caption" color="text.secondary" className="llm-option-note">
-                  {ocrEngine === 'indic'
+                  {autoEngineNote || (ocrEngine === 'indic'
                     ? 'Best for handwritten/typed Marathi, Hindi & English + tables (offline)'
-                    : 'Default for Portuguese, multi-column documents, tables & mixed scripts'}
+                    : 'Default for Portuguese, multi-column documents, tables & mixed scripts')}
                 </Typography>
               </div>
 
@@ -1719,8 +1898,6 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
                     <strong>Preprocessing preview</strong>
                     <span>{previewProgress || 'Review processed pages before running OCR.'}</span>
                   </div>
-                  <Chip size="small" color={previewReady ? 'success' : 'default'}
-                    label={previewReady ? 'Ready' : 'Preparing'} />
                 </div>
                 <div className="preprocess-preview-grid">
                   {previewPages.map((pg) => <figure className="preprocess-page" key={`${pg.fileId}-${pg.page_number}`}>
@@ -1751,7 +1928,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
               {progress && <div className={`progress-card ${progress.stopped ? 'progress-stopped' : ''}`} aria-live="polite">
                 <div className="progress-top">
                   <strong>{progress.indeterminate ? progress.phaseLabel : `${progress.value}%`}</strong>
-                  <span>{formatDuration(elapsed)} elapsed</span>
+                  <span>{formatDuration(elapsed)}</span>
                 </div>
                 <LinearProgress
                   variant={progress.indeterminate ? 'indeterminate' : 'determinate'}
@@ -1798,6 +1975,24 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
           </form>
         </Paper>
 
+        <div
+          className={`pane-resizer${resizingPanels ? ' dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize Upload document and Extraction results panels"
+          aria-valuemin={Math.round(MIN_SPLIT_RATIO * 100)}
+          aria-valuemax={Math.round(MAX_SPLIT_RATIO * 100)}
+          aria-valuenow={Math.round(splitRatio * 100)}
+          tabIndex={0}
+          title="Drag to resize panels (double-click to reset)"
+          onPointerDown={handleResizerPointerDown}
+          onPointerMove={handleResizerPointerMove}
+          onPointerUp={handleResizerPointerUp}
+          onPointerCancel={handleResizerPointerUp}
+          onDoubleClick={handleResizerReset}
+          onKeyDown={handleResizerKeyDown}
+        />
+
         <Paper component="section" className="panel results-panel" aria-labelledby="results-title" aria-busy={busy}>
           <div className="panel-heading">
             <span className="section-icon"><TextSnippetOutlined fontSize="small" /></span>
@@ -1826,6 +2021,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
                         ...entry,
                         ...(patch.document ? { document: patch.document } : {}),
                         ...(patch.downloads ? { downloads: patch.downloads } : {}),
+                        ...(patch.original_downloads ? { original_downloads: patch.original_downloads } : {}),
                         ...(patch.summary ? { summary: patch.summary } : {}),
                       }
                     : entry

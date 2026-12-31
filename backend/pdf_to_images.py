@@ -20,8 +20,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from app_paths import DATA_DIR
+
 DEFAULT_DPI = 200
-DEFAULT_OUT = Path("outputs") / "preprocess"
+DEFAULT_OUT = DATA_DIR / "outputs" / "preprocess"
 OUTER_CROP_THRESHOLD = 245
 DARK_BORDER_THRESHOLD = 80
 DARK_BORDER_SCAN_FRACTION = 0.08
@@ -556,9 +558,18 @@ def detect_degraded_archival_form(gray, contrast_stats=None):
         and stats.get("bg_std", 99.0) <= 2.0
         and not tape_blobs
     )
+    # Crisp uniform white-background tables/documents (no tape, no uneven shadows/bleed-through)
+    # must NOT enter archival_form, because local Gaussian division + power(2.2) erodes thin
+    # Devanagari matras and small printed text into speckled artifacts.
+    uniform_white_bg = bool(
+        stats.get("bg_p90", 0.0) >= 245.0
+        and stats.get("bg_std", 99.0) <= 3.0
+        and stats.get("bg_tile_range", 99.0) <= 10.0
+        and not tape_blobs
+    )
     # Require >= 2 inner column lines with crisp sticky tape, or >= 3 column lines for
     # non-taped faint archival forms, so ruled notebooks beside a dark spine stay in enhanced_gray.
-    is_archival = (not already_normalized) and (
+    is_archival = (not already_normalized) and (not uniform_white_bg) and (
         (len(tape_blobs) >= 1 and len(inner_v) >= 2)
         or (len(inner_v) >= 3 and len(inner_h) >= 3 and stats.get("ink_p02", 0.0) >= 70.0)
     )
@@ -679,10 +690,23 @@ def preprocess_adaptive(img, max_skew=10.0, preserve_color=True, remove_stamps=F
         and stats["ink_p02"] <= 95.0
         and stats["contrast_spread"] >= 100.0
     )
-    if stats["is_clean"] or well_inked_shadowed_color:
+    # Sparse pure-white tables/pages can have ink_p02 above 95 simply because thin text strokes
+    # cover < 2% of pixels. Preserve them untouched instead of running destructive division/CLAHE.
+    uniform_white_bg_clean_text = bool(
+        stats["bg_p90"] >= 245.0
+        and stats["bg_std"] <= 3.0
+        and stats["bg_tile_range"] <= 10.0
+        and bg_cast <= 8.0
+        and stats["ink_p02"] <= 160.0
+        and stats["contrast_spread"] >= 85.0
+    )
+    if stats["is_clean"] or well_inked_shadowed_color or uniform_white_bg_clean_text:
         info["strategy"] = "clean_color" if (preserve_color and img.ndim == 3) else "clean_gray"
         out = cropped_bgr.copy() if (preserve_color and img.ndim == 3) else cropped_gray.copy()
-        needs_norm = (stats["bg_tile_range"] > 18.0) or (bg_cast > 8.0) or (not stats["is_clean"])
+        needs_norm = (
+            (not uniform_white_bg_clean_text)
+            and ((stats["bg_tile_range"] > 18.0) or (bg_cast > 8.0) or (not stats["is_clean"]))
+        )
         if out.ndim == 3 and needs_norm:
             out = _normalize_color_illumination(out, remove_cast=(bg_cast > 8.0))
             info["illumination_normalized"] = True

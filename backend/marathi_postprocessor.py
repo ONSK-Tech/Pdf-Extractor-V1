@@ -20,7 +20,9 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-_DEFAULT_DICT_PATH = Path(__file__).resolve().parent / "models" / "marathi_dict" / "mr_IN.dic"
+from app_paths import APP_DIR
+
+_DEFAULT_DICT_PATH = APP_DIR / "models" / "marathi_dict" / "mr_IN.dic"
 
 _DEVANAGARI_CORE_RE = re.compile(r"^[\u0900-\u0963\u0971-\u097f]+$")
 _HAS_DEVANAGARI_RE = re.compile(r"[\u0904-\u0939\u0958-\u0961]")

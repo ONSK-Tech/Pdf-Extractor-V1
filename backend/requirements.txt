@@ -1,7 +1,7 @@
 # Core OCR & Deep Learning Framework
 paddlepaddle==3.2.1
 paddleocr==3.7.0
-paddlex==3.7.2
+paddlex[ocr]==3.7.2
 chardet==5.2.0
 
 # Word Document Export (.docx)
@@ -44,6 +44,9 @@ sentencepiece==0.2.0
 py3langid==0.4.0
 minisbd==0.9.5
 sacremoses==0.1.1
+
+# Desktop GUI Shell (Qt WebEngine)
+PySide6==6.12.1
 
 # Progress, Config & CLI Utilities
 pyyaml==6.0.2

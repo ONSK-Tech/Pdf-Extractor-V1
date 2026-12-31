@@ -30,7 +30,9 @@ from pathlib import Path
 import requests
 import yaml
 
-MODELS_DIR = Path(__file__).resolve().parent / "models"
+from app_paths import APP_DIR
+
+MODELS_DIR = APP_DIR / "models"
 OPUS_ROA_EN_DIR = Path(
     os.environ.get("PADDLEOCR_OPUS_ROA_EN_DIR") or (MODELS_DIR / "translation" / "opus-mt-roa-en-ct2")
 )

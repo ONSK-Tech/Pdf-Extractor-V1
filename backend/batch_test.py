@@ -5,11 +5,13 @@ import subprocess
 import sys
 import time
 
-PROJECT_DIR = Path(__file__).resolve().parent
-PDF_DIR = PROJECT_DIR / "sample_pdfs"   # Change this if your PDFs are stored elsewhere.
-RESULTS_DIR = PROJECT_DIR / "results"
+from app_paths import APP_DIR, DATA_DIR
+
+PROJECT_DIR = APP_DIR
+PDF_DIR = APP_DIR / "sample_pdfs"   # Change this if your PDFs are stored elsewhere.
+RESULTS_DIR = DATA_DIR / "results"
 JSON_DIR = RESULTS_DIR / "json"
-PIPELINE = PROJECT_DIR / "pipeline.py"
+PIPELINE = APP_DIR / "pipeline.py"
 REPORT_PATH = RESULTS_DIR / "batch_report.md"
 
 

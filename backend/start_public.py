@@ -11,7 +11,9 @@ import threading
 import time
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+from app_paths import APP_DIR
+
+BASE_DIR = APP_DIR
 LOCAL_HOST = "127.0.0.1"
 LOCAL_PORT = int(os.environ.get("PORT", "8000"))
 LOCAL_BASE = f"http://{LOCAL_HOST}:{LOCAL_PORT}"

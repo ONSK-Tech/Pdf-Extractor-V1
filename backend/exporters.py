@@ -653,10 +653,18 @@ def _set_docx_run_size_pt(run, size_pt: float) -> None:
         el.set(qn("w:val"), half_pts)
 
 
-def export_document_to_docx(document: dict, docx_path: Path) -> Path:
+def export_document_to_docx(
+    document: dict,
+    docx_path: Path,
+    *,
+    justify_text: Optional[bool] = None,
+) -> Path:
     """Export an extracted document (text + tables) to Word (.docx) with uniform 10pt body/tables & 12pt headers."""
     from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Inches, Pt
+
+    is_justified = bool(document.get("justify_text", False) if justify_text is None else justify_text)
 
     docx_path = Path(docx_path)
     docx_path.parent.mkdir(parents=True, exist_ok=True)
@@ -859,6 +867,8 @@ def export_document_to_docx(document: dict, docx_path: Path) -> Path:
                         p.paragraph_format.space_before = Pt(0)
                         p.paragraph_format.space_after = Pt(space_after_pt)
                         p.paragraph_format.line_spacing = 1.12
+                        if is_justified:
+                            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
                         for run in p.runs:
                             _set_docx_run_size_pt(run, body_pt)
 
@@ -902,9 +912,15 @@ def _build_report_html(
     font_size_pt: float = EXPORT_BODY_FONT_PT,
     line_height: float = 1.32,
     paginated: bool = True,
+    justify_text: bool = False,
 ) -> str:
     """Wrap per-page HTML sections with uniform 10pt body/tables and 12pt headers."""
     table_pt = font_size_pt
+    justify_css = (
+        "p.body-text{text-align:justify;text-justify:inter-word;text-align-last:left;hyphens:auto}"
+        if justify_text
+        else ""
+    )
     page_break_css = (
         "@page{size:A4;margin:10mm}"
         ".report-page{break-after:page;page-break-after:always}"
@@ -925,6 +941,7 @@ def _build_report_html(
         f"h2{{font-size:{EXPORT_HEADER_FONT_PT}pt;color:#3c33a5;margin:4px 0 4px 0}}"
         f"h3{{font-size:{EXPORT_HEADER_FONT_PT}pt;color:#17213b;margin:4px 0 2px 0}}"
         "p{margin:3px 0}"
+        f"{justify_css}"
         f"table{{border-collapse:collapse;table-layout:fixed;width:100%;margin:5px 0;font-size:{table_pt}pt}}"
         "th,td{border:1px solid #cbd3df;padding:2px 4px;text-align:left;vertical-align:top;word-wrap:break-word;overflow-wrap:anywhere}"
         "th{background:#eef2ff;font-weight:bold}"
@@ -966,13 +983,20 @@ def _page_sections_html(page: dict, page_no: int) -> str:
             for para in text.split("\n\n"):
                 clean_para = para.strip()
                 if clean_para:
-                    parts.append(f"<p>{html.escape(clean_para).replace(chr(10), '<br/>')}</p>")
+                    parts.append(f"<p class='body-text'>{html.escape(clean_para).replace(chr(10), '<br/>')}</p>")
     return "".join(parts)
 
 
-def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
+def export_document_to_pdf_report(
+    document: dict,
+    pdf_path: Path,
+    *,
+    justify_text: Optional[bool] = None,
+) -> Path:
     """Export extracted text and tables to a searchable PDF (.pdf) report with uniform 10pt/12pt sizes."""
     import pymupdf as fitz
+
+    is_justified = bool(document.get("justify_text", False) if justify_text is None else justify_text)
 
     pdf_path = Path(pdf_path)
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1003,7 +1027,12 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
 
     needs_unicode_font = _document_needs_unicode_font(pages)
     if needs_unicode_font and len(page_blocks) <= _MAX_CHROMIUM_PDF_PAGES:
-        chromium_html = _build_report_html(page_blocks, "'Nirmala UI','Segoe UI',Arial,sans-serif", paginated=True)
+        chromium_html = _build_report_html(
+            page_blocks,
+            "'Nirmala UI','Segoe UI',Arial,sans-serif",
+            paginated=True,
+            justify_text=is_justified,
+        )
         if _render_html_to_pdf_via_chromium(chromium_html, pdf_path):
             return pdf_path
     elif needs_unicode_font:
@@ -1044,6 +1073,7 @@ def export_document_to_pdf_report(document: dict, pdf_path: Path) -> Path:
                     font_size_pt=EXPORT_BODY_FONT_PT,
                     line_height=1.32,
                     paginated=False,
+                    justify_text=is_justified,
                 )
                 story = fitz.Story(block_html, archive=archive) if archive is not None else fitz.Story(block_html)
                 more = 1
