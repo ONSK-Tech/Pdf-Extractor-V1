@@ -1714,7 +1714,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
             <span className="section-icon"><CloudUploadOutlined fontSize="small" /></span>
             <div>
               <h2 id="upload-title">Upload document</h2>
-              <p>PDFs, scans, or images — 100% offline processing.</p>
+              <p>PDFs, scans or images — 100% offline processing.</p>
             </div>
           </div>
 
@@ -1998,7 +1998,7 @@ export default function App({ themeMode = 'light', onToggleTheme } = {}) {
             <span className="section-icon"><TextSnippetOutlined fontSize="small" /></span>
             <div style={{ flex: 1, minWidth: 0 }}>
               <h2 id="results-title">Extraction results</h2>
-              <p>Inspect text, compare table diffs, translate, and download exports.</p>
+              <p>Inspect text, compare table diffs, translate and download exports.</p>
             </div>
           </div>
 

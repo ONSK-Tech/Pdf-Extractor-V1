@@ -76,7 +76,7 @@ begin
   end;
 end;
 
-function EnsureAppNotRunning(ContextLabel: string): Boolean;
+function EnsureAppNotRunning(ContextLabel: string; IsSilent: Boolean): Boolean;
 var
   RunningName: string;
   Msg: string;
@@ -91,7 +91,7 @@ begin
     else
       RunningName := 'llama-server.exe';
 
-    if WizardSilent then
+    if IsSilent then
     begin
       Log(Format('%s aborted: %s is currently running.', [ContextLabel, RunningName]));
       Result := False;
@@ -111,12 +111,12 @@ end;
 function InitializeSetup(): Boolean;
 begin
   VCRedistInstalledOnRun := False;
-  Result := EnsureAppNotRunning('installation');
+  Result := EnsureAppNotRunning('installation', WizardSilent);
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  Result := EnsureAppNotRunning('uninstall');
+  Result := EnsureAppNotRunning('uninstall', UninstallSilent);
 end;
 
 function IsVCRedistX64Installed(): Boolean;

@@ -311,7 +311,9 @@ function Invoke-VerifiedCopy {
     param(
         [Parameter(Mandatory)][string]$Source,
         [Parameter(Mandatory)][string]$Destination,
-        [Parameter(Mandatory)][string]$Label
+        [Parameter(Mandatory)][string]$Label,
+        [string[]]$ExtraExcludeFiles = @(),
+        [string[]]$ExtraExcludeDirs = @()
     )
     if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
         Write-Error "Source directory missing for ${Label}: $Source"
@@ -319,13 +321,14 @@ function Invoke-VerifiedCopy {
     }
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
     Write-Host "  Copying $Label -> $Destination"
+    $XfList = @("*.log", "*.tmp", "*.pdf") + $ExtraExcludeFiles
+    $XdList = @("outputs", "temp_uploads", "venv", "venv311", "__pycache__", ".pytest_cache") + $ExtraExcludeDirs
     $RoboArgs = @(
         $Source,
         $Destination,
         "/E", "/R:2", "/W:2", "/NP", "/NFL", "/NDL", "/A-:R",
-        "/XF", "*.log", "*.tmp", "*.pdf",
-        "/XD", "outputs", "temp_uploads", "venv", "venv311", "__pycache__", ".pytest_cache"
-    )
+        "/XF"
+    ) + $XfList + @("/XD") + $XdList
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
@@ -353,15 +356,19 @@ $DstPlaywright   = Join-Path $AppDistDir "ms-playwright"
 Invoke-VerifiedCopy -Source $SrcModels       -Destination $DstModels       -Label "models"
 Invoke-VerifiedCopy -Source $SrcTools        -Destination $DstTools        -Label "tools"
 Invoke-VerifiedCopy -Source $SrcFrontendDist -Destination $DstFrontendDist -Label "frontend/dist"
-Invoke-VerifiedCopy -Source $SrcPaddlexCache -Destination $DstPaddlexCache -Label "paddlex_cache/official_models"
+# Exclude unused native PaddleOCR-VL safetensors weights (llama-server uses models/*.gguf)
+# and unused dev/comparison cache models; keep PaddleOCR-VL config/tokenizer files and auto-router models.
+Invoke-VerifiedCopy -Source $SrcPaddlexCache -Destination $DstPaddlexCache -Label "paddlex_cache/official_models" `
+    -ExtraExcludeFiles @("model.safetensors") `
+    -ExtraExcludeDirs @("PP-OCRv6_medium_rec", "PP-OCRv6_medium_det", "en_PP-OCRv5_mobile_rec")
 
-Write-Host "  Installing Playwright Chromium -> $DstPlaywright"
+Write-Host "  Installing Playwright Chromium (headless shell only) -> $DstPlaywright"
 New-Item -ItemType Directory -Force -Path $DstPlaywright | Out-Null
 $hadPwEnv = Test-Path Env:PLAYWRIGHT_BROWSERS_PATH
 $prevPwEnv = if ($hadPwEnv) { $env:PLAYWRIGHT_BROWSERS_PATH } else { $null }
 try {
     $env:PLAYWRIGHT_BROWSERS_PATH = $DstPlaywright
-    & $PythonExe -m playwright install chromium
+    & $PythonExe -m playwright install chromium --only-shell
     $pwExit = $LASTEXITCODE
 } finally {
     if ($hadPwEnv) {
